@@ -1,18 +1,20 @@
 package mock
 
 import (
+	"context"
 	"encoding/hex"
 	"sync/atomic"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcjson"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/btcutil/hdkeychain"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	base "github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wallet/txauthor"
@@ -59,13 +61,13 @@ func (w *WalletController) FetchOutpointInfo(
 	return utxo, nil
 }
 
-// ScriptForOutput returns the address, witness program and redeem script for a
-// given UTXO. An error is returned if the UTXO does not belong to our wallet or
-// it is not a managed pubKey address.
-func (w *WalletController) ScriptForOutput(*wire.TxOut) (
-	waddrmgr.ManagedPubKeyAddress, []byte, []byte, error) {
+// ScriptForOutput returns the wallet metadata and spending scripts for a given
+// UTXO. An error is returned if the UTXO does not belong to our wallet or it
+// is not a managed pubKey address.
+func (w *WalletController) ScriptForOutput(
+	*wire.TxOut) (*base.OutputScriptInfo, error) {
 
-	return nil, nil, nil, nil
+	return nil, nil
 }
 
 // ConfirmedBalance currently returns dummy values.
@@ -77,35 +79,35 @@ func (w *WalletController) ConfirmedBalance(int32, string) (btcutil.Amount,
 
 // NewAddress is called to get new addresses for delivery, change etc.
 func (w *WalletController) NewAddress(lnwallet.AddressType, bool,
-	string) (btcutil.Address, error) {
+	string) (address.Address, error) {
 
-	pkh := btcutil.Hash160(w.RootKey.PubKey().SerializeCompressed())
-	addr, _ := btcutil.NewAddressPubKeyHash(pkh, &chaincfg.MainNetParams)
+	pkh := address.Hash160(w.RootKey.PubKey().SerializeCompressed())
+	addr, _ := address.NewAddressPubKeyHash(pkh, &chaincfg.MainNetParams)
 	return addr, nil
 }
 
 // LastUnusedAddress currently returns dummy values.
 func (w *WalletController) LastUnusedAddress(lnwallet.AddressType,
-	string) (btcutil.Address, error) {
+	string) (address.Address, error) {
 
 	return nil, nil
 }
 
 // IsOurAddress currently returns a dummy value.
-func (w *WalletController) IsOurAddress(btcutil.Address) bool {
+func (w *WalletController) IsOurAddress(address.Address) bool {
 	return false
 }
 
 // AddressInfo currently returns a dummy value.
 func (w *WalletController) AddressInfo(
-	btcutil.Address) (waddrmgr.ManagedAddress, error) {
+	address.Address) (*base.AddressInfo, error) {
 
 	return nil, nil
 }
 
 // ListAccounts currently returns a dummy value.
 func (w *WalletController) ListAccounts(string,
-	*waddrmgr.KeyScope) ([]*waddrmgr.AccountProperties, error) {
+	*waddrmgr.KeyScope) ([]*base.AccountInfo, error) {
 
 	return nil, nil
 }
@@ -124,15 +126,15 @@ func (w *WalletController) ListAddresses(string,
 
 // CreateAccount currently returns a dummy value.
 func (w *WalletController) CreateAccount(waddrmgr.KeyScope,
-	string) (*waddrmgr.AccountProperties, error) {
+	string) (*base.AccountInfo, error) {
 
 	return nil, nil
 }
 
 // ImportAccount currently returns a dummy value.
 func (w *WalletController) ImportAccount(string, *hdkeychain.ExtendedKey,
-	uint32, *waddrmgr.AddressType, bool) (*waddrmgr.AccountProperties,
-	[]btcutil.Address, []btcutil.Address, error) {
+	uint32, *waddrmgr.AddressType, bool) (*base.AccountInfo,
+	[]address.Address, []address.Address, error) {
 
 	return nil, nil, nil, nil
 }
@@ -145,8 +147,8 @@ func (w *WalletController) ImportPublicKey(*btcec.PublicKey,
 }
 
 // ImportTaprootScript currently returns a dummy value.
-func (w *WalletController) ImportTaprootScript(waddrmgr.KeyScope,
-	*waddrmgr.Tapscript) (waddrmgr.ManagedAddress, error) {
+func (w *WalletController) ImportTaprootScript(
+	*waddrmgr.Tapscript) (*base.AddressInfo, error) {
 
 	return nil, nil
 }
@@ -222,7 +224,7 @@ func (w *WalletController) ListLeasedOutputs() ([]*base.ListLeasedOutputResult,
 // FundPsbt currently does nothing.
 func (w *WalletController) FundPsbt(*psbt.Packet, int32, chainfee.SatPerKWeight,
 	string, *waddrmgr.KeyScope, base.CoinSelectionStrategy,
-	func(utxo wtxmgr.Credit) bool) (int32, error) {
+	func(utxo base.Utxo) bool) (int32, error) {
 
 	return 0, nil
 }
@@ -286,9 +288,26 @@ func (w *WalletController) IsSynced() (bool, int64, error) {
 	return true, int64(0), nil
 }
 
+// WaitForSync implements lnwallet.WalletController by checking ctx.Err().
+func (w *WalletController) WaitForSync(ctx context.Context) error {
+	return ctx.Err()
+}
+
+// WaitForBlock implements lnwallet.WalletController by checking ctx.Err().
+func (w *WalletController) WaitForBlock(ctx context.Context, _ int32,
+	_ chainhash.Hash) error {
+
+	return ctx.Err()
+}
+
 // GetRecoveryInfo currently returns dummy values.
 func (w *WalletController) GetRecoveryInfo() (bool, float64, error) {
 	return true, float64(1), nil
+}
+
+// Birthday currently returns the zero time as a dummy value.
+func (w *WalletController) Birthday() time.Time {
+	return time.Time{}
 }
 
 // Start currently does nothing.
@@ -299,6 +318,14 @@ func (w *WalletController) Start() error {
 // Stop currently does nothing.
 func (w *WalletController) Stop() error {
 	return nil
+}
+
+// ReadySignal currently signals that the wallet is ready instantly.
+func (w *WalletController) ReadySignal(_ context.Context) chan error {
+	readyChan := make(chan error, 1)
+	readyChan <- nil
+
+	return readyChan
 }
 
 func (w *WalletController) FetchTx(chainhash.Hash) (*wire.MsgTx, error) {

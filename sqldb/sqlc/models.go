@@ -28,6 +28,12 @@ type AmpSubInvoiceHtlc struct {
 	Preimage   []byte
 }
 
+type Bolt12Invoice struct {
+	InvoiceID int64
+	OfferID   sql.NullInt64
+	Envelope  []byte
+}
+
 type ChainParam struct {
 	SingleRow bool
 	Network   string
@@ -123,6 +129,16 @@ type GraphNodeFeature struct {
 	FeatureBit int32
 }
 
+type GraphPreferredChannel struct {
+	Scid      []byte
+	ChannelID int64
+}
+
+type GraphPreferredNode struct {
+	PubKey []byte
+	NodeID int64
+}
+
 type GraphPruneLog struct {
 	BlockHeight int64
 	BlockHash   []byte
@@ -212,6 +228,14 @@ type InvoiceSequence struct {
 type MigrationTracker struct {
 	Version       int32
 	MigrationTime time.Time
+}
+
+type Offer struct {
+	ID         int64
+	Hash       []byte
+	Encoded    string
+	IsDisabled bool
+	CreatedAt  time.Time
 }
 
 type Payment struct {

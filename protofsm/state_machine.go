@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btclog/v2"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/fn/v2"
@@ -242,6 +242,12 @@ func (s *StateMachine[Event, Env]) Stop() {
 
 		s.running.Store(false)
 	})
+}
+
+// Done returns a channel that is closed once the state machine has been asked
+// to stop.
+func (s *StateMachine[Event, Env]) Done() <-chan struct{} {
+	return s.quit
 }
 
 // SendEvent sends a new event to the state machine.

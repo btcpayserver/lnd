@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/walletdb"
 	mig "github.com/lightningnetwork/lnd/channeldb/migration"
 	"github.com/lightningnetwork/lnd/channeldb/migration12"
@@ -32,6 +32,7 @@ import (
 	"github.com/lightningnetwork/lnd/channeldb/migration34"
 	"github.com/lightningnetwork/lnd/channeldb/migration35"
 	"github.com/lightningnetwork/lnd/channeldb/migration_01_to_11"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/clock"
 	graphdb "github.com/lightningnetwork/lnd/graph/db"
 	"github.com/lightningnetwork/lnd/invoices"
@@ -59,13 +60,11 @@ var (
 
 	// ErrFinalHtlcsBucketNotFound signals that the top-level final htlcs
 	// bucket does not exist.
-	ErrFinalHtlcsBucketNotFound = errors.New("final htlcs bucket not " +
-		"found")
+	ErrFinalHtlcsBucketNotFound = chanstate.ErrFinalHtlcsBucketNotFound
 
 	// ErrFinalChannelBucketNotFound signals that the channel bucket for
 	// final htlc outcomes does not exist.
-	ErrFinalChannelBucketNotFound = errors.New("final htlcs channel " +
-		"bucket not found")
+	ErrFinalChannelBucketNotFound = chanstate.ErrFinalChannelBucketNotFound
 )
 
 // migration is a function which takes a prior outdated version of the database
@@ -351,11 +350,6 @@ var (
 	// Big endian is the preferred byte order, due to cursor scans over
 	// integer keys iterating in order.
 	byteOrder = binary.BigEndian
-
-	// channelOpeningStateBucket is the database bucket used to store the
-	// channelOpeningState for each channel that is currently in the process
-	// of being opened.
-	channelOpeningStateBucket = []byte("channelOpeningState")
 )
 
 // DB is the primary datastore for the lnd daemon. The database stores
@@ -753,9 +747,8 @@ func (c *ChannelStateDB) FetchChannel(chanPoint wire.OutPoint) (*OpenChannel,
 
 // FetchChannelByID attempts to locate a channel specified by the passed channel
 // ID. If the channel cannot be found, then an error will be returned.
-// Optionally an existing db tx can be supplied.
-func (c *ChannelStateDB) FetchChannelByID(tx kvdb.RTx, id lnwire.ChannelID) (
-	*OpenChannel, error) {
+func (c *ChannelStateDB) FetchChannelByID(id lnwire.ChannelID) (*OpenChannel,
+	error) {
 
 	selector := func(chainBkt walletdb.ReadBucket) ([]byte, *wire.OutPoint,
 		error) {
@@ -798,14 +791,11 @@ func (c *ChannelStateDB) FetchChannelByID(tx kvdb.RTx, id lnwire.ChannelID) (
 		return targetChanPointBytes, targetChanPoint, nil
 	}
 
-	return c.channelScanner(tx, selector)
+	return c.channelScanner(nil, selector)
 }
 
 // ChanCount is used by the server in determining access control.
-type ChanCount struct {
-	HasOpenOrClosedChan bool
-	PendingOpenCount    uint64
-}
+type ChanCount = chanstate.ChanCount
 
 // FetchPermAndTempPeers returns a map where the key is the remote node's
 // public key and the value is a struct that has a tally of the pending-open
@@ -1520,10 +1510,17 @@ func (c *ChannelStateDB) MarkChanFullyClosed(chanPoint *wire.OutPoint) error {
 			return nil
 		}
 
-		// If there are no open channels with this peer, prune the
-		// link node. We do this within the same transaction to avoid
-		// a race condition where a new channel could be opened
-		// between this check and the deletion.
+		// If there are no open channels with this peer, prune the link
+		// node. We do this within the same transaction as the read
+		// above so that a channel that is opened concurrently cannot
+		// slip in between the check and the deletion.
+		//
+		// NOTE: This is only safe because syncNewChannel always writes
+		// the peer's link node row, even when that row already exists.
+		// The write turns what would otherwise be a pair of
+		// transactions with disjoint write sets (write skew) into a
+		// same-row conflict, which the database reports as a retryable
+		// serialization failure.
 		log.Infof("Pruning link node %x with zero open "+
 			"channels from database",
 			remotePub.SerializeCompressed())
@@ -1545,13 +1542,17 @@ func (c *ChannelStateDB) MarkChanFullyClosed(chanPoint *wire.OutPoint) error {
 // channels exist. It will double-check within a write transaction to avoid a
 // race condition where a channel could be opened between the initial check
 // and the deletion.
+//
+// NOTE: The double-check below only rules out a concurrent channel open
+// because syncNewChannel always writes the peer's link node row, even when
+// that row already exists. Without that write the two transactions would have
+// disjoint write sets and could both commit under snapshot isolation
+// (REPEATABLE READ), leaving an open channel with no link node. See the
+// comment in syncNewChannel for the full argument.
 func (c *ChannelStateDB) pruneLinkNode(remotePub *btcec.PublicKey) error {
 	return kvdb.Update(c.backend, func(tx kvdb.RwTx) error {
 		// Double-check for open channels to avoid deleting a link node
 		// if a channel was opened since the caller's initial check.
-		//
-		// NOTE: This avoids a race condition where a channel could be
-		// opened between the initial check and the deletion.
 		openChannels, err := c.fetchOpenChannels(tx, remotePub)
 		if err != nil {
 			return err
@@ -1703,17 +1704,8 @@ func (c *ChannelStateDB) RepairLinkNodes(network wire.BitcoinNet) error {
 }
 
 // ChannelShell is a shell of a channel that is meant to be used for channel
-// recovery purposes. It contains a minimal OpenChannel instance along with
-// addresses for that target node.
-type ChannelShell struct {
-	// NodeAddrs the set of addresses that this node has known to be
-	// reachable at in the past.
-	NodeAddrs []net.Addr
-
-	// Chan is a shell of an OpenChannel, it contains only the items
-	// required to restore the channel on disk.
-	Chan *OpenChannel
-}
+// recovery purposes.
+type ChannelShell = chanstate.ChannelShell
 
 // RestoreChannelShells is a method that allows the caller to reconstruct the
 // state of an OpenChannel from the ChannelShell. We'll attempt to write the
@@ -1730,7 +1722,10 @@ func (c *ChannelStateDB) RestoreChannelShells(channelShells ...*ChannelShell) er
 			// been restored, this will signal to other sub-systems
 			// to not attempt to use the channel as if it was a
 			// regular one.
-			channel.chanStatus |= ChanStatusRestored
+			channel.SetChannelStatusForStore(
+				channel.ChannelStatusForStore() |
+					ChanStatusRestored,
+			)
 
 			// First, we'll attempt to create a new open channel
 			// and link node for this channel. If the channel
@@ -1738,7 +1733,7 @@ func (c *ChannelStateDB) RestoreChannelShells(channelShells ...*ChannelShell) er
 			// is idempotent, we'll continue to the next step.
 			channel.Db = c
 			err := syncNewChannel(
-				tx, channel, channelShell.NodeAddrs,
+				tx, channel, channelShell.NodeAddrs, c.backend,
 			)
 			if err != nil {
 				return err
@@ -1827,44 +1822,60 @@ func (c *ChannelStateDB) AbandonChannel(chanPoint *wire.OutPoint,
 	return dbChan.CloseChannel(summary, ChanStatusLocalCloseInitiator)
 }
 
-// SaveChannelOpeningState saves the serialized channel state for the provided
-// chanPoint to the channelOpeningStateBucket.
-func (c *ChannelStateDB) SaveChannelOpeningState(outPoint,
+// openingStateKey preserves the on-disk funding outpoint encoding, which
+// prefixes the hash with its CompactSize length.
+func openingStateKey(outPoint wire.OutPoint) []byte {
+	key := make([]byte, 1+len(outPoint.Hash)+4)
+	key[0] = byte(len(outPoint.Hash))
+	copy(key[1:], outPoint.Hash[:])
+	binary.BigEndian.PutUint32(key[1+len(outPoint.Hash):], outPoint.Index)
+
+	return key
+}
+
+// checkChannelNotClosed prevents funding state from being recreated after the
+// close transaction removes it. Unregistered outpoints are allowed because
+// the funder stores its policy before persisting the pending channel.
+func checkChannelNotClosed(tx kvdb.RTx, outPoint wire.OutPoint) error {
+	key := openingStateKey(outPoint)
+	closed, err := isOutpointClosed(tx.ReadBucket(outpointBucket), key[1:])
+	if err != nil {
+		return err
+	}
+	if closed {
+		return ErrChannelNotFound
+	}
+
+	return nil
+}
+
+// SaveChannelOpeningState saves the serialized channel state for outPoint.
+func (c *ChannelStateDB) SaveChannelOpeningState(outPoint wire.OutPoint,
 	serializedState []byte) error {
 
+	key := openingStateKey(outPoint)
 	return kvdb.Update(c.backend, func(tx kvdb.RwTx) error {
-		bucket, err := tx.CreateTopLevelBucket(channelOpeningStateBucket)
-		if err != nil {
+		if err := checkChannelNotClosed(tx, outPoint); err != nil {
 			return err
 		}
 
-		return bucket.Put(outPoint, serializedState)
+		return chanstate.SaveChannelOpeningState(
+			tx, key, serializedState,
+		)
 	}, func() {})
 }
 
-// GetChannelOpeningState fetches the serialized channel state for the provided
-// outPoint from the database, or returns ErrChannelNotFound if the channel
-// is not found.
-func (c *ChannelStateDB) GetChannelOpeningState(outPoint []byte) ([]byte,
-	error) {
+// GetChannelOpeningState fetches the serialized channel state for outPoint.
+func (c *ChannelStateDB) GetChannelOpeningState(outPoint wire.OutPoint) (
+	[]byte, error) {
 
+	key := openingStateKey(outPoint)
 	var serializedState []byte
 	err := kvdb.View(c.backend, func(tx kvdb.RTx) error {
-		bucket := tx.ReadBucket(channelOpeningStateBucket)
-		if bucket == nil {
-			// If the bucket does not exist, it means we never added
-			//  a channel to the db, so return ErrChannelNotFound.
-			return ErrChannelNotFound
-		}
+		var err error
+		serializedState, err = chanstate.GetChannelOpeningState(tx, key)
 
-		stateBytes := bucket.Get(outPoint)
-		if stateBytes == nil {
-			return ErrChannelNotFound
-		}
-
-		serializedState = append(serializedState, stateBytes...)
-
-		return nil
+		return err
 	}, func() {
 		serializedState = nil
 	})
@@ -1872,14 +1883,12 @@ func (c *ChannelStateDB) GetChannelOpeningState(outPoint []byte) ([]byte,
 }
 
 // DeleteChannelOpeningState removes any state for outPoint from the database.
-func (c *ChannelStateDB) DeleteChannelOpeningState(outPoint []byte) error {
-	return kvdb.Update(c.backend, func(tx kvdb.RwTx) error {
-		bucket := tx.ReadWriteBucket(channelOpeningStateBucket)
-		if bucket == nil {
-			return ErrChannelNotFound
-		}
+func (c *ChannelStateDB) DeleteChannelOpeningState(
+	outPoint wire.OutPoint) error {
 
-		return bucket.Delete(outPoint)
+	key := openingStateKey(outPoint)
+	return kvdb.Update(c.backend, func(tx kvdb.RwTx) error {
+		return chanstate.DeleteChannelOpeningState(tx, key)
 	}, func() {})
 }
 
@@ -2167,33 +2176,17 @@ func (c *ChannelStateDB) FetchHistoricalChannel(outPoint *wire.OutPoint) (
 func fetchFinalHtlcsBucket(tx kvdb.RTx,
 	chanID lnwire.ShortChannelID) (kvdb.RBucket, error) {
 
-	finalHtlcsBucket := tx.ReadBucket(finalHtlcsBucket)
-	if finalHtlcsBucket == nil {
-		return nil, ErrFinalHtlcsBucketNotFound
-	}
-
-	var chanIDBytes [8]byte
-	byteOrder.PutUint64(chanIDBytes[:], chanID.ToUint64())
-
-	chanBucket := finalHtlcsBucket.NestedReadBucket(chanIDBytes[:])
-	if chanBucket == nil {
-		return nil, ErrFinalChannelBucketNotFound
-	}
-
-	return chanBucket, nil
+	return chanstate.FetchFinalHtlcsBucket(tx, chanID)
 }
 
-var ErrHtlcUnknown = errors.New("htlc unknown")
+var ErrHtlcUnknown = chanstate.ErrHtlcUnknown
 
 // LookupFinalHtlc retrieves a final htlc resolution from the database. If the
 // htlc has no final resolution yet, ErrHtlcUnknown is returned.
 func (c *ChannelStateDB) LookupFinalHtlc(chanID lnwire.ShortChannelID,
 	htlcIndex uint64) (*FinalHtlcInfo, error) {
 
-	var idBytes [8]byte
-	byteOrder.PutUint64(idBytes[:], htlcIndex)
-
-	var settledByte byte
+	var info *FinalHtlcInfo
 
 	err := kvdb.View(c.backend, func(tx kvdb.RTx) error {
 		finalHtlcsBucket, err := fetchFinalHtlcsBucket(
@@ -2211,42 +2204,32 @@ func (c *ChannelStateDB) LookupFinalHtlc(chanID lnwire.ShortChannelID,
 				err)
 		}
 
-		value := finalHtlcsBucket.Get(idBytes[:])
-		if value == nil {
-			return ErrHtlcUnknown
-		}
+		info, err = chanstate.FetchFinalHtlc(
+			finalHtlcsBucket, htlcIndex,
+		)
 
-		if len(value) != 1 {
-			return errors.New("unexpected final htlc value length")
-		}
-
-		settledByte = value[0]
-
-		return nil
+		return err
 	}, func() {
-		settledByte = 0
+		info = nil
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	info := FinalHtlcInfo{
-		Settled:  settledByte&byte(FinalHtlcSettledBit) != 0,
-		Offchain: settledByte&byte(FinalHtlcOffchainBit) != 0,
-	}
-
-	return &info, nil
+	return info, nil
 }
 
 // PutOnchainFinalHtlcOutcome stores the final on-chain outcome of an htlc in
 // the database.
+//
+// NOTE: Unlike off-chain outcomes, on-chain outcomes are stored even if the
+// user did not opt in to storing final resolutions. The invoice registry
+// relies on them to learn the final outcome of an htlc it released the
+// preimage for if it missed the notification, for example because lnd shut
+// down right after the htlc was resolved. On-chain resolutions are rare, so
+// the records don't add up the way off-chain ones would.
 func (c *ChannelStateDB) PutOnchainFinalHtlcOutcome(
 	chanID lnwire.ShortChannelID, htlcID uint64, settled bool) error {
-
-	// Skip if the user did not opt in to storing final resolutions.
-	if !c.parent.storeFinalHtlcResolutions {
-		return nil
-	}
 
 	return kvdb.Update(c.backend, func(tx kvdb.RwTx) error {
 		finalHtlcsBucket, err := fetchFinalHtlcsBucketRw(tx, chanID)

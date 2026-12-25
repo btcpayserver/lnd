@@ -4,12 +4,12 @@ import (
 	"bytes"
 	"crypto/sha256"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/signrpc"
@@ -282,8 +282,8 @@ func assertSignOutputRaw(ht *lntest.HarnessTest,
 	keyDesc *signrpc.KeyDescriptor,
 	sigHash txscript.SigHashType) {
 
-	pubKeyHash := btcutil.Hash160(targetPubKey.SerializeCompressed())
-	targetAddr, err := btcutil.NewAddressWitnessPubKeyHash(
+	pubKeyHash := address.Hash160(targetPubKey.SerializeCompressed())
+	targetAddr, err := address.NewAddressWitnessPubKeyHash(
 		pubKeyHash, harnessNetParams,
 	)
 	require.NoError(ht, err)
@@ -310,7 +310,7 @@ func assertSignOutputRaw(ht *lntest.HarnessTest,
 	addrReq := &lnrpc.NewAddressRequest{Type: AddrTypeWitnessPubkeyHash}
 	p2wkhResp := alice.RPC.NewAddress(addrReq)
 
-	p2wkhAdrr, err := btcutil.DecodeAddress(
+	p2wkhAdrr, err := address.DecodeAddress(
 		p2wkhResp.Address, harnessNetParams,
 	)
 	require.NoError(ht, err)
@@ -534,4 +534,38 @@ func runSignVerifyMessage(ht *lntest.HarnessTest, alice *node.HarnessNode) {
 
 	_, err = alice.RPC.Signer.SignMessage(ctxt, signMsgReq)
 	require.ErrorContains(ht, err, "tag cannot be TapSighash")
+
+	// Verify that a multiplicative tweak signs with the tweaked key.
+	mulTweak := sha256.Sum256([]byte("some mul tweak"))
+	signMsgReq = &signrpc.SignMessageReq{
+		Msg:                aliceMsg,
+		KeyLoc:             keyLoc,
+		SchnorrSig:         true,
+		SchnorrSigMulTweak: mulTweak[:],
+	}
+	signMsgResp = alice.RPC.SignMessageSigner(signMsgReq)
+
+	mulTweakedPubKey, err := keychain.MulTweakPubKey(
+		customPubKey, mulTweak[:],
+	)
+	require.NoError(ht, err, "failed to tweak pubkey")
+
+	verifyReq = &signrpc.VerifyMessageReq{
+		Msg:          aliceMsg,
+		Signature:    signMsgResp.Signature,
+		Pubkey:       schnorr.SerializePubKey(mulTweakedPubKey),
+		IsSchnorrSig: true,
+	}
+	verifyResp = alice.RPC.VerifyMessageSigner(verifyReq)
+	require.True(ht, verifyResp.Valid, "failed to verify message")
+
+	// A multiplicative tweak is invalid without a Schnorr signature.
+	signMsgReq = &signrpc.SignMessageReq{
+		Msg:                aliceMsg,
+		KeyLoc:             keyLoc,
+		SchnorrSigMulTweak: mulTweak[:],
+	}
+	_, err = alice.RPC.Signer.SignMessage(ctxt, signMsgReq)
+	require.ErrorContains(ht, err, "multiplicative tweak can only be "+
+		"used when the Schnorr signature option is set")
 }

@@ -6,6 +6,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/stretchr/testify/require"
 )
@@ -21,7 +22,7 @@ func TestDeserializeWrappedLogUpdates(t *testing.T) {
 			update = &lnwire.UpdateFulfillHTLC{ID: 7}
 		}
 
-		require.NoError(t, WriteElements(
+		require.NoError(t, chanstate.WriteElements(
 			&buf, uint64(i), update,
 		))
 	}
@@ -42,7 +43,7 @@ func TestDeserializeLogUpdatesRejectsTrailingData(t *testing.T) {
 
 	var buf bytes.Buffer
 	require.NoError(t, binary.Write(&buf, binary.BigEndian, uint16(0)))
-	require.NoError(t, WriteElements(
+	require.NoError(t, chanstate.WriteElements(
 		&buf, uint64(1), &lnwire.UpdateFee{FeePerKw: 1000},
 	))
 

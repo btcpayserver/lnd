@@ -1,7 +1,7 @@
 package wtserver
 
 import (
-	"github.com/btcsuite/btcd/txscript"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/lightningnetwork/lnd/watchtower/blob"
 	"github.com/lightningnetwork/lnd/watchtower/wtdb"
 	"github.com/lightningnetwork/lnd/watchtower/wtpolicy"
@@ -147,6 +147,12 @@ func (s *Server) replyCreateSession(peer Peer, id *wtdb.SessionID,
 		LastApplied: lastApplied,
 		Data:        data,
 	}
+
+	// CreateSession is always the final exchange on this connection.
+	// Release the session slot before writing the reply so an immediate
+	// reconnect from the client after reading it cannot hit
+	// ErrPeerAlreadyConnected.
+	s.releasePeer(id, peer)
 
 	err := s.sendMessage(peer, msg)
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/devrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/invoicesrpc"
 	"github.com/stretchr/testify/require"
 )
 
@@ -764,6 +765,72 @@ func (h *HarnessRPC) SubscribeOnionMessages() (OnionMessageClient,
 	h.NoError(err, "SubscribeOnionMessages")
 
 	return stream, cancel
+}
+
+// CreateOffer makes a RPC call to the node's CreateOffer and asserts.
+func (h *HarnessRPC) CreateOffer(
+	req *invoicesrpc.CreateOfferRequest) *invoicesrpc.CreateOfferResponse {
+
+	ctxt, cancel := context.WithTimeout(h.runCtx, DefaultTimeout)
+	defer cancel()
+
+	resp, err := h.Invoice.CreateOffer(ctxt, req)
+	h.NoError(err, "CreateOffer")
+
+	return resp
+}
+
+// DecodeOffer makes an RPC call to the node's DecodeOffer and asserts.
+func (h *HarnessRPC) DecodeOffer(
+	req *invoicesrpc.DecodeOfferRequest) *invoicesrpc.DecodeOfferResponse {
+
+	ctxt, cancel := context.WithTimeout(h.runCtx, DefaultTimeout)
+	defer cancel()
+
+	resp, err := h.Invoice.DecodeOffer(ctxt, req)
+	h.NoError(err, "DecodeOffer")
+
+	return resp
+}
+
+// ListOffers makes an RPC call to the node's ListOffers and asserts.
+func (h *HarnessRPC) ListOffers(
+	req *invoicesrpc.ListOffersRequest) *invoicesrpc.ListOffersResponse {
+
+	ctxt, cancel := context.WithTimeout(h.runCtx, DefaultTimeout)
+	defer cancel()
+
+	resp, err := h.Invoice.ListOffers(ctxt, req)
+	h.NoError(err, "ListOffers")
+
+	return resp
+}
+
+// DisableOffer makes an RPC call to the node's DisableOffer and asserts.
+func (h *HarnessRPC) DisableOffer(
+	req *invoicesrpc.DisableOfferRequest,
+) *invoicesrpc.DisableOfferResponse {
+
+	ctxt, cancel := context.WithTimeout(h.runCtx, DefaultTimeout)
+	defer cancel()
+
+	resp, err := h.Invoice.DisableOffer(ctxt, req)
+	h.NoError(err, "DisableOffer")
+
+	return resp
+}
+
+// EnableOffer makes an RPC call to the node's EnableOffer and asserts.
+func (h *HarnessRPC) EnableOffer(
+	req *invoicesrpc.EnableOfferRequest) *invoicesrpc.EnableOfferResponse {
+
+	ctxt, cancel := context.WithTimeout(h.runCtx, DefaultTimeout)
+	defer cancel()
+
+	resp, err := h.Invoice.EnableOffer(ctxt, req)
+	h.NoError(err, "EnableOffer")
+
+	return resp
 }
 
 // GetChanInfo makes a RPC call to the node's GetChanInfo and returns the

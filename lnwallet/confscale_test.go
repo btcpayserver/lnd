@@ -3,7 +3,7 @@ package lnwallet
 import (
 	"testing"
 
-	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/stretchr/testify/require"
 	"pgregory.net/rapid"
@@ -262,7 +262,6 @@ func TestScaleNumConfsKnownValues(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			result := ScaleNumConfs(tc.chanAmt, tc.pushAmt)
 

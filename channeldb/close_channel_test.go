@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/wire/v2"
 	graphdb "github.com/lightningnetwork/lnd/graph/db"
+	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/kvdb"
+	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/require"
 )
@@ -15,10 +17,12 @@ import (
 // revocationLogBucket of the given channel. The helper navigates the raw KV
 // tree so the test does not depend on the higher-level commit-chain
 // machinery.
-func writeTestRevlogEntries(t *testing.T, ch *OpenChannel, n int) {
+func writeTestRevlogEntries(t *testing.T, cdb *ChannelStateDB,
+	ch *OpenChannel, n int) {
+
 	t.Helper()
 
-	err := kvdb.Update(ch.Db.backend, func(tx kvdb.RwTx) error {
+	err := kvdb.Update(cdb.backend, func(tx kvdb.RwTx) error {
 		openChanBkt := tx.ReadWriteBucket(openChannelBucket)
 		require.NotNil(t, openChanBkt, "openChannelBucket missing")
 
@@ -56,11 +60,13 @@ func writeTestRevlogEntries(t *testing.T, ch *OpenChannel, n int) {
 
 // writeTestForwardingPackages writes n empty forwarding packages for the
 // given channel using distinct remote commitment heights.
-func writeTestForwardingPackages(t *testing.T, ch *OpenChannel, n int) {
+func writeTestForwardingPackages(t *testing.T, cdb *ChannelStateDB,
+	ch *OpenChannel, n int) {
+
 	t.Helper()
 
 	packager := NewChannelPackager(ch.ShortChanID())
-	err := kvdb.Update(ch.Db.backend, func(tx kvdb.RwTx) error {
+	err := kvdb.Update(cdb.backend, func(tx kvdb.RwTx) error {
 		for i := range n {
 			pkg := NewFwdPkg(
 				ch.ShortChanID(), uint64(i), nil, nil,
@@ -78,11 +84,13 @@ func writeTestForwardingPackages(t *testing.T, ch *OpenChannel, n int) {
 // countRevlogEntries returns the number of entries in the revocationLogBucket
 // for the given channel, or -1 if the channel bucket no longer exists in
 // openChannelBucket.
-func countRevlogEntries(t *testing.T, ch *OpenChannel) int {
+func countRevlogEntries(t *testing.T, cdb *ChannelStateDB,
+	ch *OpenChannel) int {
+
 	t.Helper()
 
 	count := -1
-	err := kvdb.View(ch.Db.backend, func(tx kvdb.RTx) error {
+	err := kvdb.View(cdb.backend, func(tx kvdb.RTx) error {
 		openChanBkt := tx.ReadBucket(openChannelBucket)
 		if openChanBkt == nil {
 			return nil
@@ -183,6 +191,64 @@ func closeChannelForTest(t *testing.T, cdb *ChannelStateDB, ch *OpenChannel) {
 	require.NoError(t, cdb.CloseChannel(ch, summary))
 }
 
+// TestCloseChannelRemovesOpeningState checks that both close paths remove the
+// temporary funding records and reject stale writes from the funding manager.
+func TestCloseChannelRemovesOpeningState(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name      string
+		tombstone bool
+	}{
+		{name: "synchronous"},
+		{name: "tombstone", tombstone: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			option := OptionTombstoneClosedChannels(test.tombstone)
+			db, err := MakeTestDB(t, option)
+			require.NoError(t, err)
+
+			cdb := db.ChannelStateDB()
+			ch := createTestChannel(t, cdb, openChannelOption())
+			outPoint := ch.FundingOutpoint
+			chanID := lnwire.NewChanIDFromOutPoint(outPoint)
+			policy := &models.ForwardingPolicy{TimeLockDelta: 40}
+			state := []byte{0, 1, 0, 0, 0, 0, 0, 0, 0, 0}
+
+			require.NoError(t, cdb.SaveInitialForwardingPolicy(
+				outPoint, policy,
+			))
+			require.NoError(t, cdb.SaveChannelOpeningState(
+				outPoint, state,
+			))
+
+			gotPolicy, err := cdb.GetInitialForwardingPolicy(chanID)
+			require.NoError(t, err)
+			require.Equal(t, policy, gotPolicy)
+
+			savedState, err := cdb.GetChannelOpeningState(outPoint)
+			require.NoError(t, err)
+			require.Equal(t, state, savedState)
+
+			closeChannelForTest(t, cdb, ch)
+
+			_, err = cdb.GetInitialForwardingPolicy(chanID)
+			require.ErrorIs(t, err, ErrChannelNotFound)
+			_, err = cdb.GetChannelOpeningState(outPoint)
+			require.ErrorIs(t, err, ErrChannelNotFound)
+
+			require.ErrorIs(t, cdb.SaveInitialForwardingPolicy(
+				outPoint, policy,
+			), ErrChannelNotFound)
+			require.ErrorIs(t, cdb.SaveChannelOpeningState(
+				outPoint, state,
+			), ErrChannelNotFound)
+		})
+	}
+}
+
 // TestCloseChannelTombstoneWritePath verifies the on-disk artefacts the
 // tombstone close path produces in a single write transaction: the outpoint
 // index flips from open to closed, the historical-channel record and close
@@ -202,8 +268,8 @@ func TestCloseChannelTombstoneWritePath(t *testing.T) {
 
 	const numRevlogEntries = 5
 	const numFwdPkgs = 3
-	writeTestRevlogEntries(t, ch, numRevlogEntries)
-	writeTestForwardingPackages(t, ch, numFwdPkgs)
+	writeTestRevlogEntries(t, cdb, ch, numRevlogEntries)
+	writeTestForwardingPackages(t, cdb, ch, numFwdPkgs)
 
 	closeChannelForTest(t, cdb, ch)
 
@@ -224,7 +290,7 @@ func TestCloseChannelTombstoneWritePath(t *testing.T) {
 	require.Equal(t, ch.FundingOutpoint, closeSummary.ChanPoint)
 
 	// Bulk state preserved on disk — tombstoning's whole point.
-	require.Equal(t, numRevlogEntries, countRevlogEntries(t, ch))
+	require.Equal(t, numRevlogEntries, countRevlogEntries(t, cdb, ch))
 
 	packager := NewChannelPackager(ch.ShortChanID())
 	var fwdPkgs []*FwdPkg
@@ -281,7 +347,7 @@ func TestCloseChannelTombstoneRemovesFromOpenScans(t *testing.T) {
 	ch2 := createTestChannel(t, cdb, openChannelOption())
 
 	const numRevlogEntries = 5
-	writeTestRevlogEntries(t, ch1, numRevlogEntries)
+	writeTestRevlogEntries(t, cdb, ch1, numRevlogEntries)
 
 	openChans, err := cdb.FetchAllChannels()
 	require.NoError(t, err)
@@ -313,7 +379,7 @@ func TestCloseChannelTombstoneRemovesFromOpenScans(t *testing.T) {
 
 	// The bulk historical state stays put — that is the whole point of
 	// the tombstone path on these backends.
-	require.Equal(t, numRevlogEntries, countRevlogEntries(t, ch1))
+	require.Equal(t, numRevlogEntries, countRevlogEntries(t, cdb, ch1))
 
 	// The outpoint index for ch1 must flip to closed; ch2's stays open.
 	require.Equal(t, outpointClosed, readOutpointStatus(
@@ -380,14 +446,14 @@ func TestCloseChannelSync(t *testing.T) {
 	ch := createTestChannel(t, cdb, openChannelOption())
 
 	const numRevlogEntries = 4
-	writeTestRevlogEntries(t, ch, numRevlogEntries)
-	writeTestForwardingPackages(t, ch, 3)
+	writeTestRevlogEntries(t, cdb, ch, numRevlogEntries)
+	writeTestForwardingPackages(t, cdb, ch, 3)
 
 	closeChannelForTest(t, cdb, ch)
 
 	// The synchronous path wipes the chanBucket inline, so
 	// countRevlogEntries must report -1 (bucket is gone, not just empty).
-	require.Equal(t, -1, countRevlogEntries(t, ch),
+	require.Equal(t, -1, countRevlogEntries(t, cdb, ch),
 		"channel bucket must be deleted after sync close")
 
 	// Forwarding packages are wiped inline.
@@ -403,4 +469,25 @@ func TestCloseChannelSync(t *testing.T) {
 	require.Equal(t, outpointClosed, readOutpointStatus(
 		t, cdb, ch.FundingOutpoint,
 	))
+}
+
+// TestCanceledFundingSummarySCID keeps an unconfirmed funding cancellation
+// from reporting a routing SCID from its channel record.
+func TestCanceledFundingSummarySCID(t *testing.T) {
+	t.Parallel()
+
+	db, err := MakeTestDB(t)
+	require.NoError(t, err)
+	ch := createTestChannel(t, db.ChannelStateDB())
+	require.False(t, ch.ShortChanID().IsDefault())
+	summary := &ChannelCloseSummary{
+		ChanPoint: ch.FundingOutpoint,
+		RemotePub: ch.IdentityPub,
+		CloseType: FundingCanceled,
+	}
+	require.NoError(t, ch.CloseChannel(summary))
+	closed, err := db.ChannelStateDB().
+		FetchClosedChannel(&ch.FundingOutpoint)
+	require.NoError(t, err)
+	require.True(t, closed.ShortChanID.IsDefault())
 }

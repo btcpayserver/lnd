@@ -39,9 +39,10 @@ type ProtocolOptions struct {
 	// the new experimental RBF coop close feature.
 	RbfCoopClose bool `long:"rbf-coop-close" description:"if set, then lnd will signal that it supports the new RBF based coop close protocol"`
 
-	// NoAnchors should be set if we don't want to support opening or accepting
-	// channels having the anchor commitment type.
-	NoAnchors bool `long:"no-anchors" description:"disable support for anchor commitments"`
+	// NoAnchors is deprecated and no longer has any effect. Anchor
+	// commitments can no longer be disabled, as every commitment type
+	// below them is deprecated for new channels.
+	NoAnchors bool `long:"no-anchors" hidden:"true" description:"deprecated: anchor commitments can no longer be disabled"`
 
 	// NoScriptEnforcedLease should be set if we don't want to support
 	// opening or accepting channels having the script enforced commitment
@@ -97,6 +98,21 @@ type ProtocolOptions struct {
 	// with a zero rate, disables the global limiter.
 	OnionMsgGlobalBurstBytes uint64 `long:"onion-msg-global-burst-bytes" description:"token bucket burst for the global onion message limiter, in bytes; set both this and onion-msg-global-kbps to 0 to disable the global limiter"`
 
+	// OnionMsgFreebieKbps is the sustained rate, in decimal kilobits
+	// per second (1 Kbps = 1000 bits/s), of a single shared freebie
+	// token bucket that admits onion messages from peers without a
+	// fully open channel. Setting this to zero, together with a zero
+	// burst, disables the freebie slot (the default) and restores
+	// strict channel gating for strangers. This option is mutually
+	// exclusive with onion-msg-relay-all, which already admits
+	// strangers into the full per-peer pipeline.
+	OnionMsgFreebieKbps uint64 `long:"onion-msg-freebie-kbps" description:"sustained rate for the shared freebie onion message bucket that admits peers without a fully open channel, in decimal kilobits per second; set both this and onion-msg-freebie-burst-bytes to 0 to disable the freebie slot (the default); mutually exclusive with onion-msg-relay-all"`
+
+	// OnionMsgFreebieBurstBytes is the token bucket depth, in bytes,
+	// of the shared freebie onion message bucket. A value of zero,
+	// paired with a zero rate, disables the freebie slot.
+	OnionMsgFreebieBurstBytes uint64 `long:"onion-msg-freebie-burst-bytes" description:"token bucket burst for the shared freebie onion message bucket that admits peers without a fully open channel, in bytes; set both this and onion-msg-freebie-kbps to 0 to disable the freebie slot (the default)"`
+
 	// OnionMsgRelayAll disables the channel-presence gate on the onion
 	// message ingress path. When false (the default), incoming onion
 	// messages from peers that do not have at least one fully open
@@ -105,7 +121,14 @@ type ProtocolOptions struct {
 	// and the global rate limiter alone is easy to saturate. Setting
 	// this to true admits onion messages from any peer into the
 	// limiter pipeline, at the cost of that Sybil-resistance property.
-	OnionMsgRelayAll bool `long:"onion-msg-relay-all" description:"accept incoming onion messages from peers with no fully open channel; by default only peers with at least one active channel are admitted to the onion message ingress path"`
+	// This option is mutually exclusive with onion-msg-freebie-kbps,
+	// which covers the stranger-admission case via a narrower shared
+	// bucket instead of the full per-peer pipeline.
+	OnionMsgRelayAll bool `long:"onion-msg-relay-all" description:"accept incoming onion messages from peers with no fully open channel; by default only peers with at least one active channel are admitted to the onion message ingress path; mutually exclusive with onion-msg-freebie-kbps"`
+
+	// Bolt12Offers turns on BOLT 12 receive. The node opens the offer store
+	// and answers invoice requests for its own offers.
+	Bolt12Offers bool `long:"bolt12-offers" description:"receive BOLT 12 payments to offers of this node. Needs db.use-native-sql, onion messages and route blinding"`
 
 	// NoExperimentalAccountabilityOption disables experimental accountability.
 	NoExperimentalAccountabilityOption bool `long:"no-experimental-accountability" description:"do not forward experimental accountability signals"`
@@ -140,9 +163,11 @@ func (l *ProtocolOptions) Wumbo() bool {
 }
 
 // NoAnchorCommitments returns true if we have disabled support for the anchor
-// commitment type.
+// commitment type. Anchor commitments can no longer be turned off, so this
+// always returns false. The NoAnchors field is only kept around so that
+// configs which still set it continue to parse.
 func (l *ProtocolOptions) NoAnchorCommitments() bool {
-	return l.NoAnchors
+	return false
 }
 
 // NoScriptEnforcementLease returns true if we have disabled support for the
@@ -183,6 +208,11 @@ func (l *ProtocolOptions) NoRouteBlinding() bool {
 // NoOnionMessages returns true if onion messaging is disabled.
 func (l *ProtocolOptions) NoOnionMessages() bool {
 	return l.NoOnionMessagesOption
+}
+
+// Bolt12OffersEnabled reports whether BOLT 12 offers are enabled.
+func (l *ProtocolOptions) Bolt12OffersEnabled() bool {
+	return l.Bolt12Offers
 }
 
 // NoExpAccountability returns true if experimental accountability should be

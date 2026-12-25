@@ -8,17 +8,19 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/mempool"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/davecgh/go-spew/spew"
 	"github.com/lightningnetwork/lnd/chainio"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/lntypes"
@@ -239,7 +241,7 @@ type chainWatcherConfig struct {
 	// chanState is a snapshot of the persistent state of the channel that
 	// we're watching. In the event of an on-chain event, we'll query the
 	// database to ensure that we act using the most up to date state.
-	chanState *channeldb.OpenChannel
+	chanState *chanstate.OpenChannel
 
 	// notifier is a reference to the channel notifier that we'll use to be
 	// notified of output spends and when transactions are confirmed.
@@ -258,7 +260,7 @@ type chainWatcherConfig struct {
 
 	// isOurAddr is a function that returns true if the passed address is
 	// known to us.
-	isOurAddr func(btcutil.Address) bool
+	isOurAddr func(address.Address) bool
 
 	// extractStateNumHint extracts the encoded state hint using the passed
 	// obfuscater. This is used by the chain watcher to identify which
@@ -270,6 +272,10 @@ type chainWatcherConfig struct {
 
 	// auxResolver is used to supplement contract resolution.
 	auxResolver fn.Option[lnwallet.AuxContractResolver]
+
+	// auxSigner is an optional signer that can be used to determine
+	// channel-specific HTLC sighash types based on negotiated features.
+	auxSigner fn.Option[lnwallet.AuxSigner]
 
 	// auxCloser is used to finalize cooperative closes.
 	auxCloser fn.Option[AuxChanCloser]
@@ -657,7 +663,7 @@ type chainSet struct {
 
 // newChainSet creates a new chainSet given the current up to date channel
 // state.
-func newChainSet(chanState *channeldb.OpenChannel) (*chainSet, error) {
+func newChainSet(chanState *chanstate.OpenChannel) (*chainSet, error) {
 	// First, we'll grab the current unrevoked commitments for ourselves
 	// and the remote party.
 	localCommit, remoteCommit, err := chanState.LatestCommitments()
@@ -1168,6 +1174,7 @@ func (c *chainWatcher) handlePossibleBreach(commitSpend *chainntnfs.SpendDetail,
 	retribution, err := lnwallet.NewBreachRetribution(
 		c.cfg.chanState, broadcastStateNum, spendHeight,
 		commitSpend.SpendingTx, c.cfg.auxLeafStore, c.cfg.auxResolver,
+		c.cfg.auxSigner,
 	)
 
 	switch {
@@ -1255,6 +1262,17 @@ func (c *chainWatcher) handleUnknownRemoteState(
 			commitPoint.SerializeCompressed(),
 			c.cfg.chanState.FundingOutpoint)
 	} else {
+		// Tweakless recovery skips reestablishment, so it must record
+		// lost-state evidence itself before the close is archived. The
+		// legacy path obtains this marker with its commitment point.
+		err := c.cfg.chanState.ApplyChanStatus(
+			chanstate.ChanStatusLocalDataLoss,
+		)
+		if err != nil {
+			return false, fmt.Errorf("unable to mark local data "+
+				"loss: %w", err)
+		}
+
 		log.Infof("ChannelPoint(%v) is tweakless, "+
 			"moving to sweep directly on chain",
 			c.cfg.chanState.FundingOutpoint)
@@ -1402,8 +1420,16 @@ func (c *chainWatcher) finalizeCoopClose(aux AuxChanCloser,
 		}
 	}
 
+	// The fee of the close transaction is what the channel capacity
+	// doesn't pay out.
+	closeFee := chanState.Capacity
+	for _, out := range closeTx.TxOut {
+		closeFee -= btcutil.Amount(out.Value)
+	}
+
 	desc := types.AuxCloseDesc{
 		AuxShutdownReq:    req,
+		CloseFee:          closeFee,
 		LocalCloseOutput:  localCloseOutput,
 		RemoteCloseOutput: remoteCloseOutput,
 	}
@@ -1582,7 +1608,7 @@ func (c *chainWatcher) dispatchLocalForceClose(
 	forceClose, err := lnwallet.NewLocalForceCloseSummary(
 		c.cfg.chanState, c.cfg.signer, commitSpend.SpendingTx,
 		uint32(commitSpend.SpendingHeight), stateNum,
-		c.cfg.auxLeafStore, c.cfg.auxResolver,
+		c.cfg.auxLeafStore, c.cfg.auxResolver, c.cfg.auxSigner,
 	)
 	if err != nil {
 		return err
@@ -1689,6 +1715,7 @@ func (c *chainWatcher) dispatchRemoteForceClose(
 	uniClose, err := lnwallet.NewUnilateralCloseSummary(
 		c.cfg.chanState, c.cfg.signer, commitSpend, remoteCommit,
 		commitPoint, c.cfg.auxLeafStore, c.cfg.auxResolver,
+		c.cfg.auxSigner,
 	)
 	if err != nil {
 		return err
@@ -1845,7 +1872,7 @@ func (c *chainWatcher) waitForCommitmentPoint() *btcec.PublicKey {
 }
 
 // deriveFundingPkScript derives the script used in the funding output.
-func deriveFundingPkScript(chanState *channeldb.OpenChannel) ([]byte, error) {
+func deriveFundingPkScript(chanState *chanstate.OpenChannel) ([]byte, error) {
 	localKey := chanState.LocalChanCfg.MultiSigKey.PubKey
 	remoteKey := chanState.RemoteChanCfg.MultiSigKey.PubKey
 

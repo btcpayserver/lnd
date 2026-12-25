@@ -4,8 +4,8 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/lightningnetwork/lnd/keychain"
 )
 
@@ -75,7 +75,7 @@ func (s *SecretKeyRing) SignMessageCompact(_ keychain.KeyLocator,
 
 // SignMessageSchnorr signs the passed message and ignores the KeyDescriptor.
 func (s *SecretKeyRing) SignMessageSchnorr(_ keychain.KeyLocator,
-	msg []byte, doubleHash bool, taprootTweak []byte,
+	msg []byte, doubleHash bool, taprootTweak []byte, mulTweak []byte,
 	tag []byte) (*schnorr.Signature, error) {
 
 	var digest []byte
@@ -90,6 +90,13 @@ func (s *SecretKeyRing) SignMessageSchnorr(_ keychain.KeyLocator,
 	}
 
 	privKey := s.RootKey
+	if len(mulTweak) > 0 {
+		var err error
+		privKey, err = keychain.MulTweakPrivKey(privKey, mulTweak)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if len(taprootTweak) > 0 {
 		privKey = txscript.TweakTaprootPrivKey(*privKey, taprootTweak)
 	}

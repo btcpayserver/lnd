@@ -8,7 +8,7 @@ import (
 	"sync"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/lnwire"
@@ -271,8 +271,12 @@ func deriveBlindedRouteFinalHopForwardingInfo(
 		}
 	}
 
+	// The registry rebuilds a BOLT 12 invoice from the optional envelope.
+	invoiceEnvelope := routeData.InvoiceEnvelope.ValOpt().UnwrapOr(nil)
+
 	payload.FwdInfo = ForwardingInfo{
-		PathID: pathID,
+		PathID:          pathID,
+		InvoiceEnvelope: invoiceEnvelope,
 	}
 
 	return payload, routeRole, nil
@@ -719,7 +723,7 @@ func (p *OnionProcessor) ReconstructHopIterator(r io.Reader, rHash []byte,
 
 	// Attempt to process the Sphinx packet. We include the payment hash of
 	// the HTLC as it's authenticated within the Sphinx packet itself as
-	// associated data in order to thwart attempts a replay attacks. In the
+	// associated data in order to thwart replay attacks. In the
 	// case of a replay, an attacker is *forced* to use the same payment
 	// hash twice, thereby losing their money entirely.
 	sphinxPacket, err := p.router.ReconstructOnionPacket(
@@ -760,10 +764,74 @@ type DecodeHopIteratorResponse struct {
 // Result returns the (HopIterator, lnwire.FailCode) tuple, which should
 // correspond to the index of a particular DecodeHopIteratorRequest.
 //
-// NOTE: The HopIterator should be considered invalid if the fail code is
-// anything but lnwire.CodeNone.
+// NOTE: A replay response retains its iterator so callers can reconcile an
+// outcome recorded before a forwarding package's processed marker. Other
+// failed responses have a nil iterator.
 func (r *DecodeHopIteratorResponse) Result() (Iterator, lnwire.FailCode) {
 	return r.HopIterator, r.FailCode
+}
+
+// DecodeHopIterator attempts to decode a valid sphinx packet from the passed
+// io.Reader instance using the rHash as the associated data when checking the
+// relevant MACs during the decoding process.
+func (p *OnionProcessor) DecodeHopIterator(r io.Reader, rHash []byte,
+	incomingCltv uint32, incomingAmount lnwire.MilliSatoshi,
+	blindingPoint lnwire.BlindingPointRecord) (Iterator, lnwire.FailCode) {
+
+	onionPkt := &sphinx.OnionPacket{}
+	if err := onionPkt.Decode(r); err != nil {
+		switch {
+		case errors.Is(err, sphinx.ErrInvalidOnionVersion):
+			return nil, lnwire.CodeInvalidOnionVersion
+		case errors.Is(err, sphinx.ErrInvalidOnionKey):
+			return nil, lnwire.CodeInvalidOnionKey
+		default:
+			log.Errorf("unable to decode onion packet: %v", err)
+			return nil, lnwire.CodeInvalidOnionKey
+		}
+	}
+
+	// If a blinding point was provided in the update_add_htlc message,
+	// pass it through so the sphinx router can derive the correct shared
+	// secret for blinded hops.
+	var opts []sphinx.ProcessOnionOpt
+	blindingPoint.WhenSome(func(
+		b tlv.RecordT[lnwire.BlindingPointTlvType,
+			*btcec.PublicKey]) {
+
+		opts = append(opts, sphinx.WithBlindingPoint(b.Val))
+	})
+
+	// Attempt to process the Sphinx packet. We include the payment hash of
+	// the HTLC as it's authenticated within the Sphinx packet itself as
+	// associated data in order to thwart replay attacks. In the
+	// case of a replay, an attacker is *forced* to use the same payment
+	// hash twice, thereby losing their money entirely.
+	sphinxPacket, err := p.router.ProcessOnionPacket(
+		onionPkt, rHash, incomingCltv, opts...,
+	)
+	if err != nil {
+		switch {
+		case errors.Is(err, sphinx.ErrInvalidOnionVersion):
+			return nil, lnwire.CodeInvalidOnionVersion
+		case errors.Is(err, sphinx.ErrInvalidOnionHMAC):
+			return nil, lnwire.CodeInvalidOnionHmac
+		case errors.Is(err, sphinx.ErrInvalidOnionKey):
+			return nil, lnwire.CodeInvalidOnionKey
+		default:
+			log.Errorf("unable to process onion packet: %v", err)
+			return nil, lnwire.CodeInvalidOnionKey
+		}
+	}
+
+	return makeSphinxHopIterator(p.router, onionPkt, sphinxPacket,
+		BlindingKit{
+			Processor:         p.router,
+			UpdateAddBlinding: blindingPoint,
+			IncomingAmount:    incomingAmount,
+			IncomingCltv:      incomingCltv,
+		}, rHash,
+	), lnwire.CodeNone
 }
 
 // DecodeHopIterators performs batched decoding and validation of incoming
@@ -896,6 +964,19 @@ func (p *OnionProcessor) DecodeHopIterators(id []byte,
 			continue
 		}
 
+		// Construct the iterator before classifying a replay. A
+		// retained
+		// forwarding package may need the decoded payload to locate an
+		// exact outcome recorded by an older version.
+		resp.HopIterator = makeSphinxHopIterator(
+			p.router, &onionPkts[i], &packets[i], BlindingKit{
+				Processor:         p.router,
+				UpdateAddBlinding: reqs[i].BlindingPoint,
+				IncomingAmount:    reqs[i].IncomingAmount,
+				IncomingCltv:      reqs[i].IncomingCltv,
+			}, reqs[i].RHash,
+		)
+
 		// If this index is contained in the replay set, and it is not a
 		// reforwarding on startup, mark it with a permanent channel
 		// failure error code. We infer that the offending error was due
@@ -914,17 +995,6 @@ func (p *OnionProcessor) DecodeHopIterators(id []byte,
 			resp.FailCode = lnwire.CodeInvalidOnionVersion
 			continue
 		}
-
-		// Finally, construct a hop iterator from our processed sphinx
-		// packet, simultaneously caching the original onion packet.
-		resp.HopIterator = makeSphinxHopIterator(
-			p.router, &onionPkts[i], &packets[i], BlindingKit{
-				Processor:         p.router,
-				UpdateAddBlinding: reqs[i].BlindingPoint,
-				IncomingAmount:    reqs[i].IncomingAmount,
-				IncomingCltv:      reqs[i].IncomingCltv,
-			}, reqs[i].RHash,
-		)
 	}
 
 	return resps, nil

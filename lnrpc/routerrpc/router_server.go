@@ -10,8 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/lightningnetwork/lnd/aliasmgr"
 	"github.com/lightningnetwork/lnd/fn/v2"
@@ -155,6 +155,10 @@ var (
 		"/routerrpc.Router/XDeleteLocalChanAliases": {{
 			Entity: "offchain",
 			Action: "write",
+		}},
+		"/routerrpc.Router/XFindBaseLocalChanAlias": {{
+			Entity: "offchain",
+			Action: "read",
 		}},
 		"/routerrpc.Router/DeleteForwardingHistory": {{
 			Entity: "offchain",
@@ -436,12 +440,15 @@ func (s *Server) EstimateRouteFee(ctx context.Context,
 			return nil, errors.New("amount must be greater than 0")
 
 		default:
-			return s.probeDestination(req.Dest, req.AmtSat)
+			return s.probeDestination(
+				req.Dest, req.AmtSat, req.OutgoingChanIds,
+			)
 		}
 
 	case isProbeInvoice:
 		return s.probePaymentRequest(
 			ctx, req.PaymentRequest, req.Timeout,
+			req.OutgoingChanIds,
 		)
 	}
 
@@ -450,8 +457,8 @@ func (s *Server) EstimateRouteFee(ctx context.Context,
 
 // probeDestination estimates fees along a route to a destination based on the
 // contents of the local graph.
-func (s *Server) probeDestination(dest []byte, amtSat int64) (*RouteFeeResponse,
-	error) {
+func (s *Server) probeDestination(dest []byte, amtSat int64,
+	outgoingChanIDs []uint64) (*RouteFeeResponse, error) {
 
 	destNode, err := route.NewVertexFromBytes(dest)
 	if err != nil {
@@ -466,14 +473,16 @@ func (s *Server) probeDestination(dest []byte, amtSat int64) (*RouteFeeResponse,
 	// that target amount, we'll only request a single route. Set a
 	// restriction for the default CLTV limit, otherwise we can find a route
 	// that exceeds it and is useless to us.
-	mc := s.cfg.RouterBackend.MissionControl
+	backend := s.cfg.RouterBackend
+	mc := backend.MissionControl
 	routeReq, err := routing.NewRouteRequest(
-		s.cfg.RouterBackend.SelfNode, &destNode, amtMsat, 0,
+		backend.SelfNode, &destNode, amtMsat, 0,
 		&routing.RestrictParams{
-			FeeLimit:          routeFeeLimitSat,
-			CltvLimit:         s.cfg.RouterBackend.MaxTotalTimelock,
-			ProbabilitySource: mc.GetProbability,
-		}, nil, nil, nil, s.cfg.RouterBackend.DefaultFinalCltvDelta,
+			FeeLimit:           routeFeeLimitSat,
+			CltvLimit:          backend.MaxTotalTimelock,
+			ProbabilitySource:  mc.GetProbability,
+			OutgoingChannelIDs: outgoingChanIDs,
+		}, nil, nil, nil, backend.DefaultFinalCltvDelta,
 	)
 	if err != nil {
 		return nil, err
@@ -510,10 +519,11 @@ func (s *Server) probeDestination(dest []byte, amtSat int64) (*RouteFeeResponse,
 // identify LSPs, the probe payment might use a different node id as the
 // final destination (the assumed LSP node id).
 func (s *Server) probePaymentRequest(ctx context.Context, paymentRequest string,
-	timeout uint32) (*RouteFeeResponse, error) {
+	timeout uint32, outgoingChanIDs []uint64) (*RouteFeeResponse, error) {
 
 	return s.probePaymentRequestWithSender(
-		ctx, paymentRequest, timeout, s.sendProbePayment,
+		ctx, paymentRequest, timeout, outgoingChanIDs,
+		s.sendProbePayment,
 	)
 }
 
@@ -528,7 +538,7 @@ type probePaymentSender func(context.Context,
 // probePaymentRequest. The sender is injected so tests can inspect generated
 // probe requests without invoking the full payment lifecycle.
 func (s *Server) probePaymentRequestWithSender(ctx context.Context,
-	paymentRequest string, timeout uint32,
+	paymentRequest string, timeout uint32, outgoingChanIDs []uint64,
 	sendProbePayment probePaymentSender) (*RouteFeeResponse, error) {
 
 	payReq, err := zpay32.Decode(
@@ -563,6 +573,7 @@ func (s *Server) probePaymentRequestWithSender(ctx context.Context,
 		FeeLimitSat:      routeFeeLimitSat,
 		FinalCltvDelta:   int32(payReq.MinFinalCLTVExpiry()),
 		DestFeatures:     MarshalFeatures(payReq.Features),
+		OutgoingChanIds:  outgoingChanIDs,
 	}
 
 	// If the payment addresses is specified, then we'll also populate that
@@ -643,6 +654,7 @@ func (s *Server) probePaymentRequestWithSender(ctx context.Context,
 			FeeLimitSat:      probeRequest.FeeLimitSat,
 			FinalCltvDelta:   int32(lspHint.CLTVExpiryDelta),
 			DestFeatures:     probeRequest.DestFeatures,
+			OutgoingChanIds:  probeRequest.OutgoingChanIds,
 		}
 
 		// Copy the payment address if present.
@@ -1723,10 +1735,20 @@ func (s *Server) BuildRoute(_ context.Context,
 		firstHopBlob = fn.Some(firstHopData)
 	}
 
+	// Default to the router's own identity as the route source.
+	sourceNode := s.cfg.RouterBackend.SelfNode
+	if len(req.SourcePubKey) != 0 {
+		src, err := route.NewVertexFromBytes(req.SourcePubKey)
+		if err != nil {
+			return nil, err
+		}
+		sourceNode = src
+	}
+
 	// Build the route and return it to the caller.
 	route, err := s.cfg.Router.BuildRoute(
-		amt, hops, outgoingChan, req.FinalCltvDelta, payAddr,
-		firstHopBlob,
+		sourceNode, amt, hops, outgoingChan, req.FinalCltvDelta,
+		payAddr, firstHopBlob,
 	)
 	if err != nil {
 		return nil, err

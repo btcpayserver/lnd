@@ -4,40 +4,33 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"crypto/x509"
 	"errors"
 	"fmt"
-	"os"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr/musig2"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/btcutil/hdkeychain"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	basewallet "github.com/btcsuite/btcwallet/wallet"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/keychain"
-	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lnrpc/signrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/walletrpc"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/btcwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/lightningnetwork/lnd/lnwire"
-	"github.com/lightningnetwork/lnd/macaroons"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
-	"gopkg.in/macaroon.v2"
 )
 
 var (
@@ -72,8 +65,7 @@ type RPCKeyRing struct {
 
 	rpcTimeout time.Duration
 
-	signerClient signrpc.SignerClient
-	walletClient walletrpc.WalletKitClient
+	remoteSignerConn RemoteSignerConnection
 }
 
 var _ keychain.SecretKeyRing = (*RPCKeyRing)(nil)
@@ -92,25 +84,15 @@ func (r *RPCKeyRing) UnwrapWalletController() lnwallet.WalletController {
 // delegates any signing or ECDH operations to the remove signer through RPC.
 func NewRPCKeyRing(watchOnlyKeyRing keychain.SecretKeyRing,
 	watchOnlyWalletController lnwallet.WalletController,
-	remoteSigner *lncfg.RemoteSigner,
+	remoteSignerConn RemoteSignerConnection,
 	netParams *chaincfg.Params) (*RPCKeyRing, error) {
-
-	rpcConn, err := connectRPC(
-		remoteSigner.RPCHost, remoteSigner.TLSCertPath,
-		remoteSigner.MacaroonPath, remoteSigner.Timeout,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("error connecting to the remote "+
-			"signing node through RPC: %v", err)
-	}
 
 	return &RPCKeyRing{
 		WalletController: watchOnlyWalletController,
 		watchOnlyKeyRing: watchOnlyKeyRing,
 		netParams:        netParams,
-		rpcTimeout:       remoteSigner.Timeout,
-		signerClient:     signrpc.NewSignerClient(rpcConn),
-		walletClient:     walletrpc.NewWalletKitClient(rpcConn),
+		rpcTimeout:       remoteSignerConn.RequestTimeout(),
+		remoteSignerConn: remoteSignerConn,
 	}, nil
 }
 
@@ -122,7 +104,7 @@ func NewRPCKeyRing(watchOnlyKeyRing keychain.SecretKeyRing,
 // p2wsh, etc. The account parameter must be non-empty as it determines
 // which account the address should be generated from.
 func (r *RPCKeyRing) NewAddress(addrType lnwallet.AddressType, change bool,
-	account string) (btcutil.Address, error) {
+	account string) (address.Address, error) {
 
 	return r.WalletController.NewAddress(addrType, change, account)
 }
@@ -221,13 +203,13 @@ func (r *RPCKeyRing) SignPsbt(packet *psbt.Packet) ([]uint32, error) {
 		return nil, fmt.Errorf("error serializing PSBT: %w", err)
 	}
 
-	resp, err := r.walletClient.SignPsbt(ctxt, &walletrpc.SignPsbtRequest{
-		FundedPsbt: buf.Bytes(),
-	})
+	resp, err := r.remoteSignerConn.SignPsbt(ctxt,
+		&walletrpc.SignPsbtRequest{FundedPsbt: buf.Bytes()},
+	)
 	if err != nil {
 		considerShutdown(err)
 		return nil, fmt.Errorf("error signing PSBT in remote signer "+
-			"instance: %v", err)
+			"instance: %w", err)
 	}
 
 	signedPacket, err := psbt.NewFromRawBytes(
@@ -258,7 +240,7 @@ func (r *RPCKeyRing) SignPsbt(packet *psbt.Packet) ([]uint32, error) {
 //
 // NOTE: This is a part of the WalletController interface.
 func (r *RPCKeyRing) CreateAccount(waddrmgr.KeyScope,
-	string) (*waddrmgr.AccountProperties, error) {
+	string) (*basewallet.AccountInfo, error) {
 
 	return nil, ErrRemoteSigningAccountCreation
 }
@@ -299,7 +281,10 @@ func (r *RPCKeyRing) FinalizePsbt(packet *psbt.Packet, _ string) error {
 	// ones to sign. If there is any input without witness data that we
 	// cannot sign because it's not our UTXO, this will be a hard failure.
 	tx := packet.UnsignedTx
-	prevOutFetcher := basewallet.PsbtPrevOutputFetcher(packet)
+	prevOutFetcher, err := basewallet.PsbtPrevOutputFetcher(packet)
+	if err != nil {
+		return err
+	}
 	sigHashes := txscript.NewTxSigHashes(tx, prevOutFetcher)
 	for idx, txIn := range tx.TxIn {
 		in := packet.Inputs[idx]
@@ -373,7 +358,7 @@ func (r *RPCKeyRing) FinalizePsbt(packet *psbt.Packet, _ string) error {
 		script, err := r.ComputeInputScript(tx, signDesc)
 		if err != nil {
 			return fmt.Errorf("error computing input script for "+
-				"input %d: %v", idx, err)
+				"input %d: %w", idx, err)
 		}
 
 		// Serialize the witness format from the stack representation to
@@ -385,12 +370,58 @@ func (r *RPCKeyRing) FinalizePsbt(packet *psbt.Packet, _ string) error {
 		}
 		packet.Inputs[idx].FinalScriptWitness = witnessBytes.Bytes()
 		packet.Inputs[idx].FinalScriptSig = script.SigScript
+		packet.Inputs[idx].PartialSigs = nil
+		packet.Inputs[idx].SighashType = 0
+		packet.Inputs[idx].RedeemScript = nil
+		packet.Inputs[idx].WitnessScript = nil
+		packet.Inputs[idx].Bip32Derivation = nil
+		packet.Inputs[idx].TaprootKeySpendSig = nil
+		packet.Inputs[idx].TaprootScriptSpendSig = nil
+		packet.Inputs[idx].TaprootLeafScript = nil
+		packet.Inputs[idx].TaprootBip32Derivation = nil
+		packet.Inputs[idx].TaprootInternalKey = nil
+		packet.Inputs[idx].TaprootMerkleRoot = nil
+	}
+
+	// If any unfinalized input remains with witness UTXO and BIP32
+	// derivation information (for example, a multisig P2WSH input whose
+	// script address is not tracked in the local wallet's UTXO set), ask
+	// the remote signer to sign via SignPsbt before finalization. Inputs
+	// owned by the wallet already have FinalScriptWitness populated above
+	// and will be skipped by the remote signer.
+	var hasUnfinalizedBip32 bool
+	for idx := range packet.Inputs {
+		in := &packet.Inputs[idx]
+		if len(in.FinalScriptWitness) > 0 ||
+			len(in.FinalScriptSig) > 0 {
+
+			continue
+		}
+		if in.WitnessUtxo != nil && len(in.Bip32Derivation) > 0 {
+			hasUnfinalizedBip32 = true
+			break
+		}
+	}
+
+	var signErr error
+	if hasUnfinalizedBip32 {
+		_, signErr = r.SignPsbt(packet)
+		if signErr != nil {
+			log.Warnf("FinalizePsbt: remote SignPsbt failed: %v",
+				signErr)
+		}
 	}
 
 	// Make sure the PSBT itself thinks it's finalized and ready to be
 	// broadcast.
 	err = psbt.MaybeFinalizeAll(packet)
 	if err != nil {
+		if signErr != nil {
+			return fmt.Errorf("error finalizing PSBT: %w "+
+				"(prior remote SignPsbt error: %w)", err,
+				signErr)
+		}
+
 		return fmt.Errorf("error finalizing PSBT: %w", err)
 	}
 
@@ -449,11 +480,11 @@ func (r *RPCKeyRing) ECDH(keyDesc keychain.KeyDescriptor,
 		req.KeyDesc.RawKeyBytes = keyDesc.PubKey.SerializeCompressed()
 	}
 
-	resp, err := r.signerClient.DeriveSharedKey(ctxt, req)
+	resp, err := r.remoteSignerConn.DeriveSharedKey(ctxt, req)
 	if err != nil {
 		considerShutdown(err)
 		return key, fmt.Errorf("error deriving shared key in remote "+
-			"signer instance: %v", err)
+			"signer instance: %w", err)
 	}
 
 	copy(key[:], resp.SharedKey)
@@ -472,18 +503,20 @@ func (r *RPCKeyRing) SignMessage(keyLoc keychain.KeyLocator,
 	ctxt, cancel := context.WithTimeout(context.Background(), r.rpcTimeout)
 	defer cancel()
 
-	resp, err := r.signerClient.SignMessage(ctxt, &signrpc.SignMessageReq{
-		Msg: msg,
-		KeyLoc: &signrpc.KeyLocator{
-			KeyFamily: int32(keyLoc.Family),
-			KeyIndex:  int32(keyLoc.Index),
+	resp, err := r.remoteSignerConn.SignMessage(ctxt,
+		&signrpc.SignMessageReq{
+			Msg: msg,
+			KeyLoc: &signrpc.KeyLocator{
+				KeyFamily: int32(keyLoc.Family),
+				KeyIndex:  int32(keyLoc.Index),
+			},
+			DoubleHash: doubleHash,
 		},
-		DoubleHash: doubleHash,
-	})
+	)
 	if err != nil {
 		considerShutdown(err)
 		return nil, fmt.Errorf("error signing message in remote "+
-			"signer instance: %v", err)
+			"signer instance: %w", err)
 	}
 
 	wireSig, err := lnwire.NewSigFromECDSARawSignature(resp.Signature)
@@ -518,19 +551,21 @@ func (r *RPCKeyRing) SignMessageCompact(keyLoc keychain.KeyLocator,
 	ctxt, cancel := context.WithTimeout(context.Background(), r.rpcTimeout)
 	defer cancel()
 
-	resp, err := r.signerClient.SignMessage(ctxt, &signrpc.SignMessageReq{
-		Msg: msg,
-		KeyLoc: &signrpc.KeyLocator{
-			KeyFamily: int32(keyLoc.Family),
-			KeyIndex:  int32(keyLoc.Index),
+	resp, err := r.remoteSignerConn.SignMessage(ctxt,
+		&signrpc.SignMessageReq{
+			Msg: msg,
+			KeyLoc: &signrpc.KeyLocator{
+				KeyFamily: int32(keyLoc.Family),
+				KeyIndex:  int32(keyLoc.Index),
+			},
+			DoubleHash: doubleHash,
+			CompactSig: true,
 		},
-		DoubleHash: doubleHash,
-		CompactSig: true,
-	})
+	)
 	if err != nil {
 		considerShutdown(err)
 		return nil, fmt.Errorf("error signing message in remote "+
-			"signer instance: %v", err)
+			"signer instance: %w", err)
 	}
 
 	// The signature in the response is zbase32 encoded, so we need to
@@ -545,23 +580,26 @@ func (r *RPCKeyRing) SignMessageCompact(keyLoc keychain.KeyLocator,
 //
 // NOTE: This method is part of the keychain.MessageSignerRing interface.
 func (r *RPCKeyRing) SignMessageSchnorr(keyLoc keychain.KeyLocator,
-	msg []byte, doubleHash bool, taprootTweak []byte,
+	msg []byte, doubleHash bool, taprootTweak []byte, mulTweak []byte,
 	tag []byte) (*schnorr.Signature, error) {
 
 	ctxt, cancel := context.WithTimeout(context.Background(), r.rpcTimeout)
 	defer cancel()
 
-	resp, err := r.signerClient.SignMessage(ctxt, &signrpc.SignMessageReq{
-		Msg: msg,
-		KeyLoc: &signrpc.KeyLocator{
-			KeyFamily: int32(keyLoc.Family),
-			KeyIndex:  int32(keyLoc.Index),
+	resp, err := r.remoteSignerConn.SignMessage(ctxt,
+		&signrpc.SignMessageReq{
+			Msg: msg,
+			KeyLoc: &signrpc.KeyLocator{
+				KeyFamily: int32(keyLoc.Family),
+				KeyIndex:  int32(keyLoc.Index),
+			},
+			DoubleHash:         doubleHash,
+			SchnorrSig:         true,
+			SchnorrSigTapTweak: taprootTweak,
+			SchnorrSigMulTweak: mulTweak,
+			Tag:                tag,
 		},
-		DoubleHash:         doubleHash,
-		SchnorrSig:         true,
-		SchnorrSigTapTweak: taprootTweak,
-		Tag:                tag,
-	})
+	)
 	if err != nil {
 		considerShutdown(err)
 		return nil, fmt.Errorf("error signing message in remote "+
@@ -625,17 +663,17 @@ func (r *RPCKeyRing) SignOutputRaw(tx *wire.MsgTx,
 func (r *RPCKeyRing) ComputeInputScript(tx *wire.MsgTx,
 	signDesc *input.SignDescriptor) (*input.Script, error) {
 
-	addr, witnessProgram, sigScript, err := r.WalletController.ScriptForOutput(
+	scriptInfo, err := r.WalletController.ScriptForOutput(
 		signDesc.Output,
 	)
 	if err != nil {
 		return nil, err
 	}
-	signDesc.WitnessScript = witnessProgram
+	signDesc.WitnessScript = scriptInfo.WitnessProgram
 
 	// If this is a p2tr address, then it must be a BIP0086 key spend if we
 	// are coming through this path (instead of SignOutputRaw).
-	switch addr.AddrType() {
+	switch scriptInfo.AddrType {
 	case waddrmgr.TaprootPubKey:
 		signDesc.SignMethod = input.TaprootKeySpendBIP0086SignMethod
 		signDesc.WitnessScript = nil
@@ -643,7 +681,7 @@ func (r *RPCKeyRing) ComputeInputScript(tx *wire.MsgTx,
 		sig, err := r.remoteSign(tx, signDesc, nil)
 		if err != nil {
 			return nil, fmt.Errorf("error signing with remote"+
-				"instance: %v", err)
+				"instance: %w", err)
 		}
 
 		rawSig := sig.Serialize()
@@ -664,7 +702,7 @@ func (r *RPCKeyRing) ComputeInputScript(tx *wire.MsgTx,
 
 	// Let's give the TX to the remote instance now, so it can sign the
 	// input.
-	sig, err := r.remoteSign(tx, signDesc, witnessProgram)
+	sig, err := r.remoteSign(tx, signDesc, scriptInfo.WitnessProgram)
 	if err != nil {
 		return nil, fmt.Errorf("error signing with remote instance: %w",
 			err)
@@ -676,9 +714,9 @@ func (r *RPCKeyRing) ComputeInputScript(tx *wire.MsgTx,
 	return &input.Script{
 		Witness: wire.TxWitness{
 			append(sig.Serialize(), byte(signDesc.HashType)),
-			addr.PubKey().SerializeCompressed(),
+			scriptInfo.PubKey.SerializeCompressed(),
 		},
-		SigScript: sigScript,
+		SigScript: scriptInfo.SigScript,
 	}, nil
 }
 
@@ -746,11 +784,11 @@ func (r *RPCKeyRing) MuSig2CreateSession(bipVersion input.MuSig2Version,
 	ctxt, cancel := context.WithTimeout(context.Background(), r.rpcTimeout)
 	defer cancel()
 
-	resp, err := r.signerClient.MuSig2CreateSession(ctxt, req)
+	resp, err := r.remoteSignerConn.MuSig2CreateSession(ctxt, req)
 	if err != nil {
 		considerShutdown(err)
 		return nil, fmt.Errorf("error creating MuSig2 session in "+
-			"remote signer instance: %v", err)
+			"remote signer instance: %w", err)
 	}
 
 	// De-Serialize all the info back into our native struct.
@@ -800,11 +838,11 @@ func (r *RPCKeyRing) MuSig2RegisterNonces(sessionID input.MuSig2SessionID,
 	ctxt, cancel := context.WithTimeout(context.Background(), r.rpcTimeout)
 	defer cancel()
 
-	resp, err := r.signerClient.MuSig2RegisterNonces(ctxt, req)
+	resp, err := r.remoteSignerConn.MuSig2RegisterNonces(ctxt, req)
 	if err != nil {
 		considerShutdown(err)
 		return false, fmt.Errorf("error registering MuSig2 nonces in "+
-			"remote signer instance: %v", err)
+			"remote signer instance: %w", err)
 	}
 
 	return resp.HaveAllNonces, nil
@@ -825,12 +863,12 @@ func (r *RPCKeyRing) MuSig2RegisterCombinedNonce(
 	ctxt, cancel := context.WithTimeout(context.Background(), r.rpcTimeout)
 	defer cancel()
 
-	_, err := r.signerClient.MuSig2RegisterCombinedNonce(ctxt, req)
+	_, err := r.remoteSignerConn.MuSig2RegisterCombinedNonce(ctxt, req)
 	if err != nil {
 		considerShutdown(err)
 
 		return fmt.Errorf("error registering MuSig2 combined nonce "+
-			"in remote signer instance: %v", err)
+			"in remote signer instance: %w", err)
 	}
 
 	return nil
@@ -848,12 +886,12 @@ func (r *RPCKeyRing) MuSig2GetCombinedNonce(sessionID input.MuSig2SessionID) (
 	ctxt, cancel := context.WithTimeout(context.Background(), r.rpcTimeout)
 	defer cancel()
 
-	resp, err := r.signerClient.MuSig2GetCombinedNonce(ctxt, req)
+	resp, err := r.remoteSignerConn.MuSig2GetCombinedNonce(ctxt, req)
 	if err != nil {
 		considerShutdown(err)
 
 		return [musig2.PubNonceSize]byte{}, fmt.Errorf("error getting "+
-			"MuSig2 combined nonce from remote signer instance: %v",
+			"MuSig2 combined nonce from remote signer instance: %w",
 			err)
 	}
 
@@ -884,11 +922,11 @@ func (r *RPCKeyRing) MuSig2Sign(sessionID input.MuSig2SessionID,
 	ctxt, cancel := context.WithTimeout(context.Background(), r.rpcTimeout)
 	defer cancel()
 
-	resp, err := r.signerClient.MuSig2Sign(ctxt, req)
+	resp, err := r.remoteSignerConn.MuSig2Sign(ctxt, req)
 	if err != nil {
 		considerShutdown(err)
 		return nil, fmt.Errorf("error signing MuSig2 session in "+
-			"remote signer instance: %v", err)
+			"remote signer instance: %w", err)
 	}
 
 	partialSig, err := input.DeserializePartialSignature(
@@ -896,7 +934,7 @@ func (r *RPCKeyRing) MuSig2Sign(sessionID input.MuSig2SessionID,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("error parsing partial signature from "+
-			"remote signer: %v", err)
+			"remote signer: %w", err)
 	}
 
 	return partialSig, nil
@@ -920,7 +958,7 @@ func (r *RPCKeyRing) MuSig2CombineSig(sessionID input.MuSig2SessionID,
 		rawSig, err := input.SerializePartialSignature(partialSig)
 		if err != nil {
 			return nil, false, fmt.Errorf("error serializing "+
-				"partial signature: %v", err)
+				"partial signature: %w", err)
 		}
 		req.OtherPartialSignatures[idx] = rawSig[:]
 	}
@@ -928,11 +966,11 @@ func (r *RPCKeyRing) MuSig2CombineSig(sessionID input.MuSig2SessionID,
 	ctxt, cancel := context.WithTimeout(context.Background(), r.rpcTimeout)
 	defer cancel()
 
-	resp, err := r.signerClient.MuSig2CombineSig(ctxt, req)
+	resp, err := r.remoteSignerConn.MuSig2CombineSig(ctxt, req)
 	if err != nil {
 		considerShutdown(err)
 		return nil, false, fmt.Errorf("error combining MuSig2 "+
-			"signatures in remote signer instance: %v", err)
+			"signatures in remote signer instance: %w", err)
 	}
 
 	// The final signature is only available when we have all the other
@@ -944,10 +982,25 @@ func (r *RPCKeyRing) MuSig2CombineSig(sessionID input.MuSig2SessionID,
 	finalSig, err := schnorr.ParseSignature(resp.FinalSignature)
 	if err != nil {
 		return nil, false, fmt.Errorf("error parsing final signature: "+
-			"%v", err)
+			"%w", err)
 	}
 
 	return finalSig, resp.HaveAllSignatures, nil
+}
+
+// Ping verifies that the remote signer is still responsive.
+func (r *RPCKeyRing) Ping(ctx context.Context, timeout time.Duration) error {
+	return r.remoteSignerConn.Ping(ctx, timeout)
+}
+
+// ReadySignal returns a channel that signals once the wallet is ready to be
+// used, i.e. once the remote signer is connected. If we time out while waiting,
+// an error gets sent over the channel. This method overrides/shadows the
+// default implementation of the WalletController interface.
+//
+// NOTE: This method is part of the WalletController interface.
+func (r *RPCKeyRing) ReadySignal(ctx context.Context) chan error {
+	return r.remoteSignerConn.Ready(ctx)
 }
 
 // MuSig2Cleanup removes a session from memory to free up resources.
@@ -959,11 +1012,11 @@ func (r *RPCKeyRing) MuSig2Cleanup(sessionID input.MuSig2SessionID) error {
 	ctxt, cancel := context.WithTimeout(context.Background(), r.rpcTimeout)
 	defer cancel()
 
-	_, err := r.signerClient.MuSig2Cleanup(ctxt, req)
+	_, err := r.remoteSignerConn.MuSig2Cleanup(ctxt, req)
 	if err != nil {
 		considerShutdown(err)
 		return fmt.Errorf("error cleaning up MuSig2 session in remote "+
-			"signer instance: %v", err)
+			"signer instance: %w", err)
 	}
 
 	return nil
@@ -1014,28 +1067,52 @@ func (r *RPCKeyRing) remoteSign(tx *wire.MsgTx, signDesc *input.SignDescriptor,
 	// internally stored as p2wkh addresses.
 	case signDesc.KeyDesc.PubKey != nil && signDesc.KeyDesc.IsEmpty():
 		pubKeyBytes := signDesc.KeyDesc.PubKey.SerializeCompressed()
-		addr, err := btcutil.NewAddressWitnessPubKeyHash(
-			btcutil.Hash160(pubKeyBytes), r.netParams,
+		addr, err := address.NewAddressWitnessPubKeyHash(
+			address.Hash160(pubKeyBytes), r.netParams,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("error deriving address from "+
-				"public key %x: %v", pubKeyBytes, err)
+				"public key %x: %w", pubKeyBytes, err)
 		}
 
-		managedAddr, err := r.AddressInfo(addr)
+		addrInfo, err := r.AddressInfo(addr)
 		if err != nil {
+			// A key at (KeyFamilyMultiSig=0, Index=0) has an empty
+			// locator (IsEmpty() == true) and therefore enters
+			// Case 1. When derived via non-allocating DeriveKey
+			// instead of DeriveNextKey, no address record is
+			// persisted in the watch-only wallet, so AddressInfo
+			// returns ErrAddressNotFound. Verify the pubkey
+			// directly against watchOnlyKeyRing while leaving the
+			// already-zero KeyLocator intact.
+			if errors.Is(err, basewallet.ErrAddressNotFound) {
+				zeroLoc := keychain.KeyLocator{
+					Family: keychain.KeyFamilyMultiSig,
+					Index:  0,
+				}
+				desc, dErr := r.watchOnlyKeyRing.DeriveKey(
+					zeroLoc,
+				)
+				if dErr == nil && desc.PubKey.IsEqual(
+					signDesc.KeyDesc.PubKey,
+				) {
+
+					break
+				}
+			}
+
 			return nil, fmt.Errorf("error fetching address info "+
-				"for public key %x: %v", pubKeyBytes, err)
+				"for public key %x: %w", pubKeyBytes, err)
 		}
 
-		pubKeyAddr, ok := managedAddr.(waddrmgr.ManagedPubKeyAddress)
-		if !ok {
+		if addrInfo.PubKey == nil || addrInfo.Derivation == nil {
 			return nil, fmt.Errorf("address derived for public "+
 				"key %x is not a p2wkh address", pubKeyBytes)
 		}
 
-		scope, path, _ := pubKeyAddr.DerivationInfo()
-		if scope.Purpose != keychain.BIP0043Purpose {
+		if addrInfo.Derivation.KeyScope.Purpose !=
+			keychain.BIP0043Purpose {
+
 			return nil, fmt.Errorf("address derived for public "+
 				"key %x is not in custom key scope %d'",
 				pubKeyBytes, keychain.BIP0043Purpose)
@@ -1044,8 +1121,8 @@ func (r *RPCKeyRing) remoteSign(tx *wire.MsgTx, signDesc *input.SignDescriptor,
 		// We now have all the information we need to complete our key
 		// locator information.
 		signDesc.KeyDesc.KeyLocator = keychain.KeyLocator{
-			Family: keychain.KeyFamily(path.InternalAccount),
-			Index:  path.Index,
+			Family: keychain.KeyFamily(addrInfo.Derivation.Account),
+			Index:  addrInfo.Derivation.Index,
 		}
 
 	// Case 2: Family and index only. This case is easy, we can just go
@@ -1058,7 +1135,7 @@ func (r *RPCKeyRing) remoteSign(tx *wire.MsgTx, signDesc *input.SignDescriptor,
 		if err != nil {
 			return nil, fmt.Errorf("error deriving key with "+
 				"family %d and index %d from the watch-only "+
-				"wallet: %v",
+				"wallet: %w",
 				signDesc.KeyDesc.KeyLocator.Family,
 				signDesc.KeyDesc.KeyLocator.Index, err)
 		}
@@ -1127,7 +1204,7 @@ func (r *RPCKeyRing) remoteSign(tx *wire.MsgTx, signDesc *input.SignDescriptor,
 
 	default:
 		return nil, fmt.Errorf("error assembling UTXO information, "+
-			"wallet returned err='%v' and sign descriptor is "+
+			"wallet returned err='%w' and sign descriptor is "+
 			"incomplete", err)
 	}
 
@@ -1206,7 +1283,7 @@ func (r *RPCKeyRing) remoteSign(tx *wire.MsgTx, signDesc *input.SignDescriptor,
 		blockBytes, err := controlBlock.ToBytes()
 		if err != nil {
 			return nil, fmt.Errorf("error serializing control "+
-				"block: %v", err)
+				"block: %w", err)
 		}
 
 		in.TaprootLeafScript = []*psbt.TaprootTapLeafScript{{
@@ -1225,13 +1302,13 @@ func (r *RPCKeyRing) remoteSign(tx *wire.MsgTx, signDesc *input.SignDescriptor,
 		return nil, fmt.Errorf("error serializing PSBT: %w", err)
 	}
 
-	resp, err := r.walletClient.SignPsbt(
+	resp, err := r.remoteSignerConn.SignPsbt(
 		ctxt, &walletrpc.SignPsbtRequest{FundedPsbt: buf.Bytes()},
 	)
 	if err != nil {
 		considerShutdown(err)
 		return nil, fmt.Errorf("error signing PSBT in remote signer "+
-			"instance: %v", err)
+			"instance: %w", err)
 	}
 
 	signedPacket, err := psbt.NewFromRawBytes(
@@ -1317,56 +1394,6 @@ func extractSignature(in *psbt.PInput,
 		return nil, fmt.Errorf("can't extract signature, unsupported "+
 			"signing method: %v", signMethod)
 	}
-}
-
-// connectRPC tries to establish an RPC connection to the given host:port with
-// the supplied certificate and macaroon.
-func connectRPC(hostPort, tlsCertPath, macaroonPath string,
-	timeout time.Duration) (*grpc.ClientConn, error) {
-
-	certBytes, err := os.ReadFile(tlsCertPath)
-	if err != nil {
-		return nil, fmt.Errorf("error reading TLS cert file %v: %w",
-			tlsCertPath, err)
-	}
-
-	cp := x509.NewCertPool()
-	if !cp.AppendCertsFromPEM(certBytes) {
-		return nil, fmt.Errorf("credentials: failed to append " +
-			"certificate")
-	}
-
-	macBytes, err := os.ReadFile(macaroonPath)
-	if err != nil {
-		return nil, fmt.Errorf("error reading macaroon file %v: %w",
-			macaroonPath, err)
-	}
-	mac := &macaroon.Macaroon{}
-	if err := mac.UnmarshalBinary(macBytes); err != nil {
-		return nil, fmt.Errorf("error decoding macaroon: %w", err)
-	}
-
-	macCred, err := macaroons.NewMacaroonCredential(mac)
-	if err != nil {
-		return nil, fmt.Errorf("error creating creds: %w", err)
-	}
-
-	opts := []grpc.DialOption{
-		grpc.WithTransportCredentials(credentials.NewClientTLSFromCert(
-			cp, "",
-		)),
-		grpc.WithPerRPCCredentials(macCred),
-		grpc.WithBlock(),
-	}
-	ctxt, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	conn, err := grpc.DialContext(ctxt, hostPort, opts...)
-	if err != nil {
-		return nil, fmt.Errorf("unable to connect to RPC server: %w",
-			err)
-	}
-
-	return conn, nil
 }
 
 // fetchOutpointInfoFn looks up the wallet's local knowledge of an outpoint.
@@ -1484,7 +1511,7 @@ func considerShutdown(err error) {
 	// The context attached to the client request has timed out. This can be
 	// due to not being able to reach the signing server, or it's taking too
 	// long to respond. In either case, request a shutdown.
-	case err == context.DeadlineExceeded:
+	case errors.Is(err, context.DeadlineExceeded):
 		fallthrough
 
 	// The signing server's context timed out before the client's due to

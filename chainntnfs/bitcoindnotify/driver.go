@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/lightningnetwork/lnd/blockcache"
 	"github.com/lightningnetwork/lnd/chainntnfs"
@@ -48,8 +48,10 @@ func createNewNotifier(args ...interface{}) (chainntnfs.ChainNotifier, error) {
 			"is incorrect, expected a *blockcache.BlockCache")
 	}
 
-	return New(chainConn, chainParams, spendHintCache,
-		confirmHintCache, blockCache), nil
+	return New(
+		chainConn, chainParams, spendHintCache, confirmHintCache,
+		blockCache,
+	)
 }
 
 // init registers a driver for the BtcdNotifier concrete implementation of the

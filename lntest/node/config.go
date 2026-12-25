@@ -9,7 +9,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/lightningnetwork/lnd"
 	"github.com/lightningnetwork/lnd/chanbackup"
@@ -47,25 +48,18 @@ var (
 		"btcdexec", "", "full path to btcd binary",
 	)
 
-	// CfgStaticRemoteKey specifies the config used to create a node that
-	// uses the static remote key feature.
-	CfgStaticRemoteKey = []string{}
-
-	// CfgAnchor specifies the config used to create a node that uses the
-	// anchor output feature.
-	CfgAnchor = []string{"--protocol.anchors"}
+	// CfgAnchor specifies the default config used for anchor channels.
+	CfgAnchor = []string{}
 
 	// CfgLeased specifies the config used to create a node that uses the
 	// leased channel feature.
 	CfgLeased = []string{
-		"--protocol.anchors",
 		"--protocol.script-enforced-lease",
 	}
 
 	// CfgSimpleTaproot specifies the config used to create a node that
 	// uses the simple taproot feature.
 	CfgSimpleTaproot = []string{
-		"--protocol.anchors",
 		"--protocol.simple-taproot-chans",
 	}
 
@@ -78,7 +72,6 @@ var (
 	// CfgZeroConf specifies the config used to create a node that uses the
 	// zero-conf channel feature.
 	CfgZeroConf = []string{
-		"--protocol.anchors",
 		"--protocol.option-scid-alias",
 		"--protocol.zero-conf",
 	}
@@ -105,6 +98,11 @@ type BackendConfig interface {
 
 	// ConnectMiner is called to establish a connection to the test miner.
 	ConnectMiner() error
+
+	// WaitForMinerTip blocks until the chain backend has synced the
+	// prepared harness chain up to tip so initial block history does not
+	// overflow live event buffers when lnd nodes start.
+	WaitForMinerTip(tip chainhash.Hash) error
 
 	// DisconnectMiner is called to disconnect the miner.
 	DisconnectMiner() error
@@ -153,9 +151,14 @@ type BaseNodeConfig struct {
 
 	FeeURL string
 
-	DBBackend   DatabaseBackend
-	PostgresDsn string
-	NativeSQL   bool
+	DBBackend       DatabaseBackend
+	PostgresDsn     string
+	NativeSQL       bool
+	NativeSQLWallet bool
+
+	// PostgresTxIsolation is the transaction isolation level used on the
+	// postgres backend. An empty value keeps lnd's default.
+	PostgresTxIsolation string
 
 	// NodeID is a unique ID used to identify the node.
 	NodeID uint32
@@ -352,6 +355,10 @@ func (cfg *BaseNodeConfig) GenArgs() []string {
 	case BackendPostgres:
 		args = append(args, "--db.backend=postgres")
 		args = append(args, "--db.postgres.dsn="+cfg.PostgresDsn)
+		if cfg.PostgresTxIsolation != "" {
+			args = append(args, "--db.postgres.tx-isolation="+
+				cfg.PostgresTxIsolation)
+		}
 		if cfg.NativeSQL {
 			args = append(args, "--db.use-native-sql")
 		}
@@ -363,6 +370,12 @@ func (cfg *BaseNodeConfig) GenArgs() []string {
 		if cfg.NativeSQL {
 			args = append(args, "--db.use-native-sql")
 		}
+	}
+
+	isSQLBackend := cfg.DBBackend == BackendPostgres ||
+		cfg.DBBackend == BackendSqlite
+	if cfg.NativeSQLWallet && isSQLBackend {
+		args = append(args, "--db.use-native-sql-wallet")
 	}
 
 	if cfg.FeeURL != "" {

@@ -5,8 +5,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/lightningnetwork/lnd/chainreg"
 	"github.com/lightningnetwork/lnd/funding"
 	"github.com/lightningnetwork/lnd/lncfg"
@@ -1308,13 +1308,14 @@ func testFundingManagerFundingTimeout(ht *lntest.HarnessTest) {
 	ht.AssertNumPendingOpenChannels(alice, 1)
 	ht.AssertNumPendingOpenChannels(bob, 1)
 
-	// We expect Bob to forget the channel after waitBlocksForFundingConf
-	// blocks, so mine waitBlocksForFundingConf-1, and check that it is
-	// still pending.
-	ht.MineEmptyBlocks(waitBlocksForFundingConf - 1)
+	// We expect Bob to keep the configured deadline block valid and forget
+	// the channel once a block arrives past waitBlocksForFundingConf, so
+	// mine through waitBlocksForFundingConf and check that it is still
+	// pending.
+	ht.MineEmptyBlocks(waitBlocksForFundingConf)
 	ht.AssertNumPendingOpenChannels(bob, 1)
 
-	// Now mine one additional block to reach waitBlocksForFundingConf.
+	// Now mine one additional block past waitBlocksForFundingConf.
 	ht.MineEmptyBlocks(1)
 
 	// Bob should now have forgotten the channel.

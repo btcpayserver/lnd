@@ -5,19 +5,25 @@ package walletrpc
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/lightningnetwork/lnd/input"
@@ -26,26 +32,48 @@ import (
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/lightningnetwork/lnd/lnwallet/chanfunding"
+	testifymock "github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 )
 
-// TestMarshallLeasesIncludesSpendProgress verifies that ListLeases exposes
-// each confirmation-controlled lease's persisted spend progress.
+// TestMarshallLeasesIncludesSpendProgress verifies that lease responses
+// report the no-expiry lifetime alongside the stored spend height.
 func TestMarshallLeasesIncludesSpendProgress(t *testing.T) {
 	t.Parallel()
 
-	testCases := []int32{0, 123, -1}
-	for _, spendHeight := range testCases {
-		testName := fmt.Sprintf("height %d", spendHeight)
+	testCases := []struct {
+		depth       uint32
+		spendHeight int32
+		noExpiry    bool
+	}{
+		{
+			depth:       0,
+			spendHeight: 0,
+			noExpiry:    false,
+		},
+		{
+			depth:       1,
+			spendHeight: 123,
+			noExpiry:    true,
+		},
+	}
+	for _, testCase := range testCases {
+		testName := fmt.Sprintf("depth %d", testCase.depth)
 		t.Run(testName, func(t *testing.T) {
 			t.Parallel()
 
+			// Arrange timed and no-expiry wallet lifetimes so their
+			// response flags can distinguish them without a count.
 			lockedOutput := &wtxmgr.LockedOutput{
 				Outpoint:               wire.OutPoint{Index: 2},
 				LockID:                 wtxmgr.LockID{1},
 				Expiration:             time.Unix(123, 0),
-				ReleaseAfterSpendConfs: 6,
-				ConfirmedSpendHeight:   spendHeight,
+				ReleaseAfterSpendConfs: testCase.depth,
+				ConfirmedSpendHeight:   testCase.spendHeight,
 			}
 			locks := []*wallet.ListLeasedOutputResult{{
 				LockedOutput: lockedOutput,
@@ -53,10 +81,18 @@ func TestMarshallLeasesIncludesSpendProgress(t *testing.T) {
 				PkScript:     []byte{0x51},
 			}}
 
+			// Act by converting the same lease metadata returned by
+			// funding and listing through their shared marshaller.
 			rpcLocks := marshallLeases(locks)
+
+			// Assert the boolean reports the lifetime and preserves
+			// the independent spend-height readback.
 			require.Len(t, rpcLocks, 1)
 			require.Equal(
-				t, spendHeight,
+				t, testCase.noExpiry, rpcLocks[0].NoExpiry,
+			)
+			require.Equal(
+				t, testCase.spendHeight,
 				rpcLocks[0].ConfirmedSpendHeight,
 			)
 		})
@@ -81,8 +117,6 @@ func TestWitnessTypeMapping(t *testing.T) {
 	for witnessType, witnessTypeProto := range allWitnessTypes {
 		// Redeclare to avoid loop variables being captured
 		// by func literal.
-		witnessType := witnessType
-		witnessTypeProto := witnessTypeProto
 
 		t.Run(witnessType.String(), func(tt *testing.T) {
 			tt.Parallel()
@@ -106,20 +140,138 @@ type mockCoinSelectionLocker struct {
 	fail bool
 }
 
-// renewalWallet returns a persisted lease after extending it through the
-// legacy lease method.
-type renewalWallet struct {
-	*leaseOptionsWallet
-
-	leases  []*wallet.ListLeasedOutputResult
-	listErr error
+// noExpiryLeaseWallet checks lease acquisition and renewal through the public
+// handler without substituting another implementation of lease lifetime rules.
+type noExpiryLeaseWallet struct {
+	lnwallet.WalletController
+	testifymock.Mock
 }
 
-// ListLeasedOutputs returns the persisted leases visible after renewal.
-func (w *renewalWallet) ListLeasedOutputs() (
+var _ lnwallet.OutputLeaserWithOptions = (*noExpiryLeaseWallet)(nil)
+
+// LeaseOutput models renewal through the existing zero-option wallet path.
+func (w *noExpiryLeaseWallet) LeaseOutput(id wtxmgr.LockID, op wire.OutPoint,
+	duration time.Duration) (time.Time, error) {
+
+	args := w.Called(id, op, duration)
+	expiration, _ := args.Get(0).(time.Time)
+	return expiration, args.Error(1)
+}
+
+// LeaseOutputWithOptions checks the persisted lifetime requested by the RPC.
+func (w *noExpiryLeaseWallet) LeaseOutputWithOptions(id wtxmgr.LockID,
+	op wire.OutPoint, duration time.Duration,
+	opts lnwallet.LeaseOutputOptions) (time.Time, error) {
+
+	args := w.Called(id, op, duration, opts)
+	expiration, _ := args.Get(0).(time.Time)
+	return expiration, args.Error(1)
+}
+
+// ListLeasedOutputs provides the effective policy after a same-owner renewal.
+func (w *noExpiryLeaseWallet) ListLeasedOutputs() (
 	[]*wallet.ListLeasedOutputResult, error) {
 
-	return w.leases, w.listErr
+	args := w.Called()
+	leases, _ := args.Get(0).([]*wallet.ListLeasedOutputResult)
+	return leases, args.Error(1)
+}
+
+// TestLeaseOutputNoExpiry verifies the explicit flag acquires the wallet's
+// no-timeout lifetime and reports that policy to clients.
+func TestLeaseOutputNoExpiry(t *testing.T) {
+	t.Parallel()
+
+	// Arrange an exact wallet expectation and use the real coin-selection
+	// mutex so only the optional wallet capability needs to be mocked.
+	id := wtxmgr.LockID{1}
+	op := wire.OutPoint{Index: 1}
+	controller := &noExpiryLeaseWallet{}
+	defer controller.AssertExpectations(t)
+	controller.On(
+		"LeaseOutputWithOptions", id, op,
+		chanfunding.DefaultLockDuration,
+		lnwallet.LeaseOutputOptions{ReleaseAfterSpendConfs: 1},
+	).Return(time.Unix(123, 0), nil).Once()
+	server := &WalletKit{cfg: &Config{
+		Wallet:              controller,
+		CoinSelectionLocker: &lnwallet.LightningWallet{},
+	}}
+
+	// Act with no duration: the flag alone chooses the
+	// persisted reservation, without requiring a user-supplied count.
+	resp, err := server.LeaseOutput(t.Context(), &LeaseOutputRequest{
+		Id: id[:],
+		Outpoint: &lnrpc.OutPoint{
+			TxidBytes:   op.Hash[:],
+			OutputIndex: op.Index,
+		},
+		NoExpiry: true,
+	})
+
+	// Assert the new response field acknowledges the installed policy;
+	// deferred mock verification checks the exact owner and lifetime once.
+	require.NoError(t, err)
+	require.True(t, resp.NoExpiry)
+}
+
+// TestLeaseOutputRejectsNoExpiryConflicts verifies both lease RPCs reject
+// competing lifetime settings before touching wallet state.
+func TestLeaseOutputRejectsNoExpiryConflicts(t *testing.T) {
+	t.Parallel()
+
+	// Arrange without a wallet so validation must reject the conflicting
+	// lifetimes before either handler can acquire a reservation.
+	server := &WalletKit{cfg: &Config{}}
+
+	// Act through both public request forms with a duration that cannot
+	// apply to the explicitly requested no-expiry lifetime.
+	_, leaseErr := server.LeaseOutput(t.Context(), &LeaseOutputRequest{
+		Id: bytes.Repeat([]byte{1}, 32),
+		Outpoint: &lnrpc.OutPoint{
+			TxidBytes: make([]byte, 32),
+		},
+		NoExpiry:          true,
+		ExpirationSeconds: 1,
+	})
+	_, fundErr := server.FundPsbt(t.Context(), &FundPsbtRequest{
+		InputLeaseNoExpiry:    true,
+		LockExpirationSeconds: 1,
+	})
+
+	// Assert both handlers expose the shared identity, so clients and
+	// regression coverage do not depend on diagnostic wording.
+	require.ErrorIs(t, leaseErr, errLeaseLifetimeConflict)
+	require.ErrorIs(t, fundErr, errLeaseLifetimeConflict)
+}
+
+// TestLeaseOutputRejectsRetiredSpendConfs verifies old protobuf requests
+// fail explicitly at both lease entry points instead of selecting timed locks.
+func TestLeaseOutputRejectsRetiredSpendConfs(t *testing.T) {
+	t.Parallel()
+
+	// Arrange the old count value at each retired wire number. Ordinary
+	// decoding retains these bytes even though the fields are now reserved;
+	// no wallet is configured: rejection must need no acquisition.
+	leaseReq := &LeaseOutputRequest{}
+	leaseWire := protowire.AppendTag(nil, 4, protowire.VarintType)
+	leaseWire = protowire.AppendVarint(leaseWire, 3)
+	require.NoError(t, proto.Unmarshal(leaseWire, leaseReq))
+	fundReq := &FundPsbtRequest{}
+	fundWire := protowire.AppendTag(nil, 15, protowire.VarintType)
+	fundWire = protowire.AppendVarint(fundWire, 3)
+	require.NoError(t, proto.Unmarshal(fundWire, fundReq))
+	server := &WalletKit{cfg: &Config{}}
+
+	// Act through both public handlers with the decoded old requests, as
+	// gRPC would deliver them from clients using the removed parameters.
+	_, leaseErr := server.LeaseOutput(t.Context(), leaseReq)
+	_, fundErr := server.FundPsbt(t.Context(), fundReq)
+
+	// Assert the shared migration error before other validation or wallet
+	// work; error identity keeps this independent of diagnostic wording.
+	require.ErrorIs(t, leaseErr, errLeaseSpendConfsUnsupported)
+	require.ErrorIs(t, fundErr, errLeaseSpendConfsUnsupported)
 }
 
 // WithCoinSelectLock runs the callback and optionally returns a test error.
@@ -140,101 +292,142 @@ func (m *mockCoinSelectionLocker) WithCoinSelectLock(f func() error) error {
 func TestLeaseOutputRejectsUnsupportedOptions(t *testing.T) {
 	t.Parallel()
 
-	wallet := &legacyLeaseWallet{
-		WalletController: &mock.WalletController{},
-	}
-	rpcServer, _, err := New(&Config{
-		Wallet: &lnwallet.LightningWallet{
-			WalletController: wallet,
-		},
-		CoinSelectionLocker: &mockCoinSelectionLocker{},
-	})
-	require.NoError(t, err)
+	// Arrange a concrete wallet with no underlying optional leaser. The
+	// existing resolver must reject it without invoking a wallet method.
+	rpcServer := &WalletKit{cfg: &Config{
+		Wallet:              &lnwallet.LightningWallet{},
+		CoinSelectionLocker: &lnwallet.LightningWallet{},
+	}}
 
-	_, err = rpcServer.LeaseOutput(t.Context(), &LeaseOutputRequest{
+	// Act with only the no-expiry flag so a competing duration cannot
+	// obscure the missing wallet capability.
+	_, err := rpcServer.LeaseOutput(t.Context(), &LeaseOutputRequest{
 		Id: bytes.Repeat([]byte{1}, 32),
 		Outpoint: &lnrpc.OutPoint{
 			TxidBytes:   make([]byte, 32),
 			OutputIndex: 1,
 		},
-		ExpirationSeconds:      60,
-		ReleaseAfterSpendConfs: 6,
+		NoExpiry: true,
 	})
+
+	// Assert the capability error rather than accepting a timed fallback;
+	// the unconfigured wallet would fail if the handler called through it.
 	require.ErrorIs(t, err, errOutputLeaseOptionsUnsupported)
-	require.Zero(t, wallet.leaseCalls,
-		"unsupported options must not create a shorter legacy lease")
 }
 
-// TestLeaseOutputReturnsEffectiveRenewalDepth verifies that renewing an
-// existing confirmation-controlled lease through the legacy zero-depth path
-// reports the non-zero depth retained by the wallet.
+// TestLeaseOutputReturnsEffectiveRenewalDepth verifies a same-owner renewal
+// acknowledges the timed or no-expiry lifetime preserved by the wallet.
 func TestLeaseOutputReturnsEffectiveRenewalDepth(t *testing.T) {
 	t.Parallel()
 
-	lockID := wtxmgr.LockID{1}
-	outpoint := wire.OutPoint{Index: 1}
-	controller := &renewalWallet{
-		leaseOptionsWallet: &leaseOptionsWallet{
-			WalletController: &mock.WalletController{},
+	testCases := []struct {
+		depth    uint32
+		noExpiry bool
+	}{
+		{
+			depth:    1,
+			noExpiry: true,
 		},
-		leases: []*wallet.ListLeasedOutputResult{{
-			LockedOutput: &wtxmgr.LockedOutput{
+		{
+			depth:    0,
+			noExpiry: false,
+		},
+	}
+	for _, testCase := range testCases {
+		name := fmt.Sprintf("depth %d", testCase.depth)
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange a zero-option renewal and one readback of its
+			// stored lifetime, with the real coin-selection mutex.
+			lockID := wtxmgr.LockID{1}
+			outpoint := wire.OutPoint{Index: 1}
+			controller := &noExpiryLeaseWallet{}
+			defer controller.AssertExpectations(t)
+			controller.On(
+				"LeaseOutput", lockID, outpoint, time.Minute,
+			).Return(time.Unix(123, 0), nil).Once()
+			lockedOutput := &wtxmgr.LockedOutput{
 				Outpoint:               outpoint,
 				LockID:                 lockID,
-				ReleaseAfterSpendConfs: 6,
-			},
-		}},
-	}
-	rpcServer, _, err := New(&Config{
-		Wallet:              controller,
-		CoinSelectionLocker: &mockCoinSelectionLocker{},
-	})
-	require.NoError(t, err)
+				ReleaseAfterSpendConfs: testCase.depth,
+			}
+			leases := []*wallet.ListLeasedOutputResult{
+				{
+					LockedOutput: lockedOutput,
+				},
+			}
+			controller.On("ListLeasedOutputs").Return(
+				leases, nil,
+			).Once()
+			locker := &lnwallet.LightningWallet{}
+			server := &WalletKit{cfg: &Config{
+				Wallet:              controller,
+				CoinSelectionLocker: locker,
+			}}
 
-	resp, err := rpcServer.LeaseOutput(t.Context(), &LeaseOutputRequest{
-		Id: lockID[:],
-		Outpoint: &lnrpc.OutPoint{
-			TxidBytes:   make([]byte, 32),
-			OutputIndex: outpoint.Index,
-		},
-		ExpirationSeconds: 60,
-	})
-	require.NoError(t, err)
-	require.Equal(t, uint32(6), resp.ReleaseAfterSpendConfs)
-	require.Equal(t, 1, controller.legacyCalls)
+			// Act without a new policy: the existing lease
+			// must keep its persisted lifetime on this renewal.
+			resp, err := server.LeaseOutput(
+				t.Context(), &LeaseOutputRequest{
+					Id: lockID[:],
+					Outpoint: &lnrpc.OutPoint{
+						TxidBytes:   outpoint.Hash[:],
+						OutputIndex: outpoint.Index,
+					},
+					ExpirationSeconds: 60,
+				},
+			)
+
+			// Assert the boolean describes the retained lifetime,
+			// even though the renewal omitted the no-expiry flag.
+			require.NoError(t, err)
+			require.Equal(t, testCase.noExpiry, resp.NoExpiry)
+		})
+	}
 }
 
-// TestLeaseOutputIgnoresRenewalDepthReadError verifies an informational depth
-// lookup cannot prevent a successful legacy lease.
+// TestLeaseOutputIgnoresRenewalDepthReadError verifies that failed policy
+// readback cannot turn successful lease acquisition into an RPC failure.
 func TestLeaseOutputIgnoresRenewalDepthReadError(t *testing.T) {
 	t.Parallel()
 
+	// Arrange a successful renewal followed by failed policy readback.
+	// Reuse the wallet mock so both calls are checked without another
+	// implementation of the wallet interface.
 	lockID := wtxmgr.LockID{1}
-	controller := &renewalWallet{
-		leaseOptionsWallet: &leaseOptionsWallet{
-			WalletController: &mock.WalletController{},
-		},
-		listErr: errors.New("list leases failed"),
-	}
-	rpcServer, _, err := New(&Config{
+	outpoint := wire.OutPoint{}
+	controller := &noExpiryLeaseWallet{}
+	defer controller.AssertExpectations(t)
+	controller.On(
+		"LeaseOutput", lockID, outpoint, time.Minute,
+	).Return(time.Unix(123, 0), nil).Once()
+	controller.On("ListLeasedOutputs").Return(
+		[]*wallet.ListLeasedOutputResult(nil),
+		errors.New("list leases failed"),
+	).Once()
+	rpcServer := &WalletKit{cfg: &Config{
 		Wallet:              controller,
-		CoinSelectionLocker: &mockCoinSelectionLocker{},
-	})
-	require.NoError(t, err)
+		CoinSelectionLocker: &lnwallet.LightningWallet{},
+	}}
 
+	// Act through the timed renewal path, which reads the retained policy
+	// after the wallet has successfully acquired or extended the lease.
 	resp, err := rpcServer.LeaseOutput(t.Context(), &LeaseOutputRequest{
 		Id: lockID[:],
 		Outpoint: &lnrpc.OutPoint{
-			TxidBytes: make([]byte, 32),
+			TxidBytes: outpoint.Hash[:],
 		},
 		ExpirationSeconds: 60,
 	})
+
+	// Assert acquisition still succeeds without claiming an unverified
+	// no-expiry policy; deferred verification checks each wallet call once.
 	require.NoError(t, err)
-	require.Zero(t, resp.ReleaseAfterSpendConfs)
-	require.Equal(t, 1, controller.legacyCalls)
+	require.False(t, resp.NoExpiry)
 }
 
-// TestFundPsbtRequiresCustomLockID verifies confirmation-controlled input
+// TestFundPsbtRequiresCustomLockID verifies no-expiry input
 // leases require an external, caller-specific owner ID.
 func TestFundPsbtRequiresCustomLockID(t *testing.T) {
 	t.Parallel()
@@ -242,22 +435,21 @@ func TestFundPsbtRequiresCustomLockID(t *testing.T) {
 	testCases := []struct {
 		name     string
 		lockID   []byte
-		expected string
+		expected error
 	}{
 		{
-			name: "missing",
-			expected: "custom lock ID required for " +
-				"confirmation-controlled",
+			name:     "missing",
+			expected: errMissingCustomLockID,
 		},
 		{
 			name:     "all zero",
 			lockID:   make([]byte, 32),
-			expected: "custom lock ID must not be all zeros",
+			expected: errZeroCustomLockID,
 		},
 		{
 			name:     "reserved internal",
 			lockID:   chanfunding.LndInternalLockID[:],
-			expected: "reserved custom lock ID cannot be used",
+			expected: errReservedCustomLockID,
 		},
 	}
 
@@ -265,14 +457,22 @@ func TestFundPsbtRequiresCustomLockID(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
+			// Arrange a no-expiry request with an unsafe owner and
+			// no wallet, requiring rejection before acquisition.
 			server := &WalletKit{cfg: &Config{}}
 			req := &FundPsbtRequest{
-				InputReleaseAfterSpendConfs: 6,
+				InputLeaseNoExpiry: true,
+				CustomLockId:       testCase.lockID,
 			}
-			req.CustomLockId = testCase.lockID
 
+			// Act before template validation or funding can obscure
+			// the owner-ID rejection.
 			_, err := server.FundPsbt(t.Context(), req)
-			require.ErrorContains(t, err, testCase.expected)
+
+			// Assert each invalid identity is rejected, requiring a
+			// caller-specific owner for a persistent reservation.
+			// Compare identities without matching message text.
+			require.ErrorIs(t, err, testCase.expected)
 		})
 	}
 }
@@ -762,7 +962,7 @@ func TestFundPsbtCoinSelect(t *testing.T) {
 		expectedFee:             calcFee(0, 1, 0, 1, 0),
 
 		expectedContainedErrStr: "maxFeeRatio must be between 0.00 " +
-			"and 1.00 got -0.20",
+			"and 5.00, got -0.20",
 	}, {
 		name: "1 p2wpkh utxo, existing p2wkh change, big fee ratio",
 		utxos: []*lnwallet.Utxo{
@@ -826,7 +1026,6 @@ func TestFundPsbtCoinSelect(t *testing.T) {
 	}}
 
 	for _, tc := range testCases {
-		tc := tc
 
 		privKey, err := btcec.NewPrivateKey()
 		require.NoError(t, err)
@@ -919,4 +1118,666 @@ func TestFundPsbtCoinSelect(t *testing.T) {
 			}
 		})
 	}
+}
+
+// walletAccountMock mocks account import and address listing calls on
+// lnwallet.WalletController for public WalletKit RPC unit tests.
+type walletAccountMock struct {
+	lnwallet.WalletController
+	testifymock.Mock
+}
+
+// ImportAccount records an account import invocation on the mock wallet.
+func (w *walletAccountMock) ImportAccount(name string,
+	accountPubKey *hdkeychain.ExtendedKey, masterKeyFingerprint uint32,
+	addrType *waddrmgr.AddressType, dryRun bool) (*wallet.AccountInfo,
+	[]address.Address, []address.Address, error) {
+
+	args := w.Called(
+		name, accountPubKey, masterKeyFingerprint, addrType, dryRun,
+	)
+	props, _ := args.Get(0).(*wallet.AccountInfo)
+	extAddrs, _ := args.Get(1).([]address.Address)
+	intAddrs, _ := args.Get(2).([]address.Address)
+
+	return props, extAddrs, intAddrs, args.Error(3)
+}
+
+// ListAddresses records an address-listing invocation on the mock wallet.
+func (w *walletAccountMock) ListAddresses(accountName string,
+	showCustomAccounts bool) (lnwallet.AccountAddressMap, error) {
+
+	args := w.Called(accountName, showCustomAccounts)
+	addrs, _ := args.Get(0).(lnwallet.AccountAddressMap)
+
+	return addrs, args.Error(1)
+}
+
+// ListAccounts records an account-listing invocation on the mock wallet.
+func (w *walletAccountMock) ListAccounts(name string,
+	keyScope *waddrmgr.KeyScope) ([]*wallet.AccountInfo, error) {
+
+	args := w.Called(name, keyScope)
+	accts, _ := args.Get(0).([]*wallet.AccountInfo)
+
+	return accts, args.Error(1)
+}
+
+// Birthday records a master-key birthday lookup on the mock wallet.
+func (w *walletAccountMock) Birthday() time.Time {
+	args := w.Called()
+	birthday, _ := args.Get(0).(time.Time)
+
+	return birthday
+}
+
+// cloneKeyWithHDVersion clones an extended key with the supplied HD version.
+func cloneKeyWithHDVersion(t *testing.T, key *hdkeychain.ExtendedKey,
+	ver waddrmgr.HDVersion) *hdkeychain.ExtendedKey {
+
+	t.Helper()
+
+	var verBytes [4]byte
+	binary.BigEndian.PutUint32(verBytes[:], uint32(ver))
+	cloned, err := key.CloneWithVersion(verBytes[:])
+	require.NoError(t, err)
+
+	return cloned
+}
+
+// TestImportAccountHybridBIP49Normalization verifies that WalletKit's public
+// ImportAccount RPC normalizes network-matching BIP-0044 extended public keys
+// to SLIP-0132 BIP-0049 versions for hybrid nested-SegWit imports while
+// leaving SLIP-0132 BIP-0049/BIP-0084 keys and non-hybrid imports untouched.
+func TestImportAccountHybridBIP49Normalization(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Derive a hardened account-level key (m/49'/0'/0') and its
+	// neutered extended public key so each test case supplies a realistic
+	// account key string with a distinct HD version prefix.
+	seed := bytes.Repeat([]byte{0x01}, 32)
+	masterKey, err := hdkeychain.NewMaster(seed, &chaincfg.MainNetParams)
+	require.NoError(t, err)
+
+	purposeKey, err := masterKey.Derive(hdkeychain.HardenedKeyStart + 49)
+	require.NoError(t, err)
+	coinKey, err := purposeKey.Derive(hdkeychain.HardenedKeyStart)
+	require.NoError(t, err)
+	acctPrivKey, err := coinKey.Derive(hdkeychain.HardenedKeyStart)
+	require.NoError(t, err)
+	acctPubKey, err := acctPrivKey.Neuter()
+	require.NoError(t, err)
+
+	hybridAddrType := AddressType_HYBRID_NESTED_WITNESS_PUBKEY_HASH
+
+	testCases := []struct {
+		name        string
+		chainParams *chaincfg.Params
+		addrType    AddressType
+		inputKey    *hdkeychain.ExtendedKey
+		expVersion  uint32
+		expScope    waddrmgr.KeyScope
+	}{
+		{
+			name:        "mainnet bip44 xpub maps to bip49",
+			chainParams: &chaincfg.MainNetParams,
+			addrType:    hybridAddrType,
+			inputKey: cloneKeyWithHDVersion(
+				t, acctPubKey, waddrmgr.HDVersionMainNetBIP0044,
+			),
+			expVersion: uint32(waddrmgr.HDVersionMainNetBIP0049),
+			expScope:   waddrmgr.KeyScopeBIP0049Plus,
+		},
+		{
+			name:        "simnet bip44 spub maps to mainnet bip49",
+			chainParams: &chaincfg.SimNetParams,
+			addrType:    hybridAddrType,
+			inputKey: cloneKeyWithHDVersion(
+				t, acctPubKey, waddrmgr.HDVersionSimNetBIP0044,
+			),
+			expVersion: uint32(waddrmgr.HDVersionMainNetBIP0049),
+			expScope:   waddrmgr.KeyScopeBIP0049Plus,
+		},
+		{
+			name:        "testnet bip44 tpub maps to testnet bip49",
+			chainParams: &chaincfg.TestNet3Params,
+			addrType:    hybridAddrType,
+			inputKey: cloneKeyWithHDVersion(
+				t, acctPubKey, waddrmgr.HDVersionTestNetBIP0044,
+			),
+			expVersion: uint32(waddrmgr.HDVersionTestNetBIP0049),
+			expScope:   waddrmgr.KeyScopeBIP0049Plus,
+		},
+		{
+			name:        "bip49 ypub stays unchanged",
+			chainParams: &chaincfg.MainNetParams,
+			addrType:    hybridAddrType,
+			inputKey: cloneKeyWithHDVersion(
+				t, acctPubKey, waddrmgr.HDVersionMainNetBIP0049,
+			),
+			expVersion: uint32(waddrmgr.HDVersionMainNetBIP0049),
+			expScope:   waddrmgr.KeyScopeBIP0049Plus,
+		},
+		{
+			name:        "bip84 zpub stays unchanged",
+			chainParams: &chaincfg.MainNetParams,
+			addrType:    hybridAddrType,
+			inputKey: cloneKeyWithHDVersion(
+				t, acctPubKey, waddrmgr.HDVersionMainNetBIP0084,
+			),
+			expVersion: uint32(waddrmgr.HDVersionMainNetBIP0084),
+			expScope:   waddrmgr.KeyScopeBIP0084,
+		},
+		{
+			name:        "non-hybrid witness import keeps xpub",
+			chainParams: &chaincfg.MainNetParams,
+			addrType:    AddressType_WITNESS_PUBKEY_HASH,
+			inputKey: cloneKeyWithHDVersion(
+				t, acctPubKey, waddrmgr.HDVersionMainNetBIP0044,
+			),
+			expVersion: uint32(waddrmgr.HDVersionMainNetBIP0044),
+			expScope:   waddrmgr.KeyScopeBIP0084,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Configure a mock wallet controller on the
+			// case's network that asserts the exact normalized HD
+			// version prefix forwarded by WalletKit.ImportAccount.
+			walletMock := &walletAccountMock{}
+			defer walletMock.AssertExpectations(t)
+
+			expKey := cloneKeyWithHDVersion(
+				t, tc.inputKey,
+				waddrmgr.HDVersion(tc.expVersion),
+			)
+			expAddrType := waddrmgr.WitnessPubKey
+			expInfo := &wallet.AccountInfo{
+				KeyScope:    tc.expScope,
+				AddrSchema:  waddrmgr.ScopeAddrMap[tc.expScope],
+				AccountName: "watchonly",
+				PublicKey:   []byte(expKey.String()),
+				IsImported:  true,
+				IsWatchOnly: true,
+			}
+
+			keyMatches := testifymock.MatchedBy(
+				func(key *hdkeychain.ExtendedKey) bool {
+					return key.String() == expKey.String()
+				},
+			)
+			walletMock.On(
+				"ImportAccount", "watchonly", keyMatches,
+				uint32(0), &expAddrType, false,
+			).Return(expInfo, nil, nil, nil).Once()
+
+			server := &WalletKit{
+				cfg: &Config{
+					Wallet:      walletMock,
+					ChainParams: tc.chainParams,
+				},
+			}
+
+			// Act: Call the public ImportAccount RPC handler with
+			// the encoded extended key and target address type.
+			resp, rpcErr := server.ImportAccount(
+				t.Context(),
+				&ImportAccountRequest{
+					Name:              "watchonly",
+					ExtendedPublicKey: tc.inputKey.String(),
+					AddressType:       tc.addrType,
+				},
+			)
+
+			// Assert: Confirm the RPC succeeds and returns the
+			// watch-only account with the expected normalized key
+			// while deferred mock verification checks the exact
+			// forwarded extended public key.
+			require.NoError(t, rpcErr)
+			require.Equal(t, "watchonly", resp.Account.Name)
+			require.True(t, resp.Account.WatchOnly)
+			require.Equal(
+				t, expKey.String(),
+				resp.Account.ExtendedPublicKey,
+			)
+		})
+	}
+}
+
+// TestImportAccountHybridBIP49Error verifies that WalletKit.ImportAccount
+// leaves extended private keys and wrong-network BIP-0044 keys unmodified so
+// the wallet rejects them with its original validation errors.
+func TestImportAccountHybridBIP49Error(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Derive a realistic hardened account key pair and prepare
+	// private-key and cross-network BIP-0044 inputs that must bypass
+	// version rewriting so btcwallet rejects them.
+	seed := bytes.Repeat([]byte{0x03}, 32)
+	masterKey, err := hdkeychain.NewMaster(seed, &chaincfg.MainNetParams)
+	require.NoError(t, err)
+
+	purposeKey, err := masterKey.Derive(hdkeychain.HardenedKeyStart + 49)
+	require.NoError(t, err)
+	coinKey, err := purposeKey.Derive(hdkeychain.HardenedKeyStart)
+	require.NoError(t, err)
+	acctPrivKey, err := coinKey.Derive(hdkeychain.HardenedKeyStart)
+	require.NoError(t, err)
+	acctPubKey, err := acctPrivKey.Neuter()
+	require.NoError(t, err)
+
+	privateVer := binary.BigEndian.Uint32(
+		chaincfg.MainNetParams.HDPrivateKeyID[:],
+	)
+	hybridAddrType := AddressType_HYBRID_NESTED_WITNESS_PUBKEY_HASH
+	privKeyErr := errors.New("private keys cannot be imported")
+	wrongNetErr := errors.New("expected extended public key for network")
+
+	testCases := []struct {
+		name        string
+		chainParams *chaincfg.Params
+		inputKey    *hdkeychain.ExtendedKey
+		expVersion  uint32
+		walletErr   error
+	}{
+		{
+			name:        "extended private key stays unchanged",
+			chainParams: &chaincfg.MainNetParams,
+			inputKey:    acctPrivKey,
+			expVersion:  privateVer,
+			walletErr:   privKeyErr,
+		},
+		{
+			name:        "mainnet xpub on simnet stays unchanged",
+			chainParams: &chaincfg.SimNetParams,
+			inputKey: cloneKeyWithHDVersion(
+				t, acctPubKey, waddrmgr.HDVersionMainNetBIP0044,
+			),
+			expVersion: uint32(waddrmgr.HDVersionMainNetBIP0044),
+			walletErr:  wrongNetErr,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange: Configure the mock wallet to verify the
+			// unmodified key prefix arrives and return the
+			// realistic wallet validation error.
+			walletMock := &walletAccountMock{}
+			defer walletMock.AssertExpectations(t)
+
+			expAddrType := waddrmgr.WitnessPubKey
+			keyMatches := testifymock.MatchedBy(
+				func(key *hdkeychain.ExtendedKey) bool {
+					gotVer := binary.BigEndian.Uint32(
+						key.Version(),
+					)
+
+					return gotVer == tc.expVersion
+				},
+			)
+			walletMock.On(
+				"ImportAccount", "watchonly", keyMatches,
+				uint32(0), &expAddrType, false,
+			).Return(nil, nil, nil, tc.walletErr).Once()
+
+			server := &WalletKit{
+				cfg: &Config{
+					Wallet:      walletMock,
+					ChainParams: tc.chainParams,
+				},
+			}
+
+			// Act: Call ImportAccount for a hybrid BIP-0049 import
+			// with the rejected key input.
+			resp, rpcErr := server.ImportAccount(
+				t.Context(),
+				&ImportAccountRequest{
+					Name:              "watchonly",
+					ExtendedPublicKey: tc.inputKey.String(),
+					AddressType:       hybridAddrType,
+				},
+			)
+
+			// Assert: Confirm the RPC returns nil and propagates
+			// the wallet's validation error without rewriting the
+			// rejected key.
+			require.Nil(t, resp)
+			require.ErrorIs(t, rpcErr, tc.walletErr)
+		})
+	}
+}
+
+// TestListAddressesSortsEqualAccountNumbersByName verifies that
+// WalletKit.ListAddresses breaks ties deterministically by AccountName when
+// multiple accounts share the same key scope and account number.
+func TestListAddressesSortsEqualAccountNumbersByName(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build two accounts with identical KeyScope and
+	// AccountNumber but distinct names, and configure the mock wallet to
+	// return both entries from ListAddresses.
+	walletMock := &walletAccountMock{}
+	defer walletMock.AssertExpectations(t)
+
+	seed := bytes.Repeat([]byte{0x02}, 32)
+	masterKey, err := hdkeychain.NewMaster(seed, &chaincfg.MainNetParams)
+	require.NoError(t, err)
+	acctPrivKey, err := masterKey.Derive(hdkeychain.HardenedKeyStart)
+	require.NoError(t, err)
+	acctPubKey, err := acctPrivKey.Neuter()
+	require.NoError(t, err)
+
+	acctZero := wallet.AccountNumber(0)
+	bip49Schema := waddrmgr.ScopeAddrMap[waddrmgr.KeyScopeBIP0049Plus]
+	zetaAccount := &wallet.AccountInfo{
+		KeyScope:      waddrmgr.KeyScopeBIP0049Plus,
+		AddrSchema:    bip49Schema,
+		AccountNumber: &acctZero,
+		AccountName:   "zeta",
+		PublicKey:     []byte(acctPubKey.String()),
+	}
+	alphaAccount := &wallet.AccountInfo{
+		KeyScope:      waddrmgr.KeyScopeBIP0049Plus,
+		AddrSchema:    bip49Schema,
+		AccountNumber: &acctZero,
+		AccountName:   "alpha",
+		PublicKey:     []byte(acctPubKey.String()),
+	}
+
+	addrMap := lnwallet.AccountAddressMap{
+		zetaAccount:  nil,
+		alphaAccount: nil,
+	}
+	walletMock.On("ListAddresses", "", true).Return(addrMap, nil).Once()
+
+	server := &WalletKit{
+		cfg: &Config{
+			Wallet:      walletMock,
+			ChainParams: &chaincfg.MainNetParams,
+		},
+	}
+
+	// Act: Call the public ListAddresses RPC handler across all accounts.
+	resp, rpcErr := server.ListAddresses(
+		t.Context(),
+		&ListAddressesRequest{
+			ShowCustomAccounts: true,
+		},
+	)
+
+	// Assert: Verify the returned accounts are sorted alphabetically by
+	// AccountName when their KeyScope and AccountNumber are equal.
+	require.NoError(t, rpcErr)
+	require.Len(t, resp.AccountWithAddresses, 2)
+	require.Equal(t, "alpha", resp.AccountWithAddresses[0].Name)
+	require.Equal(t, "zeta", resp.AccountWithAddresses[1].Name)
+}
+
+// compactMessageSignerMock mocks the optional addressMessageSigner capability
+// on a WalletController for SignMessageWithAddr unit tests.
+type compactMessageSignerMock struct {
+	lnwallet.WalletController
+	testifymock.Mock
+}
+
+// Compile-time assertion ensuring compactMessageSignerMock stays aligned with
+// addressMessageSigner.
+var _ addressMessageSigner = (*compactMessageSignerMock)(nil)
+
+// SignCompactWithAddr records a compact address signing call on the mock.
+func (m *compactMessageSignerMock) SignCompactWithAddr(addr address.Address,
+	digest []byte) ([]byte, error) {
+
+	args := m.Called(addr, digest)
+	sig, _ := args.Get(0).([]byte)
+
+	return sig, args.Error(1)
+}
+
+// TestSignMessageWithAddrSuccess verifies that WalletKit.SignMessageWithAddr
+// resolves the compact address signing capability through a
+// WalletControllerWrapper, forwards the Bitcoin Signed Message double-SHA256
+// digest, and returns the base64-encoded signature.
+func TestSignMessageWithAddrSuccess(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Construct a valid mainnet P2WKH address, message payload,
+	// expected Bitcoin Signed Message digest, deterministic signature
+	// bytes, and a LightningWallet adapter wrapping the compact signer mock
+	// so ResolveWalletCapability must unwrap WalletControllerWrapper.
+	addr, err := address.NewAddressWitnessPubKeyHash(
+		bytes.Repeat([]byte{0x11}, 20), &chaincfg.MainNetParams,
+	)
+	require.NoError(t, err)
+
+	msg := []byte("hello lightning")
+	expDigest, err := doubleHashMessage(msgSignaturePrefix, string(msg))
+	require.NoError(t, err)
+
+	rawSig := bytes.Repeat([]byte{0x22}, 65)
+	expSig := base64.StdEncoding.EncodeToString(rawSig)
+
+	signerMock := &compactMessageSignerMock{}
+	defer signerMock.AssertExpectations(t)
+
+	signerMock.On(
+		"SignCompactWithAddr", addr, expDigest,
+	).Return(rawSig, nil).Once()
+
+	wrapped := &lnwallet.LightningWallet{
+		WalletController: signerMock,
+	}
+	server := &WalletKit{
+		cfg: &Config{
+			Wallet:      wrapped,
+			ChainParams: &chaincfg.MainNetParams,
+		},
+	}
+
+	// Act: Invoke SignMessageWithAddr through the wrapped wallet adapter.
+	resp, rpcErr := server.SignMessageWithAddr(
+		t.Context(),
+		&SignMessageWithAddrRequest{
+			Msg:  msg,
+			Addr: addr.EncodeAddress(),
+		},
+	)
+
+	// Assert: Verify capability resolution succeeded across the wrapper
+	// and produced the expected base64 signature while deferred mock
+	// verification checks the exact address and digest arguments.
+	require.NoError(t, rpcErr)
+	require.Equal(t, expSig, resp.Signature)
+}
+
+// TestSignMessageWithAddrError verifies that WalletKit.SignMessageWithAddr
+// returns an error when the wallet does not implement addressMessageSigner and
+// propagates errors returned by SignCompactWithAddr.
+func TestSignMessageWithAddrError(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Build a valid mainnet P2WKH address, message payload, and
+	// expected digest shared by the capability-missing and signer-failure
+	// error subtests.
+	addr, err := address.NewAddressWitnessPubKeyHash(
+		bytes.Repeat([]byte{0x33}, 20), &chaincfg.MainNetParams,
+	)
+	require.NoError(t, err)
+
+	msg := []byte("error test")
+	expDigest, err := doubleHashMessage(msgSignaturePrefix, string(msg))
+	require.NoError(t, err)
+
+	t.Run("unsupported wallet capability", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Configure WalletKit with a controller that does not
+		// implement addressMessageSigner or WalletControllerWrapper.
+		walletMock := &walletAccountMock{}
+		defer walletMock.AssertExpectations(t)
+
+		server := &WalletKit{
+			cfg: &Config{
+				Wallet:      walletMock,
+				ChainParams: &chaincfg.MainNetParams,
+			},
+		}
+
+		// Act: Invoke SignMessageWithAddr on the unsupported wallet.
+		resp, rpcErr := server.SignMessageWithAddr(
+			t.Context(),
+			&SignMessageWithAddrRequest{
+				Msg:  msg,
+				Addr: addr.EncodeAddress(),
+			},
+		)
+
+		// Assert: Verify nil response and the unsupported-capability
+		// sentinel error.
+		require.Nil(t, resp)
+		require.ErrorIs(t, rpcErr, errAddressMessageSigningUnsupported)
+	})
+
+	t.Run("signer error propagated", func(t *testing.T) {
+		t.Parallel()
+
+		// Arrange: Configure compactMessageSignerMock to fail with a
+		// sentinel error on the single expected signing call.
+		signerMock := &compactMessageSignerMock{}
+		defer signerMock.AssertExpectations(t)
+
+		signErr := errors.New("key unavailable")
+		signerMock.On(
+			"SignCompactWithAddr", addr, expDigest,
+		).Return(nil, signErr).Once()
+
+		server := &WalletKit{
+			cfg: &Config{
+				Wallet:      signerMock,
+				ChainParams: &chaincfg.MainNetParams,
+			},
+		}
+
+		// Act: Invoke SignMessageWithAddr when the signer fails.
+		resp, rpcErr := server.SignMessageWithAddr(
+			t.Context(),
+			&SignMessageWithAddrRequest{
+				Msg:  msg,
+				Addr: addr.EncodeAddress(),
+			},
+		)
+
+		// Assert: Confirm the underlying signer error is propagated
+		// verbatim with a nil response.
+		require.Nil(t, resp)
+		require.ErrorIs(t, rpcErr, signErr)
+	})
+}
+
+// TestListAccountsBirthday makes sure ListAccounts reports the birthday of the
+// wallet's master key. The exported accounts are extended public keys, which
+// carry no creation time of their own, so this timestamp is the only thing that
+// lets an importing watch-only wallet start its rescan at the right height
+// instead of at lnd's default birthday.
+func TestListAccountsBirthday(t *testing.T) {
+	t.Parallel()
+
+	birthday := time.Unix(1719792000, 0)
+	preEpochBirthday := time.Unix(1, 0).Add(-48 * time.Hour)
+
+	testCases := []struct {
+		name     string
+		birthday time.Time
+		expected uint64
+	}{
+		{
+			name:     "birthday is reported in unix seconds",
+			birthday: birthday,
+			expected: uint64(birthday.Unix()),
+		},
+		{
+			// A wallet without a birthday must report zero, which
+			// is what InitWallet already reads as "unknown".
+			name:     "wallet without a birthday reports zero",
+			birthday: time.Time{},
+			expected: 0,
+		},
+		{
+			// A non-zero pre-epoch time (for example an extended
+			// key restored with birthday 1 minus btcwallet's 48h
+			// safety margin) has a negative Unix timestamp and must
+			// still collapse to zero rather than wrapping into a
+			// huge uint64 if the positivity guard were refactored
+			// to IsZero.
+			name:     "pre-epoch non-zero birthday reports zero",
+			birthday: preEpochBirthday,
+			expected: 0,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(tt *testing.T) {
+			tt.Parallel()
+
+			// Arrange: Set up a mocked wallet controller expecting
+			// one unfiltered ListAccounts call and one Birthday
+			// lookup returning the case's configured timestamp.
+			walletMock := &walletAccountMock{}
+			defer walletMock.AssertExpectations(tt)
+
+			var nilScope *waddrmgr.KeyScope
+			var nilAccts []*wallet.AccountInfo
+			walletMock.On(
+				"ListAccounts", "", nilScope,
+			).Return(nilAccts, nil).Once()
+			walletMock.On("Birthday").Return(tc.birthday).Once()
+
+			rpcServer, _, err := New(&Config{
+				Wallet:      walletMock,
+				ChainParams: &chaincfg.RegressionNetParams,
+			})
+			require.NoError(tt, err)
+
+			// Act: Call ListAccounts on the WalletKit RPC server
+			// with an empty request to fetch accounts and the
+			// master key birthday.
+			resp, err := rpcServer.ListAccounts(
+				tt.Context(), &ListAccountsRequest{},
+			)
+
+			// Assert: Confirm the RPC succeeds and returns the
+			// expected master key birthday timestamp in seconds.
+			require.NoError(tt, err)
+			require.Equal(
+				tt, tc.expected,
+				resp.MasterKeyBirthdayTimestamp,
+			)
+		})
+	}
+}
+
+// TestBumpFeeSatPerByte checks that BumpFee rejects the removed fee field
+// before parsing the outpoint or accessing the chain backend.
+func TestBumpFeeSatPerByte(t *testing.T) {
+	t.Parallel()
+
+	w := &WalletKit{}
+	_, err := w.BumpFee(t.Context(), &BumpFeeRequest{SatPerByte: 1})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.ErrorContains(t, err, lnrpc.ErrSatPerByteRemoved.Error())
+
+	// The same fee rate expressed via sat_per_vbyte is accepted and yields
+	// a starting fee rate.
+	valid := &BumpFeeRequest{
+		SatPerVbyte: 1,
+	}
+	feeRate, _, err := validateBumpFeeRequest(valid, nil)
+	require.NoError(t, err)
+	require.False(t, feeRate.IsNone())
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"math"
 	"math/rand"
 	"time"
 )
@@ -219,13 +218,26 @@ func randRetryDelay(initialRetryDelay, maxRetryDelay time.Duration,
 	attempt int) time.Duration {
 
 	halfDelay := initialRetryDelay / 2
-	randDelay := rand.Int63n(int64(initialRetryDelay)) //nolint:gosec
+
+	// Cap every attempt, including the first, at maxRetryDelay. Check the
+	// operands before adding them so calculating the jittered delay cannot
+	// overflow time.Duration.
+	if halfDelay >= maxRetryDelay {
+		return maxRetryDelay
+	}
+
+	randDelay := time.Duration(
+		rand.Int63n(int64(initialRetryDelay)), //nolint:gosec
+	)
+	if randDelay >= maxRetryDelay-halfDelay {
+		return maxRetryDelay
+	}
 
 	// 50% plus 0%-100% gives us the range of 50%-150%.
-	initialDelay := halfDelay + time.Duration(randDelay)
+	initialDelay := halfDelay + randDelay
 
 	// If this is the first attempt, we just return the initial delay.
-	if attempt == 0 {
+	if attempt <= 0 {
 		return initialDelay
 	}
 
@@ -234,15 +246,15 @@ func randRetryDelay(initialRetryDelay, maxRetryDelay time.Duration,
 	// attempt. If we double something n times, that's the same as
 	// multiplying the value with 2^n. We limit the power to 32 to avoid
 	// overflows.
-	factor := time.Duration(math.Pow(2, min(float64(attempt), 32)))
-	actualDelay := initialDelay * factor
+	factor := int64(1) << min(attempt, 32)
 
-	// Cap the delay at the maximum configured value.
-	if actualDelay > maxRetryDelay {
+	// Compare against the divided maximum because multiplying first could
+	// overflow before we get a chance to cap the result.
+	if int64(initialDelay) > int64(maxRetryDelay)/factor {
 		return maxRetryDelay
 	}
 
-	return actualDelay
+	return time.Duration(int64(initialDelay) * factor)
 }
 
 // MakeTx is a function that creates a new transaction. It returns a Tx and an
@@ -271,8 +283,8 @@ type OnBackoff func(retry int, delay time.Duration)
 func executeTxAttempt(tx Tx, txBody TxBody, rollbackTx RollbackTx,
 	waitBeforeRetry func(int) bool, attempt int) (bool, error) {
 
-	// Rollback is safe to call even if the tx is already closed, so if the tx
-	// commits successfully, this is a no-op.
+	// Rollback is safe to call even if the tx is already closed, so if the
+	// tx commits successfully, this is a no-op.
 	defer func() {
 		_ = tx.Rollback()
 	}()
@@ -280,8 +292,8 @@ func executeTxAttempt(tx Tx, txBody TxBody, rollbackTx RollbackTx,
 	if bodyErr := txBody(tx); bodyErr != nil {
 		log.Tracef("Error in txBody: %v", bodyErr)
 
-		// Roll back the transaction, then attempt a random backoff and try
-		// again if the error was a serialization error.
+		// Roll back the transaction, then attempt a random backoff and
+		// try again if the error was a serialization error.
 		if err := rollbackTx(tx); err != nil {
 			return false, MapSQLError(err)
 		}
@@ -298,8 +310,8 @@ func executeTxAttempt(tx Tx, txBody TxBody, rollbackTx RollbackTx,
 	if commitErr := tx.Commit(); commitErr != nil {
 		log.Tracef("Failed to commit tx: %v", commitErr)
 
-		// Roll back the transaction, then attempt a random backoff and try
-		// again if the error was a serialization error.
+		// Roll back the transaction, then attempt a random backoff and
+		// try again if the error was a serialization error.
 		if err := rollbackTx(tx); err != nil {
 			return false, MapSQLError(err)
 		}
@@ -344,7 +356,7 @@ func ExecuteSQLTransactionWithRetry(ctx context.Context, makeTx MakeTx,
 		}
 	}
 
-	for i := 0; i < opts.numRetries; i++ {
+	for i := range opts.numRetries {
 		tx, err := makeTx()
 		if err != nil {
 			dbErr := MapSQLError(err)
@@ -367,7 +379,8 @@ func ExecuteSQLTransactionWithRetry(ctx context.Context, makeTx MakeTx,
 			tx, txBody, rollbackTx, waitBeforeRetry, i,
 		)
 		if retry {
-			// Transient serialization error, discard this attempt and retry.
+			// Transient serialization error, discard this attempt
+			// and retry.
 			continue
 		}
 		if err != nil {
@@ -402,6 +415,7 @@ func (t *TransactionExecutor[Q]) ExecTx(ctx context.Context,
 		}
 
 		reset()
+
 		return txBody(t.createQuery(sqlTx))
 	}
 
@@ -446,18 +460,76 @@ type BaseDB struct {
 	// SkipMigrations can be set to true to skip running any migrations
 	// during the iinitialization of the database.
 	SkipMigrations bool
+
+	// WriteTxRepeatableRead indicates that read-write transactions should
+	// be opened at REPEATABLE READ instead of SERIALIZABLE. This only has
+	// an effect on Postgres.
+	WriteTxRepeatableRead bool
 }
 
 // BeginTx wraps the normal sql specific BeginTx method with the TxOptions
 // interface. This interface is then mapped to the concrete sql tx options
 // struct.
 func (s *BaseDB) BeginTx(ctx context.Context, opts TxOptions) (*sql.Tx, error) {
+	readOnly := opts.ReadOnly()
+
 	sqlOptions := sql.TxOptions{
-		Isolation: sql.LevelSerializable,
-		ReadOnly:  opts.ReadOnly(),
+		Isolation: txIsolationLevel(
+			s.BackendType, readOnly, s.WriteTxRepeatableRead,
+		),
+		ReadOnly: readOnly,
 	}
 
 	return s.DB.BeginTx(ctx, &sqlOptions)
+}
+
+// txIsolationLevel returns the isolation level that a transaction against the
+// given backend should be opened with.
+//
+// Read-only transactions on Postgres are opened at REPEATABLE READ, which in
+// Postgres is snapshot isolation: the transaction reads from a single
+// consistent snapshot for its whole lifetime, taken when its first statement
+// runs rather than at BEGIN.
+//
+// That is a real, if modest, weakening. Snapshot isolation is not
+// serializability, so the reader is no longer guaranteed to observe a state
+// that corresponds to some serial ordering of the writers running alongside it.
+// The read-only transaction anomaly described by Fekete and O'Neil is once
+// again permitted. We accept that here because our read paths only ever consume
+// a point-in-time view of the database and never depended on being ordered
+// against writers in other transactions. A read that feeds a later write in a
+// separate transaction was never protected across that boundary at any
+// isolation level.
+//
+// In exchange, a read-only REPEATABLE READ transaction takes no part in
+// Postgres' serializable snapshot isolation conflict graph. It acquires no
+// SIRead predicate locks, is not itself subject to SSI serialization failures,
+// and can no longer cause a concurrent writer to be aborted as a pivot. Since
+// lnd is extremely read heavy, this removes a large amount of needless abort
+// pressure from the system.
+//
+// Read-write transactions default to SERIALIZABLE. The experimental
+// db.postgres.tx-isolation=repeatable-read option permits write skew.
+// Two transactions can each read data the other changes and both commit
+// if they write different rows. Even writes to the same key can target
+// different rows when an upsert follows a concurrent delete.
+//
+// See docs/postgres.md for the isolation guarantees.
+//
+// SQLite is always effectively serializable because it only ever admits a
+// single writer, so there is nothing to gain there and we leave it alone.
+func txIsolationLevel(backend BackendType, readOnly,
+	writeTxRepeatableRead bool) sql.IsolationLevel {
+
+	if backend != BackendTypePostgres {
+		return sql.LevelSerializable
+	}
+
+	if readOnly || writeTxRepeatableRead {
+		return sql.LevelRepeatableRead
+	}
+
+	return sql.LevelSerializable
 }
 
 // Backend returns the type of the database backend used.

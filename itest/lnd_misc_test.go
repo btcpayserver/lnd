@@ -7,10 +7,10 @@ import (
 	"os"
 	"testing"
 
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/lightningnetwork/lnd/funding"
 	"github.com/lightningnetwork/lnd/input"
@@ -184,8 +184,10 @@ func testListChannels(ht *lntest.HarnessTest) {
 		alice, chanPoint, lntest.WithPeerAliasLookup(),
 	)
 
-	// Since Alice is the initiator, she pays the commit fee.
-	aliceBalance := int64(chanAmt) - aliceChannel.CommitFee - int64(pushAmt)
+	// Since Alice is the initiator, she pays the commitment fee and funds
+	// both anchor outputs.
+	aliceBalance := int64(chanAmt) - aliceChannel.CommitFee -
+		int64(pushAmt) - 2*anchorSize
 
 	bobAlias := bob.RPC.GetInfo().Alias
 

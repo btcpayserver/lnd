@@ -7,15 +7,16 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"io"
-	prand "math/rand"
 	"net"
+	"sync/atomic"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/keychain"
@@ -131,6 +132,12 @@ func CreateTestChannels(t *testing.T, chanType channeldb.ChannelType,
 	)
 }
 
+// testFundingIndex hands out a distinct funding output index to every test
+// channel. All test channels share the testHdSeed hash and a channel ID only
+// covers the low 16 bits of the index, so random indexes can collide when
+// several test channels are stored in one database.
+var testFundingIndex atomic.Uint32
+
 // createTestChannels creates a pair of test channels with a configurable
 // capacity, initiator balance before fees and commitment fee rate.
 func createTestChannels(t *testing.T, chanType channeldb.ChannelType,
@@ -146,7 +153,7 @@ func createTestChannels(t *testing.T, chanType channeldb.ChannelType,
 
 	prevOut := &wire.OutPoint{
 		Hash:  chainhash.Hash(testHdSeed),
-		Index: prand.Uint32(),
+		Index: testFundingIndex.Add(1),
 	}
 	fundingTxIn := wire.NewTxIn(prevOut, nil, nil)
 
@@ -318,7 +325,7 @@ func createTestChannels(t *testing.T, chanType channeldb.ChannelType,
 		binary.BigEndian.Uint64(chanIDBytes[:]),
 	)
 
-	aliceChannelState := &channeldb.OpenChannel{
+	aliceChannelState := &chanstate.OpenChannel{
 		LocalChanCfg:            aliceCfg,
 		RemoteChanCfg:           bobCfg,
 		IdentityPub:             aliceKeys[0].PubKey(),
@@ -333,10 +340,9 @@ func createTestChannels(t *testing.T, chanType channeldb.ChannelType,
 		LocalCommitment:         aliceLocalCommit,
 		RemoteCommitment:        aliceRemoteCommit,
 		Db:                      dbAlice.ChannelStateDB(),
-		Packager:                channeldb.NewChannelPackager(shortChanID),
 		FundingTxn:              testTx,
 	}
-	bobChannelState := &channeldb.OpenChannel{
+	bobChannelState := &chanstate.OpenChannel{
 		LocalChanCfg:            bobCfg,
 		RemoteChanCfg:           aliceCfg,
 		IdentityPub:             bobKeys[0].PubKey(),
@@ -351,7 +357,6 @@ func createTestChannels(t *testing.T, chanType channeldb.ChannelType,
 		LocalCommitment:         bobLocalCommit,
 		RemoteCommitment:        bobRemoteCommit,
 		Db:                      dbBob.ChannelStateDB(),
-		Packager:                channeldb.NewChannelPackager(shortChanID),
 	}
 
 	// If the channel type has a tapscript root, then we'll also specify

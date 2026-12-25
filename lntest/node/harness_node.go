@@ -12,10 +12,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v4/pgxpool"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/lightningnetwork/lnd"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lntest/rpc"
@@ -661,6 +662,42 @@ func (hn *HarnessNode) WaitForProcessExit() error {
 
 	case <-time.After(wait.DefaultTimeout):
 		hn.printErrf("timeout waiting for process to exit")
+
+		// The node is stuck in its shutdown. SIGQUIT makes the Go
+		// runtime write the stack of every goroutine to stderr and
+		// exit, which leaves the reason for the hang in the node's
+		// log. We then wait for the process to finish writing before
+		// the log file is closed below.
+		//
+		// If no shutdown was requested yet, lnd's signal handler
+		// catches the SIGQUIT as a shutdown request instead. So if the
+		// process still hasn't exited after that, we kill it, as a
+		// hung process would otherwise outlive the test.
+		exited := false
+		err := hn.cmd.Process.Signal(syscall.SIGQUIT)
+		if err != nil {
+			hn.printErrf("unable to send SIGQUIT: %v", err)
+		} else {
+			select {
+			case err := <-errChan:
+				hn.printErrf("process exited after SIGQUIT: %v",
+					err)
+				exited = true
+
+			case <-time.After(wait.DefaultTimeout):
+				hn.printErrf("timeout waiting for goroutine " +
+					"dump")
+			}
+		}
+
+		if !exited {
+			if err := hn.cmd.Process.Kill(); err != nil {
+				hn.printErrf("unable to kill process: %v", err)
+			} else {
+				err := <-errChan
+				hn.printErrf("process killed: %v", err)
+			}
+		}
 	}
 
 	// If the node has an open log file handle, inspect the log file
@@ -693,6 +730,18 @@ func (hn *HarnessNode) Stop() error {
 
 	// Stop the runCtx.
 	hn.cancel()
+
+	// A test may have already waited for the process to exit on its own,
+	// e.g. after asserting a critical shutdown. There is nothing left to
+	// stop then, and a StopDaemon call could only fail, with an error text
+	// that differs per platform.
+	if hn.cmd.ProcessState != nil {
+		if hn.conn != nil {
+			return hn.CloseConn()
+		}
+
+		return nil
+	}
 
 	// If we ever reaches the state where `Watcher` is initialized, it
 	// means the node has an authed connection and all its RPC clients are
@@ -949,7 +998,7 @@ func createTempPgDB(ctx context.Context) (string, error) {
 
 // executePgQuery executes a SQL statement in a postgres db.
 func executePgQuery(ctx context.Context, query string) error {
-	pool, err := pgxpool.Connect(ctx, postgresDatabaseDsn("postgres"))
+	pool, err := pgxpool.New(ctx, postgresDatabaseDsn("postgres"))
 	if err != nil {
 		return fmt.Errorf("unable to connect to database: %w", err)
 	}

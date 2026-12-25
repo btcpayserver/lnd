@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/chainreg"
 	"github.com/lightningnetwork/lnd/htlcswitch"
@@ -615,9 +615,12 @@ func (b *blindedForwardTest) drainCarolLiquidity(incoming bool) {
 	})
 	require.Len(b.ht, resp.Channels, 1)
 
-	// We can't send our channel reserve, and leave some buffer for fees.
+	// Keep enough balance for this payment's fees, but less than the 10,000
+	// satoshis used by the follow-up payment, so it cannot be forwarded.
+	const remainingBalance = 5_000
 	paymentAmt := resp.Channels[0].LocalBalance -
-		int64(resp.Channels[0].RemoteConstraints.ChanReserveSat) - 25000
+		int64(resp.Channels[0].RemoteConstraints.ChanReserveSat) -
+		remainingBalance
 
 	invoice := receivingNode.RPC.AddInvoice(&lnrpc.Invoice{
 		// Leave some leeway for fees for the HTLC.
@@ -876,10 +879,11 @@ func testErrorHandlingOnChainFailure(ht *lntest.HarnessTest) {
 	// HTLC from now on.
 	ht.SuspendNode(testCase.carol)
 
-	// Mine blocks so that Bob will claim his CSV delayed local commitment,
-	// we've already mined 1 block so we need one less than our CSV.
+	// Mine blocks so that Bob will claim his CSV-delayed local commitment.
+	// His anchor sweep is also pending. We've already mined one block, so
+	// we need one less than our CSV.
 	ht.MineBlocks(toLocalCSV - 1)
-	ht.AssertNumPendingSweeps(bob, 1)
+	ht.AssertNumPendingSweeps(bob, 2)
 	ht.MineBlocksAndAssertNumTxes(1, 1)
 
 	// Restart bob so that we can test that he's able to recover everything
@@ -894,10 +898,10 @@ func testErrorHandlingOnChainFailure(ht *lntest.HarnessTest) {
 	ht.Log(carolHTLC.IncomingExpiry, info.BlockHeight, target)
 	ht.MineBlocks(int(target))
 
-	// Wait for Bob's timeout transaction in the mempool, since we've
-	// suspended Carol we don't need to account for her commitment output
-	// claim.
-	ht.AssertNumPendingSweeps(bob, 0)
+	// Bob should have pending sweeps for the timeout transaction and his
+	// anchor. Carol is suspended and won't claim her commitment output, so
+	// mine the timeout transaction.
+	ht.AssertNumPendingSweeps(bob, 2)
 	ht.MineBlocksAndAssertNumTxes(1, 1)
 
 	// Assert that the HTLC has cleared.
@@ -1078,6 +1082,7 @@ func testMPPToSingleBlindedPath(ht *lntest.HarnessTest) {
 		"expected shards not reached")
 
 	// Make sure Dave show the invoice as settled for the full amount.
+	ht.AssertInvoiceSettled(dave, invoiceResp.PaymentAddr)
 	inv := dave.RPC.LookupInvoice(invoiceResp.RHash)
 
 	require.EqualValues(ht, paymentAmt, inv.AmtPaidSat,
@@ -1212,8 +1217,7 @@ func testBlindedRouteDummyHops(ht *lntest.HarnessTest) {
 	)
 
 	// Make sure Dave show the invoice as settled.
-	inv := dave.RPC.LookupInvoice(invoiceResp.RHash)
-	require.Equal(ht, lnrpc.Invoice_SETTLED, inv.State)
+	ht.AssertInvoiceSettled(dave, invoiceResp.PaymentAddr)
 
 	// Let's also test the case where Dave is not the introduction node.
 	// We restart Carol so that she supports route blinding.
@@ -1254,8 +1258,7 @@ func testBlindedRouteDummyHops(ht *lntest.HarnessTest) {
 	)
 
 	// Make sure Dave show the invoice as settled.
-	inv = dave.RPC.LookupInvoice(invoiceResp.RHash)
-	require.Equal(ht, lnrpc.Invoice_SETTLED, inv.State)
+	ht.AssertInvoiceSettled(dave, invoiceResp.PaymentAddr)
 }
 
 // testMPPToMultipleBlindedPaths tests that a two-shard MPP payment can be sent
@@ -1394,6 +1397,7 @@ func testMPPToMultipleBlindedPaths(ht *lntest.HarnessTest) {
 		"expected shards not reached")
 
 	// Make sure Dave show the invoice as settled for the full amount.
+	ht.AssertInvoiceSettled(dave, invoiceResp.PaymentAddr)
 	inv := dave.RPC.LookupInvoice(invoiceResp.RHash)
 
 	require.EqualValues(ht, paymentAmt, inv.AmtPaidSat,
@@ -1586,6 +1590,7 @@ func (b *blindedForwardTest) buildBlindedPathWithNextNodeID(
 			pub: davePub,
 			data: record.NewFinalHopBlindedRouteData(
 				constraints, bytes.Repeat([]byte{1}, 32),
+				nil,
 			),
 		},
 	}

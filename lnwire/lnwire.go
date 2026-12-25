@@ -9,11 +9,13 @@ import (
 	"io"
 	"math"
 	"net"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/tor"
 )
 
@@ -49,6 +51,84 @@ const (
 	// the hostname length and 2 bytes for the port.
 	dnsAddrOverhead = 3
 )
+
+// ValidBoltText reports whether received text is valid UTF-8. See
+// ValidateBoltText for why the BOLT 1 reader categories are not enforced.
+func ValidBoltText(data []byte) bool {
+	return ValidateBoltText(data) == nil
+}
+
+// ErrInvalidBoltTextUTF8 indicates malformed UTF-8 in a BOLT text field.
+var ErrInvalidBoltTextUTF8 = errors.New("invalid UTF-8")
+
+// ValidateBoltText checks text received from others: node aliases, BOLT 11
+// descriptions and BOLT 12 text fields. It only requires valid UTF-8.
+// Alias validation separately rejects non-padding NUL bytes.
+//
+// BOLT 1 also tells readers to reject the Cc, Cf, Cs and Co categories and
+// the line and paragraph separators. We deliberately do not. Common text
+// carries these characters, such as the zero-width joiner in compound emoji,
+// and rejecting it means refusing to pay an invoice over its memo and
+// dropping a node's whole announcement over its alias. Such text is only a
+// display concern, so callers that display it must escape it. Text we author
+// still follows the stricter writer rules in ValidateBoltTextForWrite.
+func ValidateBoltText(data []byte) error {
+	if !utf8.Valid(data) {
+		return ErrInvalidBoltTextUTF8
+	}
+
+	return nil
+}
+
+// ValidBoltTextForWrite validates locally authored BOLT 1 text. Writers
+// must exclude unassigned code points as well as the categories readers
+// reject.
+func ValidBoltTextForWrite(data []byte) bool {
+	return ValidateBoltTextForWrite(data) == nil
+}
+
+// ValidateBoltTextForWrite checks the BOLT 1 writer rules and identifies
+// invalid text.
+func ValidateBoltTextForWrite(data []byte) error {
+	if !utf8.Valid(data) {
+		return ErrInvalidBoltTextUTF8
+	}
+
+	for _, r := range string(data) {
+		// These are the assigned categories outside C*. For Z, BOLT 1
+		// allows space separators only.
+		if !unicode.In(r, unicode.L, unicode.M, unicode.N, unicode.P,
+			unicode.S, unicode.Zs) {
+
+			return fmt.Errorf("disallowed Unicode character %U", r)
+		}
+	}
+
+	return nil
+}
+
+// validateNodeAlias validates the complete alias after removing only the
+// fixed-width field's trailing NUL padding.
+func validateNodeAlias(alias []byte) error {
+	return validateAliasText(bytes.TrimRight(alias, "\x00"))
+}
+
+// validateAliasText checks an unpadded alias. A NUL in the text can change
+// the signed bytes when reconstructing an announcement from the graph,
+// and PostgreSQL cannot store it in a text column.
+func validateAliasText(alias []byte) error {
+	if bytes.IndexByte(alias, 0) >= 0 {
+		return &ErrInvalidNodeAlias{
+			cause: errors.New("node alias contains NUL"),
+		}
+	}
+
+	if err := ValidateBoltText(alias); err != nil {
+		return &ErrInvalidNodeAlias{cause: err}
+	}
+
+	return nil
+}
 
 // PkScript is simple type definition which represents a raw serialized public
 // key script.
@@ -87,6 +167,10 @@ const (
 func WriteElement(w *bytes.Buffer, element interface{}) error {
 	switch e := element.(type) {
 	case NodeAlias:
+		if err := validateNodeAlias(e[:]); err != nil {
+			return err
+		}
+
 		if _, err := w.Write(e[:]); err != nil {
 			return err
 		}
@@ -460,7 +544,9 @@ func ReadElement(r io.Reader, element interface{}) error {
 			return err
 		}
 
-		alias, err := NewNodeAlias(string(a[:]))
+		alias, err := ParseNodeAlias(
+			string(bytes.TrimRight(a[:], "\x00")),
+		)
 		if err != nil {
 			return err
 		}

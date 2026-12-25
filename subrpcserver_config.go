@@ -6,12 +6,12 @@ import (
 	"net"
 	"reflect"
 
-	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btclog/v2"
 	"github.com/lightningnetwork/lnd/aliasmgr"
 	"github.com/lightningnetwork/lnd/autopilot"
 	"github.com/lightningnetwork/lnd/chainreg"
-	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	graphdb "github.com/lightningnetwork/lnd/graph/db"
 	"github.com/lightningnetwork/lnd/htlcswitch"
@@ -25,6 +25,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnrpc/peersrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/routerrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/signrpc"
+	"github.com/lightningnetwork/lnd/lnrpc/switchrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/walletrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/watchtowerrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/wtclientrpc"
@@ -82,6 +83,11 @@ type subRPCServerConfigs struct {
 	// fees.
 	RouterRPC *routerrpc.Config `group:"routerrpc" namespace:"routerrpc"`
 
+	// SwitchRPC is a sub-RPC server that allows clients to directly
+	// interact with the forwarding system (Switch) of the daemon to send
+	// onion attempts (HTLCs) and manipulate the Switch result store.
+	SwitchRPC *switchrpc.Config `group:"switchrpc" namespace:"switchrpc"`
+
 	// WatchtowerRPC is a sub-RPC server that exposes functionality allowing
 	// clients to monitor and control their embedded watchtower.
 	WatchtowerRPC *watchtowerrpc.Config `group:"watchtowerrpc" namespace:"watchtowerrpc"`
@@ -115,7 +121,7 @@ func (s *subRPCServerConfigs) PopulateDependencies(cfg *Config,
 	routerBackend *routerrpc.RouterBackend,
 	nodeSigner *netann.NodeSigner,
 	graphDB *graphdb.ChannelGraph,
-	chanStateDB *channeldb.ChannelStateDB,
+	chanStateDB chanstate.Store,
 	sweeper *sweep.UtxoSweeper,
 	tower *watchtower.Standalone,
 	towerClientMgr *wtclient.Manager,
@@ -129,7 +135,9 @@ func (s *subRPCServerConfigs) PopulateDependencies(cfg *Config,
 	parseAddr func(addr string) (net.Addr, error),
 	rpcLogger btclog.Logger, aliasMgr *aliasmgr.Manager,
 	auxDataParser fn.Option[AuxDataParser],
-	invoiceHtlcModifier *invoices.HtlcModificationInterceptor) error {
+	invoiceHtlcModifier *invoices.HtlcModificationInterceptor,
+	offerCreator fn.Option[invoicesrpc.OfferCreator],
+	bolt12Backend fn.Option[invoicesrpc.Bolt12Backend]) error {
 
 	// First, we'll use reflect to obtain a version of the config struct
 	// that allows us to programmatically inspect its fields.
@@ -281,6 +289,12 @@ func (s *subRPCServerConfigs) PopulateDependencies(cfg *Config,
 			subCfgValue.FieldByName("GetAlias").Set(
 				reflect.ValueOf(aliasMgr.GetPeerAlias),
 			)
+			// Share the root RPC's wire policy with the tagged
+			// invoice subserver.
+			usePendingSettle := cfg.Invoices.UseStatusPendingSettle
+			subCfgValue.FieldByName("UseStatusPendingSettle").Set(
+				reflect.ValueOf(usePendingSettle),
+			)
 
 			parseAuxData := func(m proto.Message) error {
 				return fn.MapOptionZ(
@@ -296,6 +310,19 @@ func (s *subRPCServerConfigs) PopulateDependencies(cfg *Config,
 				reflect.ValueOf(parseAuxData),
 			)
 
+			offerCreator.WhenSome(func(c invoicesrpc.OfferCreator) {
+				subCfgValue.FieldByName("OfferCreator").Set(
+					reflect.ValueOf(c),
+				)
+			})
+
+			setBolt12Backend := func(b invoicesrpc.Bolt12Backend) {
+				subCfgValue.FieldByName("Bolt12Backend").Set(
+					reflect.ValueOf(b),
+				)
+			}
+			bolt12Backend.WhenSome(setBolt12Backend)
+
 		case *neutrinorpc.Config:
 			subCfgValue := extractReflectValue(subCfg)
 
@@ -310,6 +337,36 @@ func (s *subRPCServerConfigs) PopulateDependencies(cfg *Config,
 
 			subCfgValue.FieldByName("AliasMgr").Set(
 				reflect.ValueOf(aliasMgr),
+			)
+
+		case *switchrpc.Config:
+			subCfgValue := extractReflectValue(subCfg)
+
+			subCfgValue.FieldByName("NetworkDir").Set(
+				reflect.ValueOf(networkDir),
+			)
+			subCfgValue.FieldByName("MacService").Set(
+				reflect.ValueOf(macService),
+			)
+
+			subCfgValue.FieldByName("HtlcDispatcher").Set(
+				reflect.ValueOf(htlcSwitch),
+			)
+
+			subCfgValue.FieldByName("ChannelInfoAccessor").Set(
+				reflect.ValueOf(htlcSwitch),
+			)
+
+			subCfgValue.FieldByName("RouteProcessor").Set(
+				reflect.ValueOf(routerBackend),
+			)
+
+			subCfgValue.FieldByName("AttemptStore").Set(
+				reflect.ValueOf(htlcSwitch.AttemptStore()),
+			)
+
+			subCfgValue.FieldByName("RemoteRouterController").Set(
+				reflect.ValueOf(htlcSwitch),
 			)
 
 		case *watchtowerrpc.Config:

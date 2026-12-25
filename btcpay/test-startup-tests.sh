@@ -62,7 +62,7 @@ if [[ $# != 1 || " ${SCENARIOS[*]} " != *" $1 "* ]]; then
     exit 2
 fi
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-IMAGE=btcpayserver/lnd:v0.21.3-beta-1
+IMAGE=btcpayserver/lnd:v0.22.0-beta
 NAME=btcpay-startup-$$
 BTC=$NAME-bitcoin
 LND=$NAME-lnd
@@ -100,12 +100,17 @@ channels() { auth channels | jq -Sc '[.channels[] | {channel_point,remote_pubkey
 peer_info() {
     curl -sf --max-time 5 -H "Grpc-Metadata-macaroon:$(docker exec "$PEER" xxd -p -c 10000 /data/admin.macaroon)" "$PEER_URL/v1/getinfo"
 }
+wallets_synced() {
+    auth getinfo | jq -e '.synced_to_chain == true' >/dev/null &&
+        peer_info | jq -e '.synced_to_chain == true' >/dev/null
+}
+# Drain logs so a successful match does not cause docker logs to fail with SIGPIPE.
 ready() {
     auth getinfo >/dev/null || return 1
     [[ "$SCENARIO" == fresh* || "$PASSWORD_KIND" == legacy ]] ||
-        docker logs "$LND" 2>&1 | grep -Eq 'Wallet unlocked|Wallet password changed|Macaroons rotated'
+        docker logs "$LND" 2>&1 | grep -E 'Wallet unlocked|Wallet password changed|Macaroons rotated' >/dev/null
 }
-failed() { docker logs "$LND" 2>&1 | grep -Eq 'Wallet unlocking failed|Password change or macaroon rotation failed|parse error'; }
+failed() { docker logs "$LND" 2>&1 | grep -E 'Wallet unlocking failed|Password change or macaroon rotation failed|parse error' >/dev/null; }
 refused() { docker inspect "$LND" | jq -e '.[0].State | .Status == "exited" and .ExitCode == 1'; }
 token_valid() { curl -sf --max-time 5 -H "Grpc-Metadata-macaroon:$1" "$URL/v1/getinfo" >/dev/null; }
 token_revoked() {
@@ -216,6 +221,7 @@ if [[ "$SCENARIO" != fresh* ]]; then
         bitcoin sendtoaddress "$(auth newaddress | jq -r .address)" 1 >/dev/null
         bitcoin generatetoaddress 6 "$(bitcoin getnewaddress)" >/dev/null
         wait_for funded
+        wait_for wallets_synced
         PEER_KEY=$(peer_info | jq -r .identity_pubkey)
         echo "Connecting disposable channel peer"
         jq -nc --arg key "$PEER_KEY" '{addr:{pubkey:$key,host:"peer:9735"},perm:true}' |
@@ -294,7 +300,7 @@ case "$SCENARIO" in
         diff -u "$WORK/before" "$WORK/after"
         docker exec "$LND" test ! -e /data/.macaroon-rotated-V2
         if [[ "$SCENARIO" == unknown ]]; then
-            docker logs "$LND" 2>&1 | grep -q 'invalid passphrase for master public key'
+            docker logs "$LND" 2>&1 | grep 'invalid passphrase for master public key' >/dev/null
         fi
         if [[ "$SCENARIO" == unknown || "$SCENARIO" == rotation-missing-* ]]; then
             replacement | grep -Eq '^[A-Za-z0-9+/]{43}=$'
@@ -302,7 +308,7 @@ case "$SCENARIO" in
             [[ $(replacement) == saved-before-request ]]
         fi
         if [[ "$SCENARIO" == rotation-missing-readonly ]]; then
-            docker logs "$LND" 2>&1 | grep -q 'could not remove macaroon file'
+            docker logs "$LND" 2>&1 | grep 'could not remove macaroon file' >/dev/null
         fi
         [[ $(curl -sf "$URL/v1/state" | jq -r .state) == LOCKED ]]
         [[ $(docker exec "$LND" sha256sum /bin/lnd) == "$BINARY" ]] ;;

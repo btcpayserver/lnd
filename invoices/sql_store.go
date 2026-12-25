@@ -11,7 +11,9 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/lightningnetwork/lnd/bolt12handler/envelope"
 	"github.com/lightningnetwork/lnd/clock"
+	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwire"
@@ -54,6 +56,16 @@ type SQLInvoiceQueries interface { //nolint:interfacebloat
 	InsertInvoice(ctx context.Context, arg sqlc.InsertInvoiceParams) (int64,
 		error)
 
+	// InsertBolt12Invoice stores the BOLT 12 data of an invoice in its
+	// side table. Only a store with BOLT 12 enabled calls it.
+	InsertBolt12Invoice(ctx context.Context,
+		arg sqlc.InsertBolt12InvoiceParams) error
+
+	// FetchBolt12Invoice returns the BOLT 12 data of an invoice, or
+	// sql.ErrNoRows for an invoice that is not a BOLT 12 invoice.
+	FetchBolt12Invoice(ctx context.Context,
+		invoiceID int64) (sqlc.FetchBolt12InvoiceRow, error)
+
 	// TODO(bhandras): remove this once migrations have been separated out.
 	InsertMigratedInvoice(ctx context.Context,
 		arg sqlc.InsertMigratedInvoiceParams) (int64, error)
@@ -72,6 +84,12 @@ type SQLInvoiceQueries interface { //nolint:interfacebloat
 	// pending-only path and lets the planner use invoices_state_idx.
 	FetchPendingInvoices(ctx context.Context,
 		arg sqlc.FetchPendingInvoicesParams) ([]sqlc.Invoice, error)
+
+	// FetchPendingSettleInvoices returns invoices containing at least one
+	// pending-settle HTLC, ordered by id ascending.
+	FetchPendingSettleInvoices(ctx context.Context,
+		arg sqlc.FetchPendingSettleInvoicesParams) ([]sqlc.Invoice,
+		error)
 
 	// FilterInvoicesBySettleIndex returns settled invoices whose
 	// settle_index is >= the given bound, ordered by id ascending. The
@@ -330,6 +348,26 @@ func (i *SQLStore) AddInvoice(ctx context.Context,
 		return 0, err
 	}
 
+	// The read path does not load the BOLT 12 data of an AMP invoice, so
+	// the store refuses such an invoice.
+	if newInvoice.IsBolt12 && newInvoice.IsAMP() {
+		return 0, ErrBolt12AMP
+	}
+
+	// Every read of a BOLT 12 invoice decodes its envelope, so the store
+	// only takes an envelope that decodes.
+	if newInvoice.IsBolt12 {
+		if len(newInvoice.Bolt12Envelope) == 0 {
+			return 0, ErrBolt12NoEnvelope
+		}
+
+		_, err := envelope.Decode(newInvoice.Bolt12Envelope)
+		if err != nil {
+			return 0, fmt.Errorf("%w: %w", ErrBolt12BadEnvelope,
+				err)
+		}
+	}
+
 	var (
 		writeTxOpts = sqldb.WriteTxOpt()
 		invoiceID   int64
@@ -349,6 +387,11 @@ func (i *SQLStore) AddInvoice(ctx context.Context,
 			return fmt.Errorf("unable to insert invoice: %w", err)
 		}
 
+		err = insertBolt12Invoice(ctx, db, invoiceID, newInvoice)
+		if err != nil {
+			return err
+		}
+
 		// TODO(positiveblue): if invocies do not have custom features
 		// maybe just store the "invoice type" and populate the features
 		// based on that.
@@ -366,10 +409,15 @@ func (i *SQLStore) AddInvoice(ctx context.Context,
 		}
 
 		// Finally add a new event for this invoice.
-		return db.OnInvoiceCreated(ctx, sqlc.OnInvoiceCreatedParams{
+		err = db.OnInvoiceCreated(ctx, sqlc.OnInvoiceCreatedParams{
 			AddedAt:   newInvoice.CreationDate.UTC(),
 			InvoiceID: invoiceID,
 		})
+		if err != nil {
+			return err
+		}
+
+		return insertInvoiceHtlcs(ctx, db, invoiceID, newInvoice)
 	}, sqldb.NoOpReset)
 	if err != nil {
 		mappedSQLErr := sqldb.MapSQLError(err)
@@ -386,6 +434,75 @@ func (i *SQLStore) AddInvoice(ctx context.Context,
 	newInvoice.AddIndex = uint64(invoiceID)
 
 	return newInvoice.AddIndex, nil
+}
+
+// insertInvoiceHtlcs stores the HTLCs of a new invoice. Only a BOLT 12
+// invoice has HTLCs when it is added, because its HTLC set completes in memory
+// before the invoice gets a row. The insert itself stores the state, the
+// preimage and the amount paid.
+func insertInvoiceHtlcs(ctx context.Context, db SQLInvoiceQueries,
+	invoiceID int64, invoice *Invoice) error {
+
+	// The updater writes with the add index of the new row. A copy keeps
+	// the caller's invoice unchanged if the transaction runs again.
+	stored := *invoice
+	stored.AddIndex = uint64(invoiceID)
+	updater := &sqlInvoiceUpdater{
+		db:      db,
+		ctx:     ctx,
+		invoice: &stored,
+	}
+
+	for key, htlc := range invoice.Htlcs {
+		err := updater.AddHtlc(key, htlc)
+		if err != nil {
+			return fmt.Errorf("unable to insert htlc %v: %w", key,
+				err)
+		}
+
+		// An accepted HTLC has no resolve time to write.
+		if htlc.ResolveTime.IsZero() {
+			continue
+		}
+
+		err = updater.ResolveHtlc(key, htlc.State, htlc.ResolveTime)
+		if err != nil {
+			return fmt.Errorf("unable to resolve htlc %v: %w", key,
+				err)
+		}
+	}
+
+	return nil
+}
+
+// insertBolt12Invoice stores the BOLT 12 data of the invoice with the given ID
+// in its side table.
+func insertBolt12Invoice(ctx context.Context, db SQLInvoiceQueries,
+	invoiceID int64, invoice *Invoice) error {
+
+	// A BOLT 11 invoice has no side table row.
+	if !invoice.IsBolt12 {
+		return nil
+	}
+
+	params := sqlc.InsertBolt12InvoiceParams{
+		InvoiceID: invoiceID,
+		Envelope:  invoice.Bolt12Envelope,
+	}
+
+	// An invoice that answers an invoice request without an offer has no
+	// offer link.
+	invoice.OfferID.WhenSome(func(id int64) {
+		params.OfferID = sqldb.SQLInt64(id)
+	})
+
+	err := db.InsertBolt12Invoice(ctx, params)
+	if err != nil {
+		return fmt.Errorf("unable to insert BOLT 12 data of "+
+			"invoice(id=%d): %w", invoiceID, err)
+	}
+
+	return nil
 }
 
 // getInvoiceByRef fetches the invoice with the given reference. The reference
@@ -471,9 +588,11 @@ func getInvoiceByRef(ctx context.Context,
 }
 
 // fetchInvoice fetches the common invoice data and the AMP state for the
-// invoice with the given reference.
-func fetchInvoice(ctx context.Context, db SQLInvoiceQueries, ref InvoiceRef) (
-	*Invoice, error) {
+// invoice with the given reference. If bolt12 is true, it also reads the
+// BOLT 12 side table. The KV invoice migration passes false, because it runs
+// before the migration that adds the table.
+func fetchInvoice(ctx context.Context, db SQLInvoiceQueries, ref InvoiceRef,
+	bolt12 bool) (*Invoice, error) {
 
 	// Fetch the invoice from the database.
 	sqlInvoice, err := getInvoiceByRef(ctx, db, ref)
@@ -517,7 +636,7 @@ func fetchInvoice(ctx context.Context, db SQLInvoiceQueries, ref InvoiceRef) (
 
 	// Fetch the rest of the invoice data and fill the invoice struct.
 	_, invoice, err := fetchInvoiceData(
-		ctx, db, sqlInvoice, setID, fetchAmpHtlcs,
+		ctx, db, sqlInvoice, setID, fetchAmpHtlcs, bolt12,
 	)
 	if err != nil {
 		return nil, err
@@ -750,7 +869,7 @@ func (i *SQLStore) LookupInvoice(ctx context.Context,
 
 	readTxOpt := sqldb.ReadTxOpt()
 	txErr := i.db.ExecTx(ctx, readTxOpt, func(db SQLInvoiceQueries) error {
-		invoice, err = fetchInvoice(ctx, db, ref)
+		invoice, err = fetchInvoice(ctx, db, ref, true)
 
 		return err
 	}, sqldb.NoOpReset)
@@ -761,9 +880,8 @@ func (i *SQLStore) LookupInvoice(ctx context.Context,
 	return *invoice, nil
 }
 
-// FetchPendingInvoices returns all the invoices that are currently in a
-// "pending" state. An invoice is pending if it has been created but not yet
-// settled or canceled.
+// FetchPendingInvoices returns all invoices that are currently in a pending
+// state.
 func (i *SQLStore) FetchPendingInvoices(ctx context.Context) (
 	map[lntypes.Hash]Invoice, error) {
 
@@ -788,7 +906,7 @@ func (i *SQLStore) FetchPendingInvoices(ctx context.Context) (
 			// Load all the information for the invoices.
 			for _, row := range rows {
 				hash, invoice, err := fetchInvoiceData(
-					ctx, db, row, nil, true,
+					ctx, db, row, nil, true, true,
 				)
 				if err != nil {
 					return err
@@ -808,6 +926,56 @@ func (i *SQLStore) FetchPendingInvoices(ctx context.Context) (
 	if err != nil {
 		return nil, fmt.Errorf("unable to fetch pending invoices: %w",
 			err)
+	}
+
+	return invoices, nil
+}
+
+// FetchPendingSettleInvoices returns all invoices containing at least one htlc
+// whose final outcome is still pending.
+func (i *SQLStore) FetchPendingSettleInvoices(ctx context.Context) (
+	map[lntypes.Hash]Invoice, error) {
+
+	var invoices map[lntypes.Hash]Invoice
+
+	readTxOpt := sqldb.ReadTxOpt()
+	err := i.db.ExecTx(ctx, readTxOpt, func(db SQLInvoiceQueries) error {
+		var cursor int64
+		limit := int32(i.opts.paginationLimit)
+		for {
+			params := sqlc.FetchPendingSettleInvoicesParams{
+				IDCursor: cursor,
+				NumLimit: limit,
+			}
+
+			rows, err := db.FetchPendingSettleInvoices(ctx, params)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("unable to get pending-"+
+					"settle invoices from db: %w", err)
+			}
+
+			for _, row := range rows {
+				hash, invoice, err := fetchInvoiceData(
+					ctx, db, row, nil, true, true,
+				)
+				if err != nil {
+					return err
+				}
+
+				invoices[*hash] = *invoice
+				cursor = row.ID
+			}
+
+			if int32(len(rows)) < limit {
+				return nil
+			}
+		}
+	}, func() {
+		invoices = make(map[lntypes.Hash]Invoice)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("unable to fetch pending-settle "+
+			"invoices: %w", err)
 	}
 
 	return invoices, nil
@@ -855,7 +1023,7 @@ func (i *SQLStore) InvoicesSettledSince(ctx context.Context, idx uint64) (
 			// Load all the information for the invoices.
 			for _, row := range rows {
 				_, invoice, err := fetchInvoiceData(
-					ctx, db, row, nil, true,
+					ctx, db, row, nil, true, true,
 				)
 				if err != nil {
 					return fmt.Errorf("unable to fetch "+
@@ -921,7 +1089,7 @@ func (i *SQLStore) InvoicesSettledSince(ctx context.Context, idx uint64) (
 			// Fetch the state and HTLCs for this AMP sub invoice.
 			_, invoice, err := fetchInvoiceData(
 				ctx, db, sqlInvoice,
-				(*[32]byte)(ampInvoice.SetID), true,
+				(*[32]byte)(ampInvoice.SetID), true, true,
 			)
 			if err != nil {
 				return fmt.Errorf("unable to fetch "+
@@ -1005,7 +1173,7 @@ func (i *SQLStore) InvoicesAddedSince(ctx context.Context, idx uint64) (
 			// Load all the information for the invoices.
 			for _, row := range rows {
 				_, invoice, err := fetchInvoiceData(
-					ctx, db, row, nil, true,
+					ctx, db, row, nil, true, true,
 				)
 				if err != nil {
 					return err
@@ -1138,7 +1306,7 @@ func (i *SQLStore) QueryInvoices(ctx context.Context,
 			// Load all the information for the invoices.
 			for _, row := range rows {
 				_, invoice, err := fetchInvoiceData(
-					ctx, db, row, nil, true,
+					ctx, db, row, nil, true, true,
 				)
 				if err != nil {
 					return err
@@ -1563,7 +1731,7 @@ func (i *SQLStore) UpdateInvoice(ctx context.Context, ref InvoiceRef,
 			ref.refModifier = HtlcSetOnlyModifier
 		}
 
-		invoice, err := fetchInvoice(ctx, db, ref)
+		invoice, err := fetchInvoice(ctx, db, ref, true)
 		if err != nil {
 			return err
 		}
@@ -1655,7 +1823,10 @@ func (i *SQLStore) DeleteInvoice(ctx context.Context,
 	return nil
 }
 
-// DeleteCanceledInvoices removes all canceled invoices from the database.
+// DeleteCanceledInvoices removes canceled invoices, preserving ordinary
+// invoices with settled or failed released HTLCs and their release history.
+// It also keeps every canceled BOLT 12 invoice, so that no later HTLC can
+// rebuild it.
 func (i *SQLStore) DeleteCanceledInvoices(ctx context.Context) error {
 	writeTxOpt := sqldb.WriteTxOpt()
 	err := i.db.ExecTx(ctx, writeTxOpt, func(db SQLInvoiceQueries) error {
@@ -1677,10 +1848,12 @@ func (i *SQLStore) DeleteCanceledInvoices(ctx context.Context) error {
 // fetchInvoiceData fetches additional data for the given invoice. If the
 // invoice is AMP and the setID is not nil, then it will also fetch the AMP
 // state and HTLCs for the given setID, otherwise for all AMP sub invoices of
-// the invoice. If fetchAmpHtlcs is true, it will also fetch the AMP HTLCs.
+// the invoice. If fetchAmpHtlcs is true, it will also fetch the AMP HTLCs. If
+// bolt12 is true and the invoice is not AMP, it also fills the BOLT 12 fields
+// from the side table.
 func fetchInvoiceData(ctx context.Context, db SQLInvoiceQueries,
-	row sqlc.Invoice, setID *[32]byte, fetchAmpHtlcs bool) (*lntypes.Hash,
-	*Invoice, error) {
+	row sqlc.Invoice, setID *[32]byte, fetchAmpHtlcs bool,
+	bolt12 bool) (*lntypes.Hash, *Invoice, error) {
 
 	// Unmarshal the common data.
 	hash, invoice, err := unmarshalInvoice(row)
@@ -1696,6 +1869,13 @@ func fetchInvoiceData(ctx context.Context, db SQLInvoiceQueries,
 	}
 
 	invoice.Terms.Features = features
+
+	if bolt12 && !invoice.IsAMP() {
+		err := fetchBolt12Invoice(ctx, db, row.ID, invoice)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 
 	// If this is an AMP invoice, we'll need fetch the AMP state along
 	// with the HTLCs (if requested).
@@ -1725,6 +1905,47 @@ func fetchInvoiceData(ctx context.Context, db SQLInvoiceQueries,
 	}
 
 	return hash, invoice, nil
+}
+
+// fetchBolt12Invoice fills the BOLT 12 fields of the invoice with the given ID
+// from the envelope in its side table. An invoice without a row is not a BOLT
+// 12 invoice and stays unchanged.
+//
+// List calls run this query once per invoice. That keeps the shared invoice
+// queries free of the development table, at the cost of one extra query per
+// row while BOLT 12 is enabled.
+func fetchBolt12Invoice(ctx context.Context, db SQLInvoiceQueries,
+	invoiceID int64, invoice *Invoice) error {
+
+	row, err := db.FetchBolt12Invoice(ctx, invoiceID)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return nil
+
+	case err != nil:
+		return fmt.Errorf("unable to fetch BOLT 12 data of "+
+			"invoice(id=%d): %w", invoiceID, err)
+	}
+
+	data, err := envelope.Decode(row.Envelope)
+	if err != nil {
+		return fmt.Errorf("unable to decode BOLT 12 envelope of "+
+			"invoice(id=%d): %w", invoiceID, err)
+	}
+
+	invoice.IsBolt12 = true
+	if row.OfferID.Valid {
+		invoice.OfferID = fn.Some(row.OfferID.Int64)
+	}
+	invoice.Bolt12Envelope = row.Envelope
+	data.OfferHash.WhenSome(func(hash [32]byte) {
+		invoice.OfferHash = hash[:]
+	})
+	invoice.InvreqPayerID = data.PayerID[:]
+	invoice.InvreqQuantity = data.Quantity
+	invoice.InvreqPayerNote = data.PayerNote
+
+	return nil
 }
 
 // getInvoiceFeatures fetches the invoice features for the given invoice id.

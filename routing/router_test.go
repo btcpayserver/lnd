@@ -16,9 +16,9 @@ import (
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/davecgh/go-spew/spew"
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/clock"
@@ -165,6 +165,7 @@ func createTestCtxFromGraphInstanceAssumeValid(t *testing.T,
 			&mockTrafficShaper{},
 		),
 	})
+	require.NoError(t, err, "unable to create router")
 	require.NoError(t, router.Start(), "unable to start router")
 
 	ctx := &testCtx{
@@ -1423,8 +1424,6 @@ func TestSendToRouteStructuredError(t *testing.T) {
 	}
 
 	for failIndex, errorType := range testCases {
-		failIndex := failIndex
-		errorType := errorType
 
 		t.Run(fmt.Sprintf("%T", errorType), func(t *testing.T) {
 			// We'll modify the SendToSwitch method so that it
@@ -1668,17 +1667,21 @@ func TestBuildRoute(t *testing.T) {
 
 	noAmt := fn.None[lnwire.MilliSatoshi]()
 
+	selfNode := ctx.router.cfg.SelfNode
+
 	// Test that we can't build a route when no hops are given.
 	hops = []route.Vertex{}
 	_, err = ctx.router.BuildRoute(
-		noAmt, hops, nil, 40, fn.None[[32]byte](), fn.None[[]byte](),
+		selfNode, noAmt, hops, nil, 40,
+		fn.None[[32]byte](), fn.None[[]byte](),
 	)
 	require.Error(t, err)
 
 	// Create hop list for an unknown destination.
 	hops := []route.Vertex{ctx.aliases["b"], ctx.aliases["y"]}
 	_, err = ctx.router.BuildRoute(
-		noAmt, hops, nil, 40, fn.Some(payAddr), fn.None[[]byte](),
+		selfNode, noAmt, hops, nil, 40,
+		fn.Some(payAddr), fn.None[[]byte](),
 	)
 	noChanErr := ErrNoChannel{}
 	require.ErrorAs(t, err, &noChanErr)
@@ -1690,8 +1693,8 @@ func TestBuildRoute(t *testing.T) {
 
 	// Build the route for the given amount.
 	rt, err := ctx.router.BuildRoute(
-		fn.Some(amt), hops, nil, 40, fn.Some(payAddr),
-		fn.None[[]byte](),
+		selfNode, fn.Some(amt), hops, nil, 40,
+		fn.Some(payAddr), fn.None[[]byte](),
 	)
 	require.NoError(t, err)
 
@@ -1703,7 +1706,8 @@ func TestBuildRoute(t *testing.T) {
 
 	// Build the route for the minimum amount.
 	rt, err = ctx.router.BuildRoute(
-		noAmt, hops, nil, 40, fn.Some(payAddr), fn.None[[]byte](),
+		selfNode, noAmt, hops, nil, 40,
+		fn.Some(payAddr), fn.None[[]byte](),
 	)
 	require.NoError(t, err)
 
@@ -1721,7 +1725,8 @@ func TestBuildRoute(t *testing.T) {
 	// There is no amount that can pass through both channel 5 and 4.
 	hops = []route.Vertex{ctx.aliases["e"], ctx.aliases["c"]}
 	_, err = ctx.router.BuildRoute(
-		noAmt, hops, nil, 40, fn.None[[32]byte](), fn.None[[]byte](),
+		selfNode, noAmt, hops, nil, 40,
+		fn.None[[32]byte](), fn.None[[]byte](),
 	)
 	require.Error(t, err)
 	noChanErr = ErrNoChannel{}
@@ -1741,7 +1746,8 @@ func TestBuildRoute(t *testing.T) {
 	// policy of channel 3.
 	hops = []route.Vertex{ctx.aliases["b"], ctx.aliases["z"]}
 	rt, err = ctx.router.BuildRoute(
-		noAmt, hops, nil, 40, fn.Some(payAddr), fn.None[[]byte](),
+		selfNode, noAmt, hops, nil, 40,
+		fn.Some(payAddr), fn.None[[]byte](),
 	)
 	require.NoError(t, err)
 	checkHops(rt, []uint64{1, 8}, payAddr)
@@ -1755,8 +1761,8 @@ func TestBuildRoute(t *testing.T) {
 	hops = []route.Vertex{ctx.aliases["d"], ctx.aliases["f"]}
 	amt = lnwire.NewMSatFromSatoshis(100)
 	rt, err = ctx.router.BuildRoute(
-		fn.Some(amt), hops, nil, 40, fn.Some(payAddr),
-		fn.None[[]byte](),
+		selfNode, fn.Some(amt), hops, nil, 40,
+		fn.Some(payAddr), fn.None[[]byte](),
 	)
 	require.NoError(t, err)
 	checkHops(rt, []uint64{9, 10}, payAddr)
@@ -1772,11 +1778,24 @@ func TestBuildRoute(t *testing.T) {
 	// is a third pass through newRoute in which this gets corrected to end
 	hops = []route.Vertex{ctx.aliases["d"], ctx.aliases["f"]}
 	rt, err = ctx.router.BuildRoute(
-		noAmt, hops, nil, 40, fn.Some(payAddr), fn.None[[]byte](),
+		selfNode, noAmt, hops, nil, 40,
+		fn.Some(payAddr), fn.None[[]byte](),
 	)
 	require.NoError(t, err)
 	checkHops(rt, []uint64{9, 10}, payAddr)
 	require.EqualValues(t, 20180, rt.TotalAmount, "%v", rt.TotalAmount)
+
+	// Test a route built from an alternate source node (d --> f).
+	hops = []route.Vertex{ctx.aliases["f"]}
+	rt, err = ctx.router.BuildRoute(
+		ctx.aliases["d"], fn.Some(amt), hops, nil, 40,
+		fn.Some(payAddr), fn.None[[]byte](),
+	)
+	require.NoError(t, err)
+	require.Equal(t, ctx.aliases["d"], rt.SourcePubKey,
+		"expected 'd' as source")
+	checkHops(rt, []uint64{10}, payAddr)
+
 }
 
 // TestReceiverAmtForwardPass tests that the forward pass returns the expected
@@ -2086,7 +2105,6 @@ func TestInboundOutbound(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		tc := tc
 
 		t.Run(tc.name, func(tt *testing.T) {
 			testInboundOutboundFee(
@@ -2692,7 +2710,6 @@ func TestNewRouteRequest(t *testing.T) {
 	}
 
 	for _, testCase := range testCases {
-		testCase := testCase
 
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
@@ -3001,7 +3018,7 @@ func (m *mockGraphBuilder) ApplyChannelUpdate(msg *lnwire.ChannelUpdate1) bool {
 	}
 
 	update, err := models.ChanEdgePolicyFromWire(
-		msg.ShortChannelID.ToUint64(), msg,
+		msg.ShortChannelID.ToUint64(), 0, msg,
 	)
 	if err != nil {
 		return false
@@ -3304,5 +3321,329 @@ func TestFindBlindedPathsWithMC(t *testing.T) {
 	require.NoError(t, err)
 	assertPaths(routes, []string{
 		"alice,bob,dave",
+	})
+}
+
+// TestResumePaymentsSkipsCleanStoreInExternalMode verifies that when
+// ExternalPaymentLifecycle is true, CleanStore is not called during
+// resumePayments. The external controller is responsible for cleaning the
+// attempt store.
+func TestResumePaymentsSkipsCleanStoreInExternalMode(t *testing.T) {
+	t.Parallel()
+
+	mockControl := &mockControlTower{}
+	mockPayer := &mockPaymentAttemptDispatcher{}
+
+	// resumePayments calls FetchInFlightPayments before deciding
+	// whether to run CleanStore. Return an empty slice so no payment
+	// goroutines are launched.
+	mockControl.On("FetchInFlightPayments").Return(
+		[]*paymentsdb.MPPayment{}, nil,
+	)
+
+	rt := &ChannelRouter{
+		cfg: &Config{
+			Control: mockControl,
+			Payer:   mockPayer,
+
+			// This is the key: external mode is active.
+			ExternalPaymentLifecycle: true,
+		},
+		quit: make(chan struct{}),
+	}
+
+	err := rt.resumePayments()
+	require.NoError(t, err)
+
+	// CleanStore should NOT have been called.
+	mockPayer.AssertNotCalled(t, "CleanStore", mock.Anything)
+
+	mockControl.AssertExpectations(t)
+}
+
+// TestFindBlindedMessagePaths tests that FindBlindedMessagePaths filters nodes
+// by OnionMessagesOptional (bit 39) rather than RouteBlindingOptional (bit 25),
+// and returns paths without probability-based ranking.
+func TestFindBlindedMessagePaths(t *testing.T) {
+	t.Parallel()
+
+	omFeatureBits := []lnwire.FeatureBit{
+		lnwire.OnionMessagesOptional,
+	}
+
+	// Create the graph:
+	//
+	//	E -- A -- B -- D
+	//	          |
+	//	          C
+	//
+	// All nodes advertise OnionMessagesOptional (bit 39) but NOT
+	// RouteBlindingOptional (bit 25). This means FindBlindedPaths
+	// would find nothing, while FindBlindedMessagePaths should work.
+	featuresWithOM := lnwire.NewFeatureVector(
+		lnwire.NewRawFeatureVector(omFeatureBits...),
+		lnwire.Features,
+	)
+
+	policyWithOM := &testChannelPolicy{
+		Expiry:   144,
+		FeeRate:  400,
+		MinHTLC:  1,
+		MaxHTLC:  100000000,
+		Features: featuresWithOM,
+	}
+
+	testChannels := []*testChannel{
+		symmetricTestChannel(
+			"eve", "alice", 100000, policyWithOM, 1,
+		),
+		symmetricTestChannel(
+			"alice", "bob", 100000, policyWithOM, 2,
+		),
+		symmetricTestChannel(
+			"bob", "dave", 100000, policyWithOM, 3,
+		),
+		symmetricTestChannel(
+			"bob", "charlie", 100000, policyWithOM, 4,
+		),
+	}
+
+	testGraph, err := createTestGraphFromChannels(
+		t, true, testChannels, "dave", omFeatureBits...,
+	)
+	require.NoError(t, err)
+
+	ctx := createTestCtxFromGraphInstance(t, 101, testGraph)
+
+	dave := ctx.aliases["dave"]
+
+	assertPaths := func(paths []*route.Route,
+		expectedPaths []string) {
+
+		t.Helper()
+
+		require.Len(t, paths, len(expectedPaths))
+
+		actualPaths := make(map[string]bool)
+		for _, path := range paths {
+			label := getAliasFromPubKey(
+				path.SourcePubKey, ctx.aliases,
+			) + ","
+
+			for _, hop := range path.Hops {
+				label += getAliasFromPubKey(
+					hop.PubKeyBytes, ctx.aliases,
+				) + ","
+			}
+
+			actualPaths[strings.TrimRight(label, ",")] = true
+		}
+
+		for _, expected := range expectedPaths {
+			require.True(
+				t, actualPaths[expected],
+				"expected path %q not found in %v",
+				expected, actualPaths,
+			)
+		}
+	}
+
+	tests := []struct {
+		name         string
+		restrictions BlindedMessagePathRestrictions
+		want         []string
+		wantLen      int
+	}{
+		{
+			// No path starts at dave, since such a path names
+			// dave.
+			name: "one hop",
+			restrictions: BlindedMessagePathRestrictions{
+				MinNumHops:  1,
+				NumHops:     1,
+				MaxNumPaths: 5,
+			},
+			want: []string{"bob,dave"},
+		},
+		{
+			name: "zero real hops",
+			restrictions: BlindedMessagePathRestrictions{
+				NumHops:     1,
+				MaxNumPaths: 5,
+			},
+			want: []string{"bob,dave", "dave"},
+		},
+		{
+			// Both paths end at dave through bob, so only the
+			// shorter one is kept.
+			name: "same peer",
+			restrictions: BlindedMessagePathRestrictions{
+				MinNumHops:  1,
+				NumHops:     2,
+				MaxNumPaths: 10,
+			},
+			want: []string{"bob,dave"},
+		},
+		{
+			name: "one path",
+			restrictions: BlindedMessagePathRestrictions{
+				MinNumHops:  1,
+				NumHops:     2,
+				MaxNumPaths: 1,
+			},
+			wantLen: 1,
+		},
+		{
+			name: "omitted node",
+			restrictions: BlindedMessagePathRestrictions{
+				MinNumHops:  1,
+				NumHops:     2,
+				MaxNumPaths: 10,
+				NodeOmissionSet: fn.NewSet(
+					ctx.aliases["alice"],
+				),
+			},
+			want: []string{"bob,dave"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			routes, err := ctx.router.FindBlindedMessagePaths(
+				dave, &tc.restrictions,
+			)
+			require.NoError(t, err)
+
+			if tc.want == nil {
+				require.Len(t, routes, tc.wantLen)
+
+				return
+			}
+
+			assertPaths(routes, tc.want)
+		})
+	}
+
+	// Bob is a well connected direct peer of dave, and charlie is another
+	// direct peer:
+	//
+	//	fred -- alice -- bob -- dave -- charlie -- judy
+	//	                  |
+	//	                 eve -- grace
+	//
+	// The search lists both two-hop paths through bob before the path that
+	// starts at bob, so a builder that only keeps the first results never
+	// uses charlie.
+	t.Run("well connected peer", func(t *testing.T) {
+		nodeChannels := []*testChannel{
+			symmetricTestChannel(
+				"dave", "bob", 100000, policyWithOM, 10,
+			),
+			symmetricTestChannel(
+				"dave", "charlie", 100000, policyWithOM, 11,
+			),
+			symmetricTestChannel(
+				"bob", "alice", 100000, policyWithOM, 12,
+			),
+			symmetricTestChannel(
+				"bob", "eve", 100000, policyWithOM, 13,
+			),
+			symmetricTestChannel(
+				"alice", "fred", 100000, policyWithOM, 14,
+			),
+			symmetricTestChannel(
+				"eve", "grace", 100000, policyWithOM, 15,
+			),
+			symmetricTestChannel(
+				"charlie", "judy", 100000, policyWithOM, 16,
+			),
+		}
+
+		nodeGraph, err := createTestGraphFromChannels(
+			t, true, nodeChannels, "dave", omFeatureBits...,
+		)
+		require.NoError(t, err)
+
+		nodeCtx := createTestCtxFromGraphInstance(t, 101, nodeGraph)
+		nodeDave := nodeCtx.aliases["dave"]
+
+		// The builder prefers the shortest paths and keeps one path
+		// per peer before the node. MaxNumPaths is 2, so the expected
+		// routes are bob,dave and charlie,dave. This keeps the paths
+		// short, uses both direct peers, and prevents bob's two-hop
+		// paths from filling both slots.
+		routes, err := nodeCtx.router.FindBlindedMessagePaths(
+			nodeDave, &BlindedMessagePathRestrictions{
+				MinNumHops:  1,
+				NumHops:     2,
+				MaxNumPaths: 2,
+			},
+		)
+		require.NoError(t, err)
+		require.Len(t, routes, 2)
+
+		prevNodes := make(map[string]bool)
+		for _, route := range routes {
+			prevNodes[getAliasFromPubKey(
+				route.SourcePubKey, nodeCtx.aliases,
+			)] = true
+		}
+		require.True(t, prevNodes["bob"], "no path from bob")
+		require.True(t, prevNodes["charlie"], "no path from charlie")
+	})
+
+	// Bob and charlie are both direct peers of dave, and both connect to
+	// carol:
+	//
+	//	dave -- bob -- carol -- charlie -- dave
+	//
+	// Both paths share carol as the introduction node, so the builder must
+	// keep one path per peer before dave rather than one per introduction
+	// node.
+	t.Run("shared introduction node", func(t *testing.T) {
+		nodeChannels := []*testChannel{
+			symmetricTestChannel(
+				"dave", "bob", 100000, policyWithOM, 20,
+			),
+			symmetricTestChannel(
+				"bob", "carol", 100000, policyWithOM, 21,
+			),
+			symmetricTestChannel(
+				"carol", "charlie", 100000, policyWithOM, 22,
+			),
+			symmetricTestChannel(
+				"charlie", "dave", 100000, policyWithOM, 23,
+			),
+		}
+
+		nodeGraph, err := createTestGraphFromChannels(
+			t, true, nodeChannels, "dave", omFeatureBits...,
+		)
+		require.NoError(t, err)
+
+		nodeCtx := createTestCtxFromGraphInstance(t, 101, nodeGraph)
+		nodeDave := nodeCtx.aliases["dave"]
+
+		routes, err := nodeCtx.router.FindBlindedMessagePaths(
+			nodeDave, &BlindedMessagePathRestrictions{
+				MinNumHops:  2,
+				NumHops:     2,
+				MaxNumPaths: 2,
+			},
+		)
+		require.NoError(t, err)
+		require.Len(t, routes, 2)
+
+		// The route ends at dave, so the hop before it is the direct
+		// peer that sends the message.
+		prevNodes := make(map[string]bool)
+		for _, route := range routes {
+			prev := route.Hops[len(route.Hops)-2].PubKeyBytes
+			prevNodes[getAliasFromPubKey(
+				prev, nodeCtx.aliases,
+			)] = true
+		}
+		require.True(t, prevNodes["bob"], "no path via bob")
+		require.True(t, prevNodes["charlie"], "no path via charlie")
 	})
 }

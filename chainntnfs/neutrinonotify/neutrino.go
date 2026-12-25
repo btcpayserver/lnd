@@ -9,12 +9,12 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcjson"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/btcutil/gcs/builder"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/btcutil/v2/gcs/builder"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/rpcclient"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightninglabs/neutrino"
 	"github.com/lightninglabs/neutrino/headerfs"
 	"github.com/lightningnetwork/lnd/blockcache"
@@ -572,13 +572,27 @@ func (n *NeutrinoNotifier) notificationDispatcher() {
 
 // historicalConfDetails looks up whether a confirmation request (txid/output
 // script) has already been included in a block in the active chain and, if so,
-// returns details about said block.
+// returns details about said block. Script-only requests scan ascending so the
+// earliest confirmation is returned first, whereas concrete txid requests scan
+// descending from endHeight.
 func (n *NeutrinoNotifier) historicalConfDetails(confRequest chainntnfs.ConfRequest,
 	startHeight, endHeight uint32) (*chainntnfs.TxConfirmation, error) {
 
-	// Starting from the height hint, we'll walk forwards in the chain to
-	// see if this transaction/output script has already been confirmed.
-	for scanHeight := endHeight; scanHeight >= startHeight && scanHeight > 0; scanHeight-- {
+	// Clamp the lower bound at height 1 and choose scan direction and
+	// filter batching order. Using int64 avoids uint32 underflow when
+	// descending to height 1.
+	start := int64(max(startHeight, 1))
+	end := int64(endHeight)
+	ascending := confRequest.TxID == chainntnfs.ZeroHash
+	scanH, step := end, int64(-1)
+	if ascending {
+		scanH, step = start, 1
+	}
+
+	// Scan across the configured range in the chosen direction.
+	for ; scanH >= start && scanH <= end; scanH += step {
+		scanHeight := uint32(scanH)
+
 		// Ensure we haven't been requested to shut down before
 		// processing the next height.
 		select {
@@ -595,18 +609,18 @@ func (n *NeutrinoNotifier) historicalConfDetails(confRequest chainntnfs.ConfRequ
 				"height=%v: %w", scanHeight, err)
 		}
 
-		// With the hash computed, we can now fetch the basic filter for this
-		// height. Since the range of required items is known we avoid
-		// roundtrips by requesting a batched response and save bandwidth by
-		// limiting the max number of items per batch. Since neutrino populates
-		// its underline filters cache with the batch response, the next call
-		// will execute a network query only once per batch and not on every
-		// iteration.
+		// Fetch the basic filter for this height with forward or
+		// reverse batching aligned to the scan direction.
+		batchOpt := neutrino.OptimisticReverseBatch()
+		batchSize := scanH - start + 1
+		if ascending {
+			batchOpt = neutrino.OptimisticBatch()
+			batchSize = end - scanH + 1
+		}
 		regFilter, err := n.p2pNode.GetCFilter(
 			*blockHash, wire.GCSFilterRegular,
-			neutrino.NumRetries(5),
-			neutrino.OptimisticReverseBatch(),
-			neutrino.MaxBatchSize(int64(scanHeight-startHeight+1)),
+			neutrino.NumRetries(5), batchOpt,
+			neutrino.MaxBatchSize(batchSize),
 		)
 		if err != nil {
 			return nil, fmt.Errorf("unable to retrieve regular "+
@@ -752,6 +766,18 @@ func (n *NeutrinoNotifier) notifyBlockEpochClient(epochClient *blockEpochRegistr
 	}
 }
 
+// extendHistoricalDispatch bounds a historical confirmation scan after the
+// filter update. An initial scan extends to the current tip. A supplemental
+// scan covers a fixed prefix and stops at the surviving tip after a reorg.
+func extendHistoricalDispatch(endHeight *uint32, supplemental bool,
+	currentHeight uint32) {
+
+	if supplemental {
+		currentHeight = min(*endHeight, currentHeight)
+	}
+	*endHeight = currentHeight
+}
+
 // RegisterSpendNtfn registers an intent to be notified once the target
 // outpoint/output script has been spent by a transaction on-chain. When
 // intending to be notified of the spend of an output script, a nil outpoint
@@ -828,14 +854,6 @@ func (n *NeutrinoNotifier) RegisterSpendNtfn(outpoint *wire.OutPoint,
 		return ntfn.Event, nil
 	}
 
-	// Grab the current best height as the height may have been updated
-	// while we were draining the chainUpdates queue.
-	n.bestBlockMtx.RLock()
-	currentHeight := uint32(n.bestBlock.Height)
-	n.bestBlockMtx.RUnlock()
-
-	ntfn.HistoricalDispatch.EndHeight = currentHeight
-
 	// With the filter updated, we'll dispatch our historical rescan to
 	// ensure we detect the spend if it happened in the past.
 	n.wg.Add(1)
@@ -861,21 +879,22 @@ func (n *NeutrinoNotifier) RegisterSpendNtfn(outpoint *wire.OutPoint,
 			}
 		}
 
+		// GetUtxo determines the scan end from its own chain tip.
 		spendReport, err := n.p2pNode.GetUtxo(
 			neutrino.WatchInputs(inputToWatch),
 			neutrino.StartBlock(&headerfs.BlockStamp{
 				Height: int32(ntfn.HistoricalDispatch.StartHeight),
 			}),
-			neutrino.EndBlock(&headerfs.BlockStamp{
-				Height: int32(ntfn.HistoricalDispatch.EndHeight),
-			}),
 			neutrino.ProgressHandler(func(processedHeight uint32) {
 				// We persist the rescan progress to achieve incremental
 				// behavior across restarts, otherwise long rescans may
 				// start from the beginning with every restart.
-				err := n.spendHintCache.CommitSpendHint(
-					processedHeight,
-					ntfn.HistoricalDispatch.SpendRequest)
+				err := chainntnfs.CommitSpendHints(
+					n.spendHintCache,
+					ntfn.HistoricalDispatch.ProgressHints(
+						processedHeight,
+					),
+				)
 				if err != nil {
 					chainntnfs.Log.Errorf("Failed to update rescan "+
 						"progress: %v", err)
@@ -994,7 +1013,14 @@ func (n *NeutrinoNotifier) RegisterConfirmationsNtfn(txid *chainhash.Hash,
 	currentHeight := uint32(n.bestBlock.Height)
 	n.bestBlockMtx.RUnlock()
 
-	ntfn.HistoricalDispatch.EndHeight = currentHeight
+	// An initial scan ends at the txNotifier height observed during
+	// registration. Extend that scan through any blocks connected while the
+	// filter update was in flight. A supplemental scan ends below the range
+	// that is already covered and is capped at the surviving tip.
+	extendHistoricalDispatch(
+		&ntfn.HistoricalDispatch.EndHeight,
+		ntfn.HistoricalDispatch.Supplemental, currentHeight,
+	)
 
 	// Finally, with the filter updated, we can dispatch the historical
 	// rescan to ensure we can detect if the event happened in the past.

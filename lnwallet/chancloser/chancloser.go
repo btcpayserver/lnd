@@ -4,12 +4,13 @@ import (
 	"bytes"
 	"fmt"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr/musig2"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/htlcswitch"
@@ -297,9 +298,13 @@ func calcCoopCloseFee(chanType channeldb.ChannelType,
 		weightEstimator.AddTxOutput(extraOutput)
 	}
 
-	totalWeight := weightEstimator.Weight()
+	// Relay policy is enforced on the virtual size of the transaction,
+	// which rounds the weight up to whole vbytes, so the fee needs to
+	// cover that size. Deriving the fee from the raw weight can otherwise
+	// fall a satoshi short of the relay floor.
+	vSize := lntypes.VByte(weightEstimator.VSize())
 
-	return idealFeeRate.FeeForWeight(totalWeight)
+	return idealFeeRate.FeeForVByte(vSize)
 }
 
 // SimpleCoopFeeEstimator is the default co-op close fee estimator. It assumes
@@ -679,6 +684,18 @@ func validateShutdownScript(upfrontScript, peerScript lnwire.DeliveryAddress,
 	return nil
 }
 
+// validateRemoteShutdown checks the delivery script in our peer's Shutdown
+// message. It defers to the same helper the RBF closer uses, so both closers
+// reject an absent script, enforce any upfront shutdown script on record, and
+// apply the same script-form checks.
+func (c *ChanCloser) validateRemoteShutdown(msg lnwire.Shutdown) error {
+	upfrontScript := c.cfg.Channel.RemoteUpfrontShutdownScript()
+
+	return validateRemoteDeliveryScript(
+		fn.Some(upfrontScript), msg.Address, *c.cfg.ChainParams,
+	)
+}
+
 // ReceiveShutdown takes a raw Shutdown message and uses it to try and advance
 // the ChanCloser state machine, failing if it is coming in at an invalid time.
 // If appropriate, it will also generate a Shutdown message of its own to send
@@ -731,10 +748,7 @@ func (c *ChanCloser) ReceiveShutdown(msg lnwire.Shutdown) (
 
 		// If the remote node opened the channel with option upfront
 		// shutdown script, check that the script they provided matches.
-		if err := validateShutdownScript(
-			c.cfg.Channel.RemoteUpfrontShutdownScript(),
-			msg.Address, c.cfg.ChainParams,
-		); err != nil {
+		if err := c.validateRemoteShutdown(msg); err != nil {
 			return noShutdown, err
 		}
 
@@ -782,10 +796,7 @@ func (c *ChanCloser) ReceiveShutdown(msg lnwire.Shutdown) (
 	case closeShutdownInitiated:
 		// If the remote node opened the channel with option upfront
 		// shutdown script, check that the script they provided matches.
-		if err := validateShutdownScript(
-			c.cfg.Channel.RemoteUpfrontShutdownScript(),
-			msg.Address, c.cfg.ChainParams,
-		); err != nil {
+		if err := c.validateRemoteShutdown(msg); err != nil {
 			return noShutdown, err
 		}
 
@@ -1390,16 +1401,14 @@ func calcCompromiseFee(chanPoint wire.OutPoint, ourIdealFee, lastSentFee,
 // ParseUpfrontShutdownAddress attempts to parse an upfront shutdown address.
 // If the address is empty, it returns nil. If it successfully decoded the
 // address, it returns a script that pays out to the address.
-func ParseUpfrontShutdownAddress(address string,
+func ParseUpfrontShutdownAddress(strAddr string,
 	params *chaincfg.Params) (lnwire.DeliveryAddress, error) {
 
-	if len(address) == 0 {
+	if len(strAddr) == 0 {
 		return nil, nil
 	}
 
-	addr, err := btcutil.DecodeAddress(
-		address, params,
-	)
+	addr, err := address.DecodeAddress(strAddr, params)
 	if err != nil {
 		return nil, fmt.Errorf("invalid address: %w", err)
 	}

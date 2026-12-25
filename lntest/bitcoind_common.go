@@ -13,7 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/lightningnetwork/lnd/lntest/node"
 	"github.com/lightningnetwork/lnd/lntest/port"
@@ -89,6 +90,14 @@ func (b BitcoindBackendConfig) ConnectMiner() error {
 
 		return fmt.Errorf("peer %s not connected", b.minerAddr)
 	}, wait.DefaultTimeout)
+}
+
+// WaitForMinerTip waits for bitcoind to finish downloading the prepared
+// harness chain up to tip before lnd nodes subscribe to live block events.
+func (b BitcoindBackendConfig) WaitForMinerTip(tip chainhash.Hash) error {
+	return waitForMinerTip(
+		"bitcoind", tip, b.rpcClient.GetBestBlockHash,
+	)
 }
 
 // DisconnectMiner is called to disconnect the miner.
@@ -181,6 +190,14 @@ func newBackend(miner string, netParams *chaincfg.Params, extraArgs []string,
 		//
 		// TODO: Remove once btcd supports v2 P2P transport.
 		"-v2transport=0",
+		// Pin the pre-v30 mempool policy defaults (1 sat/vB)
+		// so the itest suite keeps exercising the fee math it
+		// was written against. v30 lowered minrelaytxfee and
+		// incrementalrelayfee to 100 sat/kvB, which breaks
+		// integer sat/vByte assertions and alters RBF bump
+		// thresholds across the sweeper/bumpfee tests.
+		"-minrelaytxfee=0.00001",
+		"-incrementalrelayfee=0.00001",
 	}
 	cmdArgs = append(cmdArgs, extraArgs...)
 	bitcoind := exec.Command("bitcoind", cmdArgs...)

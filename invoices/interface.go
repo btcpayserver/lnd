@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwire"
@@ -48,6 +48,11 @@ type InvoiceDB interface {
 	FetchPendingInvoices(ctx context.Context) (map[lntypes.Hash]Invoice,
 		error)
 
+	// FetchPendingSettleInvoices returns all invoices that contain at least
+	// one htlc whose final outcome is still pending.
+	FetchPendingSettleInvoices(ctx context.Context) (
+		map[lntypes.Hash]Invoice, error)
+
 	// QueryInvoices allows a caller to query the invoice database for
 	// invoices within the specified add index range.
 	QueryInvoices(ctx context.Context, q InvoiceQuery) (InvoiceSlice, error)
@@ -88,8 +93,8 @@ type InvoiceDB interface {
 	DeleteInvoice(ctx context.Context,
 		invoicesToDelete []InvoiceDeleteRef) error
 
-	// DeleteCanceledInvoices removes all canceled invoices from the
-	// database.
+	// DeleteCanceledInvoices removes canceled invoices, preserving ordinary
+	// release history for both collected and failed HTLCs.
 	DeleteCanceledInvoices(ctx context.Context) error
 }
 
@@ -119,6 +124,11 @@ type Payload interface {
 	// TotalAmtMsat returns the total amount sent to the final hop, as set
 	// by the payee.
 	TotalAmtMsat() lnwire.MilliSatoshi
+
+	// InvoiceEnvelope returns the invoice envelope from the final-hop
+	// encrypted data of a BOLT 12 blinded path. Returns nil for BOLT 11
+	// blinded paths.
+	InvoiceEnvelope() []byte
 }
 
 // InvoiceQuery represents a query to the invoice database. The query allows a
@@ -263,6 +273,19 @@ type HtlcModifyResponse struct {
 // HtlcModifyCallback is a function that is called when an invoice is
 // intercepted by the invoice interceptor.
 type HtlcModifyCallback func(HtlcModifyRequest) (*HtlcModifyResponse, error)
+
+// Bolt12Reconstructor rebuilds a BOLT 12 invoice from the invoice envelope of
+// an HTLC. The node stores a BOLT 12 invoice of an offer only when its HTLC set
+// completes, so the registry rebuilds the invoice for each HTLC before that.
+type Bolt12Reconstructor interface {
+	// ReconstructInvoice rebuilds a fully populated Invoice from an
+	// invoice envelope and the offer that backs it, after it checks that
+	// the payment path id authenticates the envelope. It refuses an
+	// expired invoice and a disabled offer.
+	ReconstructInvoice(ctx context.Context, envelope []byte,
+		pathID chainhash.Hash,
+		paymentHash lntypes.Hash) (*Invoice, error)
+}
 
 // HtlcModifier is an interface that allows an intercept client to register
 // itself as a modifier of HTLCs that are settling an invoice. The client can

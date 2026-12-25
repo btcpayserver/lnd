@@ -15,8 +15,8 @@ type readWriteTx struct {
 	db *db
 	tx *sql.Tx
 
-	// onCommit gets called upon commit.
-	onCommit func()
+	// onCommit holds the callbacks to run, in order, upon commit.
+	onCommit []func()
 
 	// active is true if the transaction hasn't been committed yet.
 	active bool
@@ -27,6 +27,54 @@ type readWriteTx struct {
 	// bucketIDs caches the ids of nested buckets looked up within this
 	// transaction.
 	bucketIDs *bucketIDCache
+}
+
+// txIsolationLevel returns the isolation level that a transaction against the
+// given database should be opened with.
+//
+// Read-only transactions on Postgres are opened at REPEATABLE READ, which in
+// Postgres is snapshot isolation: the transaction reads from a single
+// consistent snapshot for its whole lifetime, taken when its first statement
+// runs rather than at BEGIN.
+//
+// That is a real, if modest, weakening. Snapshot isolation is not
+// serializability, so the reader is no longer guaranteed to observe a state
+// that corresponds to some serial ordering of the writers running alongside it.
+// The read-only transaction anomaly described by Fekete and O'Neil is once
+// again permitted. We accept that here because our read paths only ever consume
+// a point-in-time view of the database, much like bbolt's View transactions do,
+// and never depended on being ordered against writers in other transactions. A
+// read that feeds a later write in a separate transaction was never protected
+// across that boundary at any isolation level.
+//
+// In exchange, a read-only REPEATABLE READ transaction takes no part in
+// Postgres' serializable snapshot isolation conflict graph. It acquires no
+// SIRead predicate locks, is not itself subject to SSI serialization failures,
+// and can no longer cause a concurrent writer to be aborted as a pivot. Since
+// lnd is extremely read heavy, this removes a large amount of needless abort
+// pressure from the system.
+//
+// Read-write transactions default to SERIALIZABLE. The experimental
+// db.postgres.tx-isolation=repeatable-read option permits write skew.
+// Two transactions can each read data the other changes and both commit
+// if they write different rows. Even writes to the same key can target
+// different rows when an upsert follows a concurrent delete.
+//
+// At REPEATABLE READ, Put locks the snapshot row as part of the upsert
+// to detect a concurrent delete. See docs/postgres.md for details.
+//
+// SQLite is always effectively serializable because it only ever admits a
+// single writer, so there is nothing to gain there and we leave it alone.
+func txIsolationLevel(db *db, readOnly bool) sql.IsolationLevel {
+	if !db.isPostgres() {
+		return sql.LevelSerializable
+	}
+
+	if readOnly || db.cfg.WriteTxRepeatableRead {
+		return sql.LevelRepeatableRead
+	}
+
+	return sql.LevelSerializable
 }
 
 // newReadWriteTx creates an rw transaction using a connection from the
@@ -60,7 +108,7 @@ func newReadWriteTx(db *db, readOnly bool) (*readWriteTx, error) {
 		context.Background(),
 		&sql.TxOptions{
 			ReadOnly:  readOnly,
-			Isolation: sql.LevelSerializable,
+			Isolation: txIsolationLevel(db, readOnly),
 		},
 	)
 	if err != nil {
@@ -171,8 +219,10 @@ func (tx *readWriteTx) Commit() error {
 
 	// Try committing the transaction.
 	err := tx.tx.Commit()
-	if err == nil && tx.onCommit != nil {
-		tx.onCommit()
+	if err == nil {
+		for _, cb := range tx.onCommit {
+			cb()
+		}
 	}
 
 	// Unlock the transaction regardless of the error result.
@@ -182,9 +232,10 @@ func (tx *readWriteTx) Commit() error {
 	return err
 }
 
-// OnCommit sets the commit callback (overriding if already set).
+// OnCommit adds a callback that's run once the transaction commits. Callbacks
+// run in the order they were added.
 func (tx *readWriteTx) OnCommit(cb func()) {
-	tx.onCommit = cb
+	tx.onCommit = append(tx.onCommit, cb)
 }
 
 // QueryRow executes a QueryRow call with a timeout context.

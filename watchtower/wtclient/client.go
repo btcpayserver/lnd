@@ -14,7 +14,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btclog/v2"
-	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwire"
@@ -95,7 +95,7 @@ type RegisteredTower struct {
 // BreachRetribution from a channel ID and a commitment height.
 type BreachRetributionBuilder func(id lnwire.ChannelID,
 	commitHeight uint64) (*lnwallet.BreachRetribution,
-	channeldb.ChannelType, error)
+	chanstate.ChannelType, error)
 
 // newTowerMsg is an internal message we'll use within the client to signal
 // that a new tower can be considered.
@@ -527,6 +527,20 @@ func (c *client) nextSessionQueue() (*sessionQueue, error) {
 		// transactions from what is requested. These can be used again
 		// if the client changes their configuration and restarting.
 		if sessionInfo.Policy.TxPolicy != c.cfg.Policy.TxPolicy {
+			continue
+		}
+
+		// Skip any session whose tower is no longer a candidate. The
+		// negotiator selects a tower before it locks the tower's
+		// address, so a tower can be removed or deactivated while a
+		// session with it is still being negotiated. Tower removal and
+		// this method both run in the backupDispatcher, so the check
+		// cannot race with a removal.
+		if !c.candidateTowers.IsActive(sessionInfo.TowerID) {
+			c.log.Infof("Ignoring session %s of inactive tower %x",
+				id, sessionInfo.Tower.IdentityKey.
+					SerializeCompressed())
+
 			continue
 		}
 

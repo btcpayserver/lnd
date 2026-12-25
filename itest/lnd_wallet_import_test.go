@@ -6,12 +6,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/btcutil/hdkeychain"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/davecgh/go-spew/spew"
 	"github.com/lightningnetwork/lnd/funding"
@@ -123,20 +124,20 @@ func newExternalAddr(ht *lntest.HarnessTest, funder, signer *node.HarnessNode,
 func assertExternalAddrType(t *testing.T, addrStr string,
 	accountAddrType walletrpc.AddressType) {
 
-	addr, err := btcutil.DecodeAddress(addrStr, harnessNetParams)
+	addr, err := address.DecodeAddress(addrStr, harnessNetParams)
 	require.NoError(t, err)
 
 	switch accountAddrType {
 	case walletrpc.AddressType_WITNESS_PUBKEY_HASH:
-		require.IsType(t, addr, &btcutil.AddressWitnessPubKeyHash{})
+		require.IsType(t, addr, &address.AddressWitnessPubKeyHash{})
 
 	case walletrpc.AddressType_NESTED_WITNESS_PUBKEY_HASH,
 		walletrpc.AddressType_HYBRID_NESTED_WITNESS_PUBKEY_HASH:
 
-		require.IsType(t, addr, &btcutil.AddressScriptHash{})
+		require.IsType(t, addr, &address.AddressScriptHash{})
 
 	case walletrpc.AddressType_TAPROOT_PUBKEY:
-		require.IsType(t, addr, &btcutil.AddressTaproot{})
+		require.IsType(t, addr, &address.AddressTaproot{})
 
 	default:
 		t.Fatalf("unsupported account addr type %v", accountAddrType)
@@ -493,6 +494,69 @@ func fundChanAndCloseFromImportedAccount(ht *lntest.HarnessTest, srcNode,
 	}
 }
 
+// assertHybridBIP44DryRunImport re-encodes Carol's hybrid BIP-0049 account key
+// with a BIP-0044 tpub prefix and runs a dry-run import on Dave to verify that
+// WalletKit normalizes it onto KeyScopeBIP0049Plus with NP2WKH external and
+// P2WKH internal addresses.
+func assertHybridBIP44DryRunImport(ht *lntest.HarnessTest,
+	carol, dave *node.HarnessNode, hybridType walletrpc.AddressType) {
+
+	// Arrange: Fetch Carol's default hybrid BIP-0049 account and clone its
+	// extended public key with the harness network's BIP-0044 public key
+	// prefix from harnessNetParams.
+	listResp := carol.RPC.ListAccounts(&walletrpc.ListAccountsRequest{
+		Name:        defaultAccount,
+		AddressType: hybridType,
+	})
+	require.Len(ht, listResp.Accounts, 1)
+	carolAccount := listResp.Accounts[0]
+
+	pubKey, err := hdkeychain.NewKeyFromString(
+		carolAccount.ExtendedPublicKey,
+	)
+	require.NoError(ht, err)
+
+	bip44Key, err := pubKey.CloneWithVersion(
+		harnessNetParams.HDPublicKeyID[:],
+	)
+	require.NoError(ht, err)
+
+	// Act: Run a dry-run hybrid BIP-0049 ImportAccount on Dave using the
+	// BIP-0044-versioned public key.
+	dryRunResp := dave.RPC.ImportAccount(&walletrpc.ImportAccountRequest{
+		Name:              "carol-bip44",
+		ExtendedPublicKey: bip44Key.String(),
+		AddressType:       hybridType,
+		DryRun:            true,
+	})
+
+	// Assert: Verify the response reports the hybrid address type and
+	// Carol's BIP-0049 derivation path, proving WalletKit did not fall
+	// back to BIP-0084.
+	require.Equal(ht, hybridType, dryRunResp.Account.AddressType)
+	require.Equal(
+		ht, carolAccount.DerivationPath,
+		dryRunResp.Account.DerivationPath,
+	)
+	require.NotEmpty(ht, dryRunResp.DryRunExternalAddrs)
+	require.NotEmpty(ht, dryRunResp.DryRunInternalAddrs)
+
+	// Assert: Verify external addresses are nested SegWit (P2SH) while
+	// internal change addresses are native SegWit (P2WKH), distinguishing
+	// KeyScopeBIP0049Plus hybrid from standard BIP-0049 (P2SH on both).
+	extAddr, err := address.DecodeAddress(
+		dryRunResp.DryRunExternalAddrs[0], harnessNetParams,
+	)
+	require.NoError(ht, err)
+	require.IsType(ht, &address.AddressScriptHash{}, extAddr)
+
+	intAddr, err := address.DecodeAddress(
+		dryRunResp.DryRunInternalAddrs[0], harnessNetParams,
+	)
+	require.NoError(ht, err)
+	require.IsType(ht, &address.AddressWitnessPubKeyHash{}, intAddr)
+}
+
 func testWalletImportAccountScenario(ht *lntest.HarnessTest,
 	addrType walletrpc.AddressType) {
 
@@ -503,6 +567,13 @@ func testWalletImportAccountScenario(ht *lntest.HarnessTest,
 	// each of the node's wallet state.
 	carol := ht.NewNode("carol", nil)
 	dave := ht.NewNode("dave", nil)
+
+	// Before importing Carol's hybrid account for the full scenario, verify
+	// that a BIP-0044-versioned dry-run import normalizes onto
+	// KeyScopeBIP0049Plus.
+	if addrType == walletrpc.AddressType_HYBRID_NESTED_WITNESS_PUBKEY_HASH {
+		assertHybridBIP44DryRunImport(ht, carol, dave, addrType)
+	}
 
 	runWalletImportAccountScenario(ht, addrType, carol, dave)
 }
@@ -566,9 +637,9 @@ func runWalletImportAccountScenario(ht *lntest.HarnessTest,
 	// balance updates accordingly.
 	alice := ht.NewNodeWithCoins("Alice", nil)
 	req := &lnrpc.SendCoinsRequest{
-		Addr:       externalAddr,
-		Amount:     utxoAmt,
-		SatPerByte: 1,
+		Addr:        externalAddr,
+		Amount:      utxoAmt,
+		SatPerVbyte: 1,
 	}
 	alice.RPC.SendCoins(req)
 
@@ -599,9 +670,9 @@ func runWalletImportAccountScenario(ht *lntest.HarnessTest,
 	// Send coins to Carol's address and confirm them, making sure the
 	// balance updates accordingly.
 	req = &lnrpc.SendCoinsRequest{
-		Addr:       externalAddr,
-		Amount:     utxoAmt,
-		SatPerByte: 1,
+		Addr:        externalAddr,
+		Amount:      utxoAmt,
+		SatPerVbyte: 1,
 	}
 	alice.RPC.SendCoins(req)
 
@@ -646,7 +717,6 @@ func testWalletImportPubKey(ht *lntest.HarnessTest) {
 	}
 
 	for _, tc := range testCases {
-		tc := tc
 		success := ht.Run(tc.name, func(tt *testing.T) {
 			testFunc := func(ht *lntest.HarnessTest) {
 				testWalletImportPubKeyScenario(
@@ -739,9 +809,9 @@ func testWalletImportPubKeyScenario(ht *lntest.HarnessTest,
 		// Send coins to Carol's address and confirm them, making sure
 		// the balance updates accordingly.
 		req := &lnrpc.SendCoinsRequest{
-			Addr:       carolAddrResp.Address,
-			Amount:     utxoAmt,
-			SatPerByte: 1,
+			Addr:        carolAddrResp.Address,
+			Amount:      utxoAmt,
+			SatPerVbyte: 1,
 		}
 		alice.RPC.SendCoins(req)
 

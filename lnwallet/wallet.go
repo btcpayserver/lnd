@@ -10,18 +10,20 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr/musig2"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/btcutil/txsort"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/btcutil/v2/txsort"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/keychain"
@@ -334,7 +336,7 @@ type addCounterPartySigsMsg struct {
 
 	// This channel is used to return the completed channel after the wallet
 	// has completed all of its stages in the funding process.
-	completeChan chan *channeldb.OpenChannel
+	completeChan chan *chanstate.OpenChannel
 
 	// NOTE: In order to avoid deadlocks, this channel MUST be buffered.
 	err chan error
@@ -363,7 +365,7 @@ type addSingleFunderSigsMsg struct {
 
 	// This channel is used to return the completed channel after the wallet
 	// has completed all of its stages in the funding process.
-	completeChan chan *channeldb.OpenChannel
+	completeChan chan *chanstate.OpenChannel
 
 	// NOTE: In order to avoid deadlocks, this channel MUST be buffered.
 	err chan error
@@ -625,12 +627,35 @@ func (l *LightningWallet) ListUnspentWitnessFromDefaultAccount(
 func (l *LightningWallet) LockedOutpoints() []*wire.OutPoint {
 	outPoints := make([]*wire.OutPoint, 0, len(l.lockedOutPoints))
 	for outPoint := range l.lockedOutPoints {
-		outPoint := outPoint
 
 		outPoints = append(outPoints, &outPoint)
 	}
 
 	return outPoints
+}
+
+// ResolveWalletCapability returns the optional capability T implemented by a
+// wallet controller. It traverses WalletControllerWrapper adapters so the
+// result reflects the underlying controller rather than a wrapper's method set.
+func ResolveWalletCapability[T any](wallet WalletController) (T, bool) {
+	var zero T
+
+	// Walk adapter layers (such as LightningWallet or RPCKeyRing) until
+	// finding a controller implementing T or reaching a leaf controller
+	// that does not implement it.
+	for {
+		resolved, ok := wallet.(T)
+		if ok {
+			return resolved, true
+		}
+
+		wrapper, ok := wallet.(WalletControllerWrapper)
+		if !ok {
+			return zero, false
+		}
+
+		wallet = wrapper.UnwrapWalletController()
+	}
 }
 
 // ResolveOutputLeaser returns the optional output lease capability implemented
@@ -639,19 +664,7 @@ func (l *LightningWallet) LockedOutpoints() []*wire.OutPoint {
 func ResolveOutputLeaser(wallet WalletController) (
 	OutputLeaserWithOptions, bool) {
 
-	for {
-		leaser, ok := wallet.(OutputLeaserWithOptions)
-		if ok {
-			return leaser, true
-		}
-
-		wrapper, ok := wallet.(WalletControllerWrapper)
-		if !ok {
-			return nil, false
-		}
-
-		wallet = wrapper.UnwrapWalletController()
-	}
+	return ResolveWalletCapability[OutputLeaserWithOptions](wallet)
 }
 
 // UnwrapWalletController returns the base wallet controller wrapped by the
@@ -1022,7 +1035,7 @@ func (l *LightningWallet) handleFundingReserveRequest(req *InitFundingReserveMsg
 			MinConfs:     req.MinConfs,
 			SubtractFees: req.SubtractFees,
 			FeeRate:      req.FundingFeePerKw,
-			ChangeAddr: func() (btcutil.Address, error) {
+			ChangeAddr: func() (address.Address, error) {
 				return l.NewAddress(
 					TaprootPubkey, true, DefaultAccountName,
 				)
@@ -1196,7 +1209,7 @@ func (l *LightningWallet) CurrentNumAnchorChans() (int, error) {
 	}
 
 	var numAnchors int
-	cntChannel := func(c *channeldb.OpenChannel) {
+	cntChannel := func(c *chanstate.OpenChannel) {
 		// We skip private channels, as we assume they won't be used
 		// for routing.
 		if c.ChannelFlags&lnwire.FFAnnounceChannel == 0 {
@@ -1650,6 +1663,16 @@ func (l *LightningWallet) handleContributionMsg(req *addContributionMsg) {
 			req.err <- fmt.Errorf("invalid shutdown script")
 			return
 		}
+	}
+
+	// A shim-funded output already commits to the remote funding key. Bind
+	// the peer's contribution to that key before recording it.
+	if err := validateShimRemoteKey(
+		pendingReservation.fundingIntent,
+		req.contribution.MultiSigKey.PubKey,
+	); err != nil {
+		req.err <- err
+		return
 	}
 
 	// Some temporary variables to cut down on the resolution verbosity.
@@ -2111,6 +2134,16 @@ func (l *LightningWallet) handleSingleContribution(req *addSingleContributionMsg
 		}
 	}
 
+	// A shim-funded output already commits to the remote funding key. Bind
+	// the peer's contribution to that key before recording it.
+	if err := validateShimRemoteKey(
+		pendingReservation.fundingIntent,
+		req.contribution.MultiSigKey.PubKey,
+	); err != nil {
+		req.err <- err
+		return
+	}
+
 	// Simply record the counterparty's contribution into the pending
 	// reservation data as they'll be solely funding the channel entirely.
 	pendingReservation.theirContribution = req.contribution
@@ -2122,6 +2155,14 @@ func (l *LightningWallet) handleSingleContribution(req *addSingleContributionMsg
 	// ChannelAcceptor RPC, so this is necessary.
 	if !pendingReservation.validateReserveBounds() {
 		req.err <- fmt.Errorf("invalid reserve and dust bounds")
+		return
+	}
+
+	// Now that both reserves are known, make sure the channel the initiator
+	// is proposing could actually be used: at least one side must start out
+	// above its reserve.
+	if err := pendingReservation.validateInitialBalances(); err != nil {
+		req.err <- err
 		return
 	}
 
@@ -2647,7 +2688,7 @@ func initStateHints(commit1, commit2 *wire.MsgTx,
 // ValidateChannel will attempt to fully validate a newly mined channel, given
 // its funding transaction and existing channel state. If this method returns
 // an error, then the mined channel is invalid, and shouldn't be used.
-func (l *LightningWallet) ValidateChannel(channelState *channeldb.OpenChannel,
+func (l *LightningWallet) ValidateChannel(channelState *chanstate.OpenChannel,
 	fundingTx *wire.MsgTx) error {
 
 	var chanOpts []ChannelOpt
@@ -2800,6 +2841,37 @@ func (c *CoinSource) CoinFromOutPoint(op wire.OutPoint) (*wallet.Coin, error) {
 		},
 		OutPoint: inputInfo.OutPoint,
 	}, nil
+}
+
+// validateShimRemoteKey checks that a shim-funded output and the peer's
+// contribution commit to the same remote funding key.
+func validateShimRemoteKey(intent chanfunding.Intent,
+	remoteKey *btcec.PublicKey) error {
+
+	shimIntent, ok := intent.(*chanfunding.ShimIntent)
+	if !ok {
+		// Only pointer *chanfunding.ShimIntent canned shims commit to
+		// an externally pre-constructed 2-of-2 or MuSig2 script.
+		// PsbtIntent and FullIntent embed ShimIntent by value and
+		// construct the funding output script directly from the
+		// peer's contribution, and duplicate
+		// accept_channel re-entry during PSBT wait is ignored by
+		// funderProcessAcceptChannel.
+		return nil
+	}
+
+	shimKeys, err := shimIntent.MultiSigKeys()
+	if err != nil {
+		return fmt.Errorf("unable to obtain funding shim keys: %w", err)
+	}
+
+	if remoteKey == nil || !shimKeys.RemoteKey.IsEqual(remoteKey) {
+		return ReservationError{errors.New(
+			"remote funding key does not match funding shim",
+		)}
+	}
+
+	return nil
 }
 
 // shimKeyRing is a wrapper struct that's used to provide the proper multi-sig

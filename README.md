@@ -5,6 +5,8 @@ This repository is used to build LND Docker container images that are distribute
 Docker images are published to https://hub.docker.com/r/btcpayserver/lnd/
 
 Versions:
+ - [0.22.0-beta](https://hub.docker.com/layers/btcpayserver/lnd/v0.22.0-beta/images/sha256-44058f7a8f078f72b6f8ae46a7abc499f64b0aad661b6e18cd0f8dd8aeef5240?context=repo)
+    - Includes 0.36.2-beta Loop
  - [0.21.8-beta](https://hub.docker.com/layers/btcpayserver/lnd/v0.21.8-beta/images/sha256-4f9a086187505832c026508c97300697b377dcef9ebe911bd4221a5a8ea103b6?context=repo)
     - Includes 0.33.3-beta Loop
  - [0.21.7-beta](https://hub.docker.com/layers/btcpayserver/lnd/v0.21.7-beta/images/sha256-178df024d554d1646438909ee17378250581be4111aca89edb7a5d230ab77d54?context=repo)

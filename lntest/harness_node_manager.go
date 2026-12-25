@@ -36,6 +36,14 @@ type nodeManager struct {
 	// applicable.
 	nativeSQL bool
 
+	// nativeSQLWallet enables opt-in native SQL wallet storage on sqlite
+	// and postgres backends.
+	nativeSQLWallet bool
+
+	// postgresTxIsolation sets the transaction isolation level used on
+	// the postgres backend. An empty value keeps lnd's default.
+	postgresTxIsolation string
+
 	// activeNodes is a map of all running nodes, format:
 	// {pubkey: *HarnessNode}.
 	activeNodes map[uint32]*node.HarnessNode
@@ -74,18 +82,20 @@ func (nm *nodeManager) newNode(t *testing.T, name string, extraArgs []string,
 	password []byte, noAuth bool) (*node.HarnessNode, error) {
 
 	cfg := &node.BaseNodeConfig{
-		Name:              name,
-		LogFilenamePrefix: nm.currentTestCase,
-		Password:          password,
-		BackendCfg:        nm.chainBackend,
-		ExtraArgs:         extraArgs,
-		FeeURL:            nm.feeServiceURL,
-		DBBackend:         nm.dbBackend,
-		NativeSQL:         nm.nativeSQL,
-		NodeID:            nm.nextNodeID(),
-		LndBinary:         nm.lndBinary,
-		NetParams:         miner.HarnessNetParams,
-		SkipUnlock:        noAuth,
+		Name:                name,
+		LogFilenamePrefix:   nm.currentTestCase,
+		Password:            password,
+		BackendCfg:          nm.chainBackend,
+		ExtraArgs:           extraArgs,
+		FeeURL:              nm.feeServiceURL,
+		DBBackend:           nm.dbBackend,
+		NativeSQL:           nm.nativeSQL,
+		NativeSQLWallet:     nm.nativeSQLWallet,
+		PostgresTxIsolation: nm.postgresTxIsolation,
+		NodeID:              nm.nextNodeID(),
+		LndBinary:           nm.lndBinary,
+		NetParams:           miner.HarnessNetParams,
+		SkipUnlock:          noAuth,
 	}
 
 	node, err := node.NewHarnessNode(t, cfg)

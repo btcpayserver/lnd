@@ -3,10 +3,9 @@ package lnrpc
 import (
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"sort"
 
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/lightningnetwork/lnd/sweep"
@@ -55,6 +54,12 @@ var (
 	RESTJsonUnmarshalOpts = &protojson.UnmarshalOptions{
 		AllowPartial: false,
 	}
+
+	// ErrSatPerByteRemoved is returned when a request still sets the
+	// deprecated sat_per_byte field. The field was deprecated in v0.13.0
+	// in favor of sat_per_vbyte and is no longer honored.
+	ErrSatPerByteRemoved = errors.New("sat_per_byte is no longer " +
+		"supported, use sat_per_vbyte instead")
 )
 
 // RPCTransaction returns a rpc transaction.
@@ -116,9 +121,22 @@ func RPCTransaction(tx *lnwallet.TransactionDetail) *Transaction {
 	}
 }
 
-// RPCTransactionDetails returns a set of rpc transaction details.
+// RPCTransactionDetails returns a set of rpc transaction details. If reverse
+// is false, the transactions are sorted by number of confirmations in
+// ascending order, which puts unconfirmed transactions first, followed by the
+// most recent confirmed transactions down to the oldest. If reverse is true,
+// the transactions are sorted in descending order instead, which puts the
+// oldest confirmed transactions first and unconfirmed transactions last.
+//
+// NOTE: The sort is stable so that transactions with an equal number of
+// confirmations (e.g. several transactions in the same block or several
+// unconfirmed transactions) keep their relative order, giving the returned
+// page a deterministic order. Such ties keep the wallet order in both modes,
+// so the reverse ordering is not an exact mirror of the default one for them.
+// Pagination (index_offset/max_transactions) is applied by the wallet layer
+// before this sort and is unaffected by it.
 func RPCTransactionDetails(txns []*lnwallet.TransactionDetail, firstIdx,
-	lastIdx uint64) *TransactionDetails {
+	lastIdx uint64, reverse bool) *TransactionDetails {
 
 	txDetails := &TransactionDetails{
 		Transactions: make([]*Transaction, len(txns)),
@@ -130,12 +148,12 @@ func RPCTransactionDetails(txns []*lnwallet.TransactionDetail, firstIdx,
 		txDetails.Transactions[i] = RPCTransaction(tx)
 	}
 
-	// Sort transactions by number of confirmations rather than height so
-	// that unconfirmed transactions (height =0; confirmations =-1) will
-	// follow the most recently set of confirmed transactions. If we sort
-	// by height, unconfirmed transactions will follow our oldest
-	// transactions, because they have lower block heights.
-	sort.Slice(txDetails.Transactions, func(i, j int) bool {
+	sort.SliceStable(txDetails.Transactions, func(i, j int) bool {
+		if reverse {
+			return txDetails.Transactions[i].NumConfirmations >
+				txDetails.Transactions[j].NumConfirmations
+		}
+
 		return txDetails.Transactions[i].NumConfirmations <
 			txDetails.Transactions[j].NumConfirmations
 	})
@@ -227,28 +245,13 @@ func GetChannelOutPoint(chanPoint *ChannelPoint) (*OutPoint, error) {
 	}, nil
 }
 
-// CalculateFeeRate uses either satPerByte or satPerVByte, but not both, from a
-// request to calculate the fee rate. It provides compatibility for the
-// deprecated field, satPerByte. Once the field is safe to be removed, the
-// check can then be deleted.
-func CalculateFeeRate(satPerByte, satPerVByte uint64, targetConf uint32,
+// CalculateFeeRate uses satPerVByte from a request to calculate the fee rate.
+func CalculateFeeRate(satPerVByte uint64, targetConf uint32,
 	estimator chainfee.Estimator) (chainfee.SatPerKWeight, error) {
 
 	var feeRate chainfee.SatPerKWeight
 
-	// We only allow using either the deprecated field or the new field.
-	if satPerByte != 0 && satPerVByte != 0 {
-		return feeRate, fmt.Errorf("either SatPerByte or " +
-			"SatPerVByte should be set, but not both")
-	}
-
-	// Default to satPerVByte, and overwrite it if satPerByte is set.
 	satPerKw := chainfee.SatPerKVByte(satPerVByte * 1000).FeePerKWeight()
-	if satPerByte != 0 {
-		satPerKw = chainfee.SatPerKVByte(
-			satPerByte * 1000,
-		).FeePerKWeight()
-	}
 
 	// Based on the passed fee related parameters, we'll determine an
 	// appropriate fee rate for this transaction.

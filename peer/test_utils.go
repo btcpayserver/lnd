@@ -13,12 +13,13 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/channelnotifier"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	graphdb "github.com/lightningnetwork/lnd/graph/db"
 	"github.com/lightningnetwork/lnd/htlcswitch"
@@ -60,7 +61,7 @@ var (
 // noUpdate is a function which can be used as a parameter in
 // createTestPeerWithChannel to call the setup code with no custom values on
 // the channels set up.
-var noUpdate = func(a, b *channeldb.OpenChannel) {}
+var noUpdate = func(a, b *chanstate.OpenChannel) {}
 
 type peerTestCtx struct {
 	peer          *Brontide
@@ -80,7 +81,7 @@ type peerTestCtx struct {
 // It takes an updateChan function which can be used to modify the default
 // values on the channel states for each peer.
 func createTestPeerWithChannel(t *testing.T, updateChan func(a,
-	b *channeldb.OpenChannel)) (*peerTestCtx, error) {
+	b *chanstate.OpenChannel)) (*peerTestCtx, error) {
 
 	params := createTestPeer(t)
 
@@ -243,7 +244,7 @@ func createTestPeerWithChannel(t *testing.T, updateChan func(a,
 		binary.BigEndian.Uint64(chanIDBytes[:]),
 	)
 
-	aliceChannelState := &channeldb.OpenChannel{
+	aliceChannelState := &chanstate.OpenChannel{
 		LocalChanCfg:            aliceCfg,
 		RemoteChanCfg:           bobCfg,
 		IdentityPub:             aliceKeyPub,
@@ -258,10 +259,9 @@ func createTestPeerWithChannel(t *testing.T, updateChan func(a,
 		LocalCommitment:         aliceCommit,
 		RemoteCommitment:        aliceCommit,
 		Db:                      dbAlice.ChannelStateDB(),
-		Packager:                channeldb.NewChannelPackager(shortChanID),
 		FundingTxn:              channels.TestFundingTx,
 	}
-	bobChannelState := &channeldb.OpenChannel{
+	bobChannelState := &chanstate.OpenChannel{
 		LocalChanCfg:            bobCfg,
 		RemoteChanCfg:           aliceCfg,
 		IdentityPub:             bobKeyPub,
@@ -275,7 +275,6 @@ func createTestPeerWithChannel(t *testing.T, updateChan func(a,
 		LocalCommitment:         bobCommit,
 		RemoteCommitment:        bobCommit,
 		Db:                      dbBob.ChannelStateDB(),
-		Packager:                channeldb.NewChannelPackager(shortChanID),
 	}
 
 	// Set custom values on the channel states.
@@ -359,7 +358,8 @@ func createTestPeerWithChannel(t *testing.T, updateChan func(a,
 // mockMessageSwitch is a mock implementation of the messageSwitch interface
 // used for testing without relying on a *htlcswitch.Switch in unit tests.
 type mockMessageSwitch struct {
-	links []htlcswitch.ChannelUpdateHandler
+	links        []htlcswitch.ChannelUpdateHandler
+	removedLinks chan lnwire.ChannelID
 }
 
 // BestHeight currently returns a dummy value.
@@ -373,7 +373,14 @@ func (m *mockMessageSwitch) CircuitModifier() htlcswitch.CircuitModifier {
 }
 
 // RemoveLink currently does nothing.
-func (m *mockMessageSwitch) RemoveLink(cid lnwire.ChannelID) {}
+func (m *mockMessageSwitch) RemoveLink(cid lnwire.ChannelID) {
+	if m.removedLinks != nil {
+		select {
+		case m.removedLinks <- cid:
+		default:
+		}
+	}
+}
 
 // CreateAndAddLink currently returns a dummy value.
 func (m *mockMessageSwitch) CreateAndAddLink(cfg htlcswitch.ChannelLinkConfig,
@@ -427,6 +434,11 @@ func (m *mockUpdateHandler) HandleChannelUpdate(msg lnwire.Message) {}
 
 // ChanID returns the mockUpdateHandler's cid.
 func (m *mockUpdateHandler) ChanID() lnwire.ChannelID { return m.cid }
+
+// ShortChanID returns the mockUpdateHandler's cid.
+func (m *mockUpdateHandler) ShortChanID() lnwire.ShortChannelID {
+	return lnwire.NewShortChanIDFromInt(0)
+}
 
 // Bandwidth currently returns a dummy value.
 func (m *mockUpdateHandler) Bandwidth() lnwire.MilliSatoshi { return 0 }

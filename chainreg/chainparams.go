@@ -1,8 +1,8 @@
 package chainreg
 
 import (
-	bitcoinCfg "github.com/btcsuite/btcd/chaincfg"
-	bitcoinWire "github.com/btcsuite/btcd/wire"
+	bitcoinCfg "github.com/btcsuite/btcd/chaincfg/v2"
+	bitcoinWire "github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/keychain"
 )
 
@@ -12,6 +12,10 @@ type BitcoinNetParams struct {
 	*bitcoinCfg.Params
 	RPCPort  string
 	CoinType uint32
+
+	// SignetChallengeDigest stores the 32-byte Signet challenge digest
+	// of the CompactSize-prefixed challenge when Signet is active.
+	SignetChallengeDigest []byte
 }
 
 // BitcoinTestNetParams contains parameters specific to the 3rd version of the

@@ -8,11 +8,11 @@ import (
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr/musig2"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
@@ -23,6 +23,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	wallettypes "github.com/lightningnetwork/lnd/lnwallet/types"
 	"github.com/lightningnetwork/lnd/lnwire"
+	"github.com/lightningnetwork/lnd/routing/route"
 	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/require"
 )
@@ -124,7 +125,6 @@ func TestMaybeMatchScript(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
 
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -351,10 +351,23 @@ func (m *mockAuxChanCloser) AuxCloseOutputs(
 	}), nil
 }
 
+func (m *mockAuxChanCloser) AuxCloseTemplate(
+	desc wallettypes.AuxCloseTemplateDesc) (fn.Option[AuxCloseOutputs],
+	error) {
+
+	return fn.None[AuxCloseOutputs](), nil
+}
+
 func (m *mockAuxChanCloser) FinalizeClose(desc wallettypes.AuxCloseDesc,
 	closeTx *wire.MsgTx) error {
 
 	return nil
+}
+
+func (m *mockAuxChanCloser) SupportsRbfClose(lnwire.ChannelID,
+	route.Vertex) bool {
+
+	return false
 }
 
 type mockCoopFeeEstimator struct {
@@ -406,7 +419,6 @@ func TestMaxFeeClamp(t *testing.T) {
 		},
 	}
 	for _, test := range tests {
-		test := test
 
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -589,7 +601,6 @@ func TestMaxFeeBailOut(t *testing.T) {
 	)
 
 	for _, isInitiator := range []bool{true, false} {
-		isInitiator := isInitiator
 
 		t.Run(fmt.Sprintf("initiator=%v", isInitiator), func(t *testing.T) {
 			t.Parallel()
@@ -685,7 +696,6 @@ func TestParseUpfrontShutdownAddress(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		tc := tc
 
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -719,11 +729,21 @@ func TestTaprootFastClose(t *testing.T) {
 
 	idealFee := chainfee.SatPerKWeight(506)
 
+	// Each side needs a real delivery script, as the legacy closer rejects
+	// a Shutdown that carries none.
+	aliceScript := DeliveryAddrWithKey{
+		DeliveryAddress: newP2WKHScript(t, 1),
+	}
+	bobScript := DeliveryAddrWithKey{
+		DeliveryAddress: newP2WKHScript(t, 2),
+	}
+
 	// Next, we'll make a channel for Alice and Bob, with Alice being the
 	// initiator.
 	aliceCloser := NewChanCloser(
 		ChanCloseCfg{
 			Channel:      aliceChan,
+			ChainParams:  &chaincfg.RegressionNetParams,
 			MusigSession: newMockMusigSession(),
 			BroadcastTx: func(_ *wire.MsgTx, _ string) error {
 				aliceBroadcast <- struct{}{}
@@ -734,13 +754,14 @@ func TestTaprootFastClose(t *testing.T) {
 			DisableChannel: func(wire.OutPoint) error {
 				return nil
 			},
-		}, DeliveryAddrWithKey{}, idealFee, 0, nil, lntypes.Local,
+		}, aliceScript, idealFee, 0, nil, lntypes.Local,
 	)
 	require.NoError(t, aliceCloser.initFeeBaseline())
 
 	bobCloser := NewChanCloser(
 		ChanCloseCfg{
 			Channel:      bobChan,
+			ChainParams:  &chaincfg.RegressionNetParams,
 			MusigSession: newMockMusigSession(),
 			MaxFee:       chainfee.SatPerKWeight(1000),
 			BroadcastTx: func(_ *wire.MsgTx, _ string) error {
@@ -751,7 +772,7 @@ func TestTaprootFastClose(t *testing.T) {
 			DisableChannel: func(wire.OutPoint) error {
 				return nil
 			},
-		}, DeliveryAddrWithKey{}, idealFee, 0, nil, lntypes.Remote,
+		}, bobScript, idealFee, 0, nil, lntypes.Remote,
 	)
 	require.NoError(t, bobCloser.initFeeBaseline())
 
@@ -856,5 +877,189 @@ func TestTaprootFastClose(t *testing.T) {
 	for i, broadcastTx := range bobChan.coopBroadcastTxns {
 		require.NotNilf(t, broadcastTx,
 			"bob MarkCoopBroadcasted call %d had nil tx", i)
+	}
+}
+
+// TestCalcCoopCloseFeeCoversVSize asserts that the co-op close fee covers
+// the virtual size of the close transaction at the given fee rate. The
+// weight estimate of a taproot close is 615 weight units, which is 154
+// vbytes, so at the 1 sat/vbyte relay floor the fee must be 154 sats, not
+// the 153 sats that the raw weight yields.
+func TestCalcCoopCloseFeeCoversVSize(t *testing.T) {
+	t.Parallel()
+
+	p2trScript := make([]byte, input.P2TRSize)
+	localOut := &wire.TxOut{PkScript: p2trScript}
+	extraOuts := []*wire.TxOut{{PkScript: p2trScript}}
+
+	var weightEstimator input.TxWeightEstimator
+	weightEstimator.AddWitnessInput(input.TaprootSignatureWitnessSize)
+	weightEstimator.AddTxOutput(localOut)
+	weightEstimator.AddTxOutput(extraOuts[0])
+	vSize := lntypes.VByte(weightEstimator.VSize())
+
+	// 250 sat/kw is exactly 1 sat/vbyte.
+	feeRate := chainfee.SatPerKWeight(250)
+	fee := calcCoopCloseFee(
+		channeldb.SimpleTaprootFeatureBit, localOut, nil, extraOuts,
+		feeRate,
+	)
+
+	require.Equal(t, feeRate.FeeForVByte(vSize), fee)
+	require.GreaterOrEqual(
+		t, fee, btcutil.Amount(vSize)*btcutil.Amount(
+			feeRate.FeePerVByte(),
+		),
+	)
+	require.Greater(t, fee, feeRate.FeeForWeight(weightEstimator.Weight()))
+}
+
+// newP2WKHScript returns a P2WKH script paying to a dummy hash seeded with the
+// given byte.
+func newP2WKHScript(t *testing.T, seed byte) []byte {
+	t.Helper()
+
+	script, err := txscript.NewScriptBuilder().AddOp(txscript.OP_0).
+		AddData(bytes.Repeat([]byte{seed}, 20)).Script()
+	require.NoError(t, err)
+
+	return script
+}
+
+// newLegacyCloser creates a legacy closer for a non-taproot mock channel that
+// has no upfront shutdown script on record. A closer created as the
+// initiator has already sent its own Shutdown.
+func newLegacyCloser(t *testing.T, initiator bool) *ChanCloser {
+	t.Helper()
+
+	closer := NewChanCloser(
+		ChanCloseCfg{
+			Channel:      &mockChannel{initiator: initiator},
+			ChainParams:  &chaincfg.RegressionNetParams,
+			MaxFee:       chainfee.SatPerKWeight(1000),
+			FeeEstimator: &SimpleCoopFeeEstimator{},
+			DisableChannel: func(wire.OutPoint) error {
+				return nil
+			},
+		}, DeliveryAddrWithKey{
+			DeliveryAddress: newP2WKHScript(t, 1),
+		}, chainfee.SatPerKWeight(506), 0, nil, lntypes.Local,
+	)
+	require.NoError(t, closer.initFeeBaseline())
+
+	if initiator {
+		_, err := closer.ShutdownChan()
+		require.NoError(t, err)
+	}
+
+	return closer
+}
+
+// TestLegacyCloserRemoteShutdownScript asserts that the legacy closer vets the
+// delivery script in the peer's Shutdown the way the RBF closer does: an absent
+// script is rejected, and every script form accepted before still is. It
+// covers both roles, as each takes its own path through ReceiveShutdown.
+func TestLegacyCloserRemoteShutdownScript(t *testing.T) {
+	t.Parallel()
+
+	scriptHash := bytes.Repeat([]byte{0x0}, 32)
+	pubHash := bytes.Repeat([]byte{0x0}, 20)
+
+	witnessProgram := func(version byte, data []byte) []byte {
+		script, err := txscript.NewScriptBuilder().AddOp(version).
+			AddData(data).Script()
+		require.NoError(t, err)
+
+		return script
+	}
+
+	invalidFork, err := txscript.NewScriptBuilder().AddOp(txscript.OP_NOP).
+		AddData(scriptHash).Script()
+	require.NoError(t, err)
+
+	tests := []struct {
+		name   string
+		script lnwire.DeliveryAddress
+		err    error
+	}{
+		{
+			name: "nil script",
+			err:  ErrInvalidShutdownScript,
+		},
+		{
+			name:   "zero length script",
+			script: lnwire.DeliveryAddress{},
+			err:    ErrInvalidShutdownScript,
+		},
+		{
+			name:   "malformed script",
+			script: invalidFork,
+			err:    ErrInvalidShutdownScript,
+		},
+		{
+			name:   "p2wkh",
+			script: witnessProgram(txscript.OP_0, pubHash),
+		},
+		{
+			name:   "p2wsh",
+			script: witnessProgram(txscript.OP_0, scriptHash),
+		},
+		{
+			name:   "p2tr",
+			script: witnessProgram(txscript.OP_1, scriptHash),
+		},
+		{
+			name:   "segwit v1 with 20 byte program",
+			script: witnessProgram(txscript.OP_1, pubHash),
+		},
+		{
+			name:   "segwit v16",
+			script: witnessProgram(txscript.OP_16, scriptHash),
+		},
+	}
+
+	roles := []struct {
+		name      string
+		initiator bool
+	}{
+		{name: "initiator", initiator: true},
+		{name: "responder", initiator: false},
+	}
+
+	for _, role := range roles {
+		for _, test := range tests {
+			name := role.name + "/" + test.name
+
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+
+				closer := newLegacyCloser(t, role.initiator)
+
+				msg := lnwire.Shutdown{Address: test.script}
+				_, err := closer.ReceiveShutdown(msg)
+
+				if test.err != nil {
+					require.ErrorIs(t, err, test.err)
+
+					// A rejected message must not leave a
+					// delivery script behind.
+					require.Empty(
+						t, closer.remoteDeliveryScript,
+					)
+					out := closer.remoteCloseOutput
+					require.True(t, out.IsNone())
+
+					return
+				}
+
+				require.NoError(t, err)
+				require.Equal(
+					t, test.script,
+					lnwire.DeliveryAddress(
+						closer.remoteDeliveryScript,
+					),
+				)
+			})
+		}
 	}
 }

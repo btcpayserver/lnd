@@ -5,10 +5,10 @@ import (
 	"encoding/binary"
 	"fmt"
 
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/btcutil/bech32"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/address/v2/bech32"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/lnwire"
 )
@@ -16,8 +16,29 @@ import (
 // Encode takes the given MessageSigner and returns a string encoding this
 // invoice signed by the node key of the signer.
 func (invoice *Invoice) Encode(signer MessageSigner) (string, error) {
+	encoded, err := invoice.encode(signer)
+	if err != nil {
+		return "", err
+	}
+
+	// Refuse to issue an invoice that our decoder cannot interpret
+	// unambiguously. This keeps invoice creation and payment acceptance on
+	// the same side of the signature-boundary check.
+	_, err = Decode(encoded, invoice.Net)
+	if err != nil {
+		return "", fmt.Errorf(
+			"encoded invoice failed validation: %w", err,
+		)
+	}
+
+	return encoded, nil
+}
+
+// encode creates an invoice without checking that the completed encoding can
+// be decoded unambiguously. Production callers must use Encode.
+func (invoice *Invoice) encode(signer MessageSigner) (string, error) {
 	// First check that this invoice is valid before starting the encoding.
-	if err := validateInvoice(invoice); err != nil {
+	if err := validateInvoiceForWrite(invoice); err != nil {
 		return "", err
 	}
 
@@ -201,15 +222,15 @@ func writeTaggedFields(bufferBase32 *bytes.Buffer, invoice *Invoice) error {
 	if invoice.FallbackAddr != nil {
 		var version byte
 		switch addr := invoice.FallbackAddr.(type) {
-		case *btcutil.AddressPubKeyHash:
+		case *address.AddressPubKeyHash:
 			version = fallbackVersionPubkeyHash
-		case *btcutil.AddressScriptHash:
+		case *address.AddressScriptHash:
 			version = fallbackVersionScriptHash
-		case *btcutil.AddressWitnessPubKeyHash:
+		case *address.AddressWitnessPubKeyHash:
 			version = addr.WitnessVersion()
-		case *btcutil.AddressWitnessScriptHash:
+		case *address.AddressWitnessScriptHash:
 			version = addr.WitnessVersion()
-		case *btcutil.AddressTaproot:
+		case *address.AddressTaproot:
 			version = addr.WitnessVersion()
 		default:
 			return fmt.Errorf("unknown fallback address type")

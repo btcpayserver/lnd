@@ -14,17 +14,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcjson"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/btcsuite/btcd/mempool"
 	"github.com/btcsuite/btcd/rpcclient"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/walletdb"
@@ -40,9 +41,12 @@ import (
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/labels"
+	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lntest/unittest"
+	"github.com/lightningnetwork/lnd/lntest/wait"
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/btcwallet"
+	"github.com/lightningnetwork/lnd/lnwallet/btcwallet/testutil"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/lightningnetwork/lnd/lnwallet/chanfunding"
 	"github.com/lightningnetwork/lnd/lnwire"
@@ -197,32 +201,42 @@ func assertTxInWallet(t *testing.T, w *lnwallet.LightningWallet,
 
 	t.Helper()
 
-	// We'll fetch all of our transaction and go through each one until
-	// finding the expected transaction with its expected confirmation
-	// status.
-	txs, _, _, err := w.ListTransactionDetails(
-		0, btcwallet.UnconfirmedHeight, "", 0, 1000,
-	)
-	require.NoError(t, err, "unable to retrieve transactions")
-	for _, tx := range txs {
-		if tx.Hash != txHash {
-			continue
+	// A wallet can report itself as synced to the chain tip before it
+	// has processed the transactions of the last block. With neutrino in
+	// particular, the block's filter is matched and the confirmation
+	// recorded asynchronously, so poll until the transaction shows up
+	// with the expected confirmation status.
+	err := wait.NoError(func() error {
+		// We'll fetch all of our transactions and go through each one
+		// until finding the expected transaction.
+		txs, _, _, err := w.ListTransactionDetails(
+			0, btcwallet.UnconfirmedHeight, "", 0, 1000,
+		)
+		if err != nil {
+			return fmt.Errorf("unable to retrieve transactions: "+
+				"%w", err)
 		}
-		if tx.NumConfirmations <= 0 && confirmed {
-			t.Fatalf("expected transaction %v to be confirmed",
-				txHash)
-		}
-		if tx.NumConfirmations > 0 && !confirmed {
-			t.Fatalf("expected transaction %v to be unconfirmed",
-				txHash)
+		for _, tx := range txs {
+			if tx.Hash != txHash {
+				continue
+			}
+			if tx.NumConfirmations <= 0 && confirmed {
+				return fmt.Errorf("expected transaction %v "+
+					"to be confirmed", txHash)
+			}
+			if tx.NumConfirmations > 0 && !confirmed {
+				return fmt.Errorf("expected transaction %v "+
+					"to be unconfirmed", txHash)
+			}
+
+			// We've found the transaction and it matches the
+			// desired confirmation status.
+			return nil
 		}
 
-		// We've found the transaction and it matches the desired
-		// confirmation status, so we can exit.
-		return
-	}
-
-	t.Fatalf("transaction %v not found", txHash)
+		return fmt.Errorf("transaction %v not found", txHash)
+	}, 30*time.Second)
+	require.NoError(t, err)
 }
 
 func loadTestCredits(miner *rpctest.Harness, w *lnwallet.LightningWallet,
@@ -245,7 +259,7 @@ func loadTestCredits(miner *rpctest.Harness, w *lnwallet.LightningWallet,
 		return err
 	}
 	expectedBalance += btcutil.Amount(int64(satoshiPerOutput) * int64(numOutputs))
-	addrs := make([]btcutil.Address, 0, numOutputs)
+	addrs := make([]address.Address, 0, numOutputs)
 	for i := 0; i < numOutputs; i++ {
 		// Grab a fresh address from the wallet to house this output.
 		walletAddr, err := w.NewAddress(
@@ -307,7 +321,9 @@ func loadTestCredits(miner *rpctest.Harness, w *lnwallet.LightningWallet,
 	}
 	ticker.Stop()
 
-	return nil
+	// Ensure the wallet finishes scanning all generated blocks before
+	// callers trigger resync or tx creation.
+	return waitForWalletSync(miner, w)
 }
 
 // createTestWallet creates a test LightningWallet will a total of 20BTC
@@ -1421,13 +1437,8 @@ func testListTransactionDetailsOffset(miner *rpctest.Harness,
 func testTransactionSubscriptions(miner *rpctest.Harness,
 	alice, _ *lnwallet.LightningWallet, t *testing.T) {
 
-	// First, check to see if this wallet meets the TransactionNotifier
-	// interface, if not then we'll skip this test for this particular
-	// implementation of the WalletController.
 	txClient, err := alice.SubscribeTransactions()
-	if err != nil {
-		t.Skipf("unable to generate tx subscription: %v", err)
-	}
+	require.NoError(t, err)
 	defer txClient.Cancel()
 
 	const (
@@ -1545,6 +1556,10 @@ func testTransactionSubscriptions(miner *rpctest.Harness,
 		}
 	}
 
+	// Wait for Alice's wallet to finish syncing the mined block before
+	// funding the next tx.
+	require.NoError(t, waitForWalletSync(miner, alice))
+
 	// We'll also ensure that the client is able to send our new
 	// notifications when we _create_ transactions ourselves that spend our
 	// own outputs.
@@ -1588,8 +1603,8 @@ func testTransactionSubscriptions(miner *rpctest.Harness,
 
 // scriptFromKey creates a P2WKH script from the given pubkey.
 func scriptFromKey(pubkey *btcec.PublicKey) ([]byte, error) {
-	pubkeyHash := btcutil.Hash160(pubkey.SerializeCompressed())
-	keyAddr, err := btcutil.NewAddressWitnessPubKeyHash(
+	pubkeyHash := address.Hash160(pubkey.SerializeCompressed())
+	keyAddr, err := address.NewAddressWitnessPubKeyHash(
 		pubkeyHash, &chaincfg.RegressionNetParams,
 	)
 	if err != nil {
@@ -1603,8 +1618,11 @@ func scriptFromKey(pubkey *btcec.PublicKey) ([]byte, error) {
 	return keyScript, nil
 }
 
-// mineAndAssert mines a block and ensures the passed TX is part of that block.
-func mineAndAssert(r *rpctest.Harness, tx *wire.MsgTx) error {
+// mineAndAssert mines a block, ensures the passed tx is part of that block,
+// and waits for the wallet to sync to the new chain tip.
+func mineAndAssert(r *rpctest.Harness, w *lnwallet.LightningWallet,
+	tx *wire.MsgTx) error {
+
 	txid := tx.TxHash()
 	err := waitForMempoolTx(r, &txid)
 	if err != nil {
@@ -1631,10 +1649,7 @@ func mineAndAssert(r *rpctest.Harness, tx *wire.MsgTx) error {
 		return fmt.Errorf("incorrect transaction was mined")
 	}
 
-	// Sleep for a second before returning, to make sure the block has
-	// propagated.
-	time.Sleep(1 * time.Second)
-	return nil
+	return waitForWalletSync(r, w)
 }
 
 // txFromOutput takes a tx paying to fromPubKey, and creates a new tx that
@@ -1755,18 +1770,14 @@ func newTx(t *testing.T, r *rpctest.Harness, pubKey *btcec.PublicKey,
 
 	// Query for the transaction generated above so we can located the
 	// index of our output.
-	if err := mineAndAssert(r, tx); err != nil {
-		t.Fatalf("unable to mine tx: %v", err)
-	}
+	require.NoError(t, mineAndAssert(r, alice, tx), "unable to mine tx")
 
 	// Create a new unconfirmed tx that spends this output.
 	txFee := btcutil.Amount(0.001 * btcutil.SatoshiPerBitcoin)
 	tx1, err := txFromOutput(
 		tx, alice.Cfg.Signer, pubKey, pubKey, txFee, rbf,
 	)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	return tx1
 }
@@ -1827,6 +1838,7 @@ func testPublishTransaction(r *rpctest.Harness,
 		// Mine the transaction.
 		_, err := r.Client.Generate(1)
 		require.NoError(t, err)
+		require.NoError(t, waitForWalletSync(r, alice))
 	})
 
 	t.Run("no_error_on_minged_tx", func(t *testing.T) {
@@ -1844,7 +1856,7 @@ func testPublishTransaction(r *rpctest.Harness,
 		require.NoError(t, err)
 
 		// Mine the transaction.
-		err := mineAndAssert(r, tx2)
+		err := mineAndAssert(r, alice, tx2)
 		require.NoError(t, err)
 
 		// Publish the transaction again. It is already mined, and we
@@ -1874,7 +1886,7 @@ func testPublishTransaction(r *rpctest.Harness,
 		require.NoError(t, err)
 
 		// Mine the transaction.
-		err = mineAndAssert(r, tx3)
+		err = mineAndAssert(r, alice, tx3)
 		require.NoError(t, err)
 
 		// Now we create a transaction that spends the output
@@ -1942,7 +1954,7 @@ func testPublishTransaction(r *rpctest.Harness,
 		require.NoError(t, err)
 
 		// Mine the tx spending tx3.
-		err = mineAndAssert(r, tx3Spend)
+		err = mineAndAssert(r, alice, tx3Spend)
 		require.NoError(t, err)
 	})
 
@@ -1955,6 +1967,8 @@ func testPublishTransaction(r *rpctest.Harness,
 		// and will accept it. Should look into if this is the behavior
 		// also for bitcoind, and update test accordingly.
 		if alice.BackEnd() != "neutrino" {
+			require.NotNil(t, tx3)
+
 			// Create another tx spending tx3.
 			pubKey4, err := alice.DeriveNextKey(
 				keychain.KeyFamilyMultiSig,
@@ -1974,6 +1988,8 @@ func testPublishTransaction(r *rpctest.Harness,
 	})
 
 	t.Run("test_tx_size_limit", func(t *testing.T) {
+		require.NotNil(t, tx3)
+
 		// In this test, we'll try to create a massive transaction that
 		// can't be mined as dictacted by widely deployed transaction
 		// policy.
@@ -2037,8 +2053,8 @@ func testSignOutputUsingTweaks(r *rpctest.Harness,
 
 		// Using the given key for the current iteration, we'll
 		// generate a regular p2wkh from that.
-		pubkeyHash := btcutil.Hash160(tweakedKey.SerializeCompressed())
-		keyAddr, err := btcutil.NewAddressWitnessPubKeyHash(pubkeyHash,
+		pubkeyHash := address.Hash160(tweakedKey.SerializeCompressed())
+		keyAddr, err := address.NewAddressWitnessPubKeyHash(pubkeyHash,
 			&chaincfg.RegressionNetParams)
 		if err != nil {
 			t.Fatalf("unable to create addr: %v", err)
@@ -2181,28 +2197,29 @@ func testReorgWalletBalance(r *rpctest.Harness, w *lnwallet.LightningWallet,
 	txid := tx.TxHash()
 	err = waitForMempoolTx(r, &txid)
 	require.NoError(t, err, "tx not relayed to miner")
+
+	// Record the balance including the unconfirmed change output. Once the
+	// transaction confirms, this is the balance the wallet should report
+	// with one confirmation.
+	expectedBalance, err := w.ConfirmedBalance(
+		0, lnwallet.DefaultAccountName,
+	)
+	require.NoError(t, err, "unable to query for balance")
+
 	_, err = r.Client.Generate(50)
 	require.NoError(t, err, "unable to generate blocks on passed node")
 
-	// Give wallet time to catch up.
+	// Wait for both chain sync and the relevant transaction notification.
 	err = waitForWalletSync(r, w)
 	require.NoError(t, err, "unable to sync wallet")
-
-	// Get the original balance.
-	origBalance, err := w.ConfirmedBalance(1, lnwallet.DefaultAccountName)
-	require.NoError(t, err, "unable to query for balance")
+	err = waitForWalletBalance(w, expectedBalance)
+	require.NoError(t, err, "unable to sync wallet balance")
 
 	// Now we cause a reorganization as follows.
 	// Step 1: create a new miner and start it.
 	r2 := unittest.NewMiner(
 		t, r.ActiveNet, []string{"--txindex"}, false, 0,
 	)
-	newBalance, err := w.ConfirmedBalance(1, lnwallet.DefaultAccountName)
-	require.NoError(t, err, "unable to query for balance")
-	if origBalance != newBalance {
-		t.Fatalf("wallet balance incorrect, should have %v, "+
-			"instead have %v", origBalance, newBalance)
-	}
 
 	// Step 2: connect the miner to the passed miner and wait for
 	// synchronization.
@@ -2224,18 +2241,15 @@ func testReorgWalletBalance(r *rpctest.Harness, w *lnwallet.LightningWallet,
 			time.Sleep(100 * time.Millisecond)
 			select {
 			case <-timeout:
-				t.Fatalf("timeout waiting for miner disconnect")
+				require.FailNow(t, "miner disconnect timeout")
 			default:
 			}
 			err = r2.Client.AddNode(r.P2PAddress(), rpcclient.ANRemove)
-			if err != nil {
-				t.Fatalf("unable to disconnect mining nodes: %v",
-					err)
-			}
+			require.NoError(
+				t, err, "unable to disconnect mining nodes",
+			)
 			peers, err = r2.Client.GetPeerInfo()
-			if err != nil {
-				t.Fatalf("unable to get peer info: %v", err)
-			}
+			require.NoError(t, err, "unable to get peer info")
 			stillConnected = false
 			for _, peer := range peers {
 				if peer.Addr == r.P2PAddress() {
@@ -2245,50 +2259,38 @@ func testReorgWalletBalance(r *rpctest.Harness, w *lnwallet.LightningWallet,
 			}
 		}
 		_, err = r.Client.Generate(2)
-		if err != nil {
-			t.Fatalf("unable to generate blocks on passed node: %v",
-				err)
-		}
+		require.NoError(
+			t, err, "unable to generate blocks on passed node",
+		)
 		_, err = r2.Client.Generate(3)
-		if err != nil {
-			t.Fatalf("unable to generate blocks on created node: %v",
-				err)
-		}
+		require.NoError(
+			t, err, "unable to generate blocks on created node",
+		)
 
 		// Step 5: Reconnect the miners and wait for them to synchronize.
 		err = r2.Client.AddNode(r.P2PAddress(), rpcclient.ANAdd)
 		if err != nil {
-			switch err := err.(type) {
-			case *btcjson.RPCError:
-				if err.Code != -8 {
-					t.Fatalf("unable to connect mining "+
-						"nodes together: %v", err)
-				}
-			default:
-				t.Fatalf("unable to connect mining nodes "+
-					"together: %v", err)
-			}
+			var rpcErr *btcjson.RPCError
+			require.ErrorAs(t, err, &rpcErr)
+			require.Equal(t, btcjson.RPCErrorCode(-8), rpcErr.Code)
 		}
 		err = rpctest.JoinNodes([]*rpctest.Harness{r2, r},
 			rpctest.Blocks)
-		if err != nil {
-			t.Fatalf("unable to synchronize mining nodes: %v", err)
-		}
+		require.NoError(t, err, "unable to synchronize mining nodes")
 
-		// Give wallet time to catch up.
+		// Wait for both chain sync and wallet state to catch up.
 		err = waitForWalletSync(r, w)
-		if err != nil {
-			t.Fatalf("unable to sync wallet: %v", err)
-		}
+		require.NoError(t, err, "unable to sync wallet")
+		err = waitForWalletBalance(w, expectedBalance)
+		require.NoError(t, err, "unable to sync wallet balance")
 	}
 
 	// Now we check that the wallet balance stays the same.
-	newBalance, err = w.ConfirmedBalance(1, lnwallet.DefaultAccountName)
+	newBalance, err := w.ConfirmedBalance(1, lnwallet.DefaultAccountName)
 	require.NoError(t, err, "unable to query for balance")
-	if origBalance != newBalance {
-		t.Fatalf("wallet balance incorrect, should have %v, "+
-			"instead have %v", origBalance, newBalance)
-	}
+	require.Equal(
+		t, expectedBalance, newBalance, "wallet balance incorrect",
+	)
 }
 
 // testChangeOutputSpendConfirmation ensures that when we attempt to spend a
@@ -2470,9 +2472,10 @@ func testSpendUnconfirmed(miner *rpctest.Harness,
 func testLastUnusedAddr(miner *rpctest.Harness,
 	alice, bob *lnwallet.LightningWallet, t *testing.T) {
 
-	if _, err := miner.Client.Generate(1); err != nil {
-		t.Fatalf("unable to generate block: %v", err)
-	}
+	_, err := miner.Client.Generate(1)
+	require.NoError(t, err, "unable to generate block")
+	require.NoError(t, waitForWalletSync(miner, alice))
+	require.NoError(t, waitForWalletSync(miner, bob))
 
 	// We'll repeat this test for each address type to ensure they're all
 	// rotated properly.
@@ -2499,6 +2502,21 @@ func testLastUnusedAddr(miner *rpctest.Harness,
 			t.Fatalf("addresses changed w/o use: %v vs %v", addr1, addr2)
 		}
 
+		// Allocating a second unpaid external address must leave
+		// LastUnusedAddress returning the oldest unused child (addr1)
+		// until addr1 receives a payment.
+		newerUnused, err := alice.NewAddress(
+			addrType, false, lnwallet.DefaultAccountName,
+		)
+		require.NoError(t, err, "unable to allocate second unused addr")
+		require.NotEqual(t, addr1.String(), newerUnused.String())
+
+		oldestUnused, err := alice.LastUnusedAddress(
+			addrType, lnwallet.DefaultAccountName,
+		)
+		require.NoError(t, err, "unable to fetch oldest unused addr")
+		require.Equal(t, addr1.String(), oldestUnused.String())
+
 		// Next, we'll have Bob pay to Alice's new address. This should
 		// trigger address rotation at the backend wallet.
 		addrScript, err := txscript.PayToAddrScript(addr1)
@@ -2512,17 +2530,15 @@ func testLastUnusedAddr(miner *rpctest.Harness,
 		}
 		sendCoins(t, miner, bob, alice, output, feeRate, true, 1)
 
-		// If we make a new address, then it should be brand new, as
-		// the prior address has been used.
+		// Once addr1 is paid, LastUnusedAddress must rotate to the
+		// next oldest unpaid external child (newerUnused).
 		addr3, err := alice.LastUnusedAddress(
 			addrType, lnwallet.DefaultAccountName,
 		)
 		if err != nil {
 			t.Fatalf("unable to get addr: %v", err)
 		}
-		if addr1.String() == addr3.String() {
-			t.Fatalf("address should have changed but didn't")
-		}
+		require.Equal(t, newerUnused.String(), addr3.String())
 	}
 }
 
@@ -3002,24 +3018,89 @@ func waitForMempoolTx(r *rpctest.Harness, txid *chainhash.Hash) error {
 	return nil
 }
 
-func waitForWalletSync(r *rpctest.Harness, w *lnwallet.LightningWallet) error {
-	var (
-		synced                  bool
-		err                     error
-		bestHash, knownHash     *chainhash.Hash
-		bestHeight, knownHeight int32
-	)
-	timeout := time.After(30 * time.Second)
-	for !synced {
-		// Do a short wait
+// waitForWalletBalance waits until the wallet has processed the relevant
+// transaction notifications for its current chain tip. The chain backend can
+// report that it is synced before btcwallet handles the corresponding
+// FilteredBlockConnected notification and updates its UTXO set.
+func waitForWalletBalance(w *lnwallet.LightningWallet,
+	expected btcutil.Amount) error {
+
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	timeout := time.NewTimer(2 * time.Minute)
+	defer timeout.Stop()
+
+	var balance btcutil.Amount
+	for {
 		select {
-		case <-timeout:
-			return errors.New("timeout after 30s")
-		case <-time.Tick(100 * time.Millisecond):
+		case <-timeout.C:
+			return fmt.Errorf("wallet balance sync timeout: "+
+				"expected=%v, actual=%v", expected, balance)
+
+		case <-ticker.C:
 		}
 
-		// Check whether the chain source of the wallet is caught up to
-		// the harness it's supposed to be catching up to.
+		var err error
+		balance, err = w.ConfirmedBalance(
+			1, lnwallet.DefaultAccountName,
+		)
+		if err != nil {
+			return err
+		}
+		if balance == expected {
+			return nil
+		}
+	}
+}
+
+// waitForWalletSync waits for both the wallet's chain source and its internal
+// state to catch up to the mining harness. During a reorg, matching heights do
+// not imply matching tips, so the height and hash must be checked together.
+func waitForWalletSync(r *rpctest.Harness, w *lnwallet.LightningWallet) error {
+	const (
+		chainTipErr = "wallet chain tip sync timeout: " +
+			"miner height=%d hash=%v, " +
+			"wallet height=%d hash=%v"
+		walletStateErr = "wallet state sync timeout at height=%d " +
+			"hash=%v"
+	)
+
+	var (
+		bestHash, knownHash     *chainhash.Hash
+		bestHeight, knownHeight int32
+		tipsMatch               bool
+	)
+
+	// Use a single stoppable ticker for the entire polling loop.
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	// Neutrino learns about new blocks over P2P and then scans compact
+	// filters before btcwallet updates its state. A reorg requires it to
+	// process both the disconnected and connected branches, which can take
+	// longer on a busy CI runner.
+	timeout := time.NewTimer(2 * time.Minute)
+	defer timeout.Stop()
+
+	for {
+		select {
+		case <-timeout.C:
+			if !tipsMatch {
+				return fmt.Errorf(
+					chainTipErr, bestHeight, bestHash,
+					knownHeight, knownHash,
+				)
+			}
+
+			return fmt.Errorf(
+				walletStateErr, bestHeight, bestHash,
+			)
+
+		case <-ticker.C:
+		}
+
+		var err error
 		bestHash, bestHeight, err = r.Client.GetBestBlock()
 		if err != nil {
 			return err
@@ -3028,22 +3109,20 @@ func waitForWalletSync(r *rpctest.Harness, w *lnwallet.LightningWallet) error {
 		if err != nil {
 			return err
 		}
-		if knownHeight != bestHeight {
+
+		tipsMatch = knownHeight == bestHeight && *knownHash == *bestHash
+		if !tipsMatch {
 			continue
 		}
-		if *knownHash != *bestHash {
-			return fmt.Errorf("hash at height %d doesn't match: "+
-				"expected %s, got %s", bestHeight, bestHash,
-				knownHash)
-		}
 
-		// Check for synchronization.
-		synced, _, err = w.IsSynced()
+		synced, _, err := w.IsSynced()
 		if err != nil {
 			return err
 		}
+		if synced {
+			return nil
+		}
 	}
-	return nil
 }
 
 // testSingleFunderExternalFundingTx tests that the wallet is able to properly
@@ -3092,7 +3171,7 @@ func testSingleFunderExternalFundingTx(miner *rpctest.Harness,
 			LocalAmt: btcutil.Amount(chanAmt),
 			MinConfs: 1,
 			FeeRate:  253,
-			ChangeAddr: func() (btcutil.Address, error) {
+			ChangeAddr: func() (address.Address, error) {
 				return alice.NewAddress(
 					lnwallet.WitnessPubKey, true,
 					lnwallet.DefaultAccountName,
@@ -3139,7 +3218,7 @@ func testSingleFunderExternalFundingTx(miner *rpctest.Harness,
 		LocalAmt: btcutil.Amount(chanAmt),
 		MinConfs: 1,
 		FeeRate:  253,
-		ChangeAddr: func() (btcutil.Address, error) {
+		ChangeAddr: func() (address.Address, error) {
 			return bob.NewAddress(
 				lnwallet.WitnessPubKey, true,
 				lnwallet.DefaultAccountName,
@@ -3186,6 +3265,12 @@ func testSingleFunderExternalFundingTx(miner *rpctest.Harness,
 func TestLightningWallet(t *testing.T, targetBackEnd string) {
 	t.Parallel()
 
+	// The dependency loggers are process-wide. Limit capture to the single
+	// neutrino suite so the parallel bitcoind suites never replace them.
+	if targetBackEnd == "neutrino" {
+		captureWalletLogs(t)
+	}
+
 	// Initialize the harness around a btcd node which will serve as our
 	// dedicated miner to generate blocks, cause re-orgs, etc. We'll set
 	// up this node with a chain length of 125, so we have plenty of BTC
@@ -3197,9 +3282,8 @@ func TestLightningWallet(t *testing.T, targetBackEnd string) {
 	// Next mine enough blocks in order for segwit and the CSV package
 	// soft-fork to activate on RegNet.
 	numBlocks := netParams.MinerConfirmationWindow * 2
-	if _, err := miningNode.Client.Generate(numBlocks); err != nil {
-		t.Fatalf("unable to generate blocks: %v", err)
-	}
+	_, err := miningNode.Client.Generate(numBlocks)
+	require.NoError(t, err, "unable to generate blocks")
 
 	rpcConfig := miningNode.RPCConfig()
 
@@ -3214,9 +3298,7 @@ func TestLightningWallet(t *testing.T, targetBackEnd string) {
 		&rpcConfig, netParams, hintCache, hintCache, blockCache,
 	)
 	require.NoError(t, err, "unable to create notifier")
-	if err := chainNotifier.Start(); err != nil {
-		t.Fatalf("unable to start notifier: %v", err)
-	}
+	require.NoError(t, chainNotifier.Start(), "unable to start notifier")
 
 	for _, walletDriver := range lnwallet.RegisteredWallets() {
 		for _, backEnd := range walletDriver.BackEnds() {
@@ -3243,7 +3325,8 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 	chainNotifier chainntnfs.ChainNotifier) bool {
 
 	var (
-		bio lnwallet.BlockChainIO
+		aliceBio lnwallet.BlockChainIO
+		bobBio   lnwallet.BlockChainIO
 
 		aliceSigner input.Signer
 		bobSigner   input.Signer
@@ -3286,11 +3369,18 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 			}
 
 		case "neutrino":
-			// Set some package-level variable to speed up
-			// operation for tests.
+			// Set some package-level variables to speed up
+			// operation for tests. The query timeout stays well
+			// below the neutrino default of 10s, but must still
+			// cover a peer that computes a compact filter on
+			// demand: only a single peer is connected, so a query
+			// that times out leaves the wallet without the filter
+			// of a block and its synced stamp stalls behind the
+			// chain tip, which surfaces as a wallet sync timeout
+			// after reorgs on loaded CI runners.
 			neutrino.BanDuration = time.Millisecond * 100
-			neutrino.QueryTimeout = time.Millisecond * 500
-			neutrino.QueryNumRetries = 1
+			neutrino.QueryTimeout = 3 * time.Second
+			neutrino.QueryNumRetries = 3
 
 			// Start Alice - open a database, start a neutrino
 			// instance, and initialize a btcwallet driver for it.
@@ -3358,28 +3448,51 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 
 		case "bitcoind":
 			// Start a bitcoind instance.
-			chainConn := unittest.NewBitcoindBackend(
+			chainConn, _ := unittest.NewBitcoindBackend(
 				t, unittest.NetParams, miningNode, true, false,
 			)
 
 			// Create a btcwallet bitcoind client for both Alice and
 			// Bob.
-			aliceClient = chainConn.NewBitcoindClient()
-			bobClient = chainConn.NewBitcoindClient()
+			aliceClient, err = chainConn.NewBitcoindClient()
+			require.NoError(t, err)
+			bobClient, err = chainConn.NewBitcoindClient()
+			require.NoError(t, err)
 
 		case "bitcoind-rpc-polling":
 			// Start a bitcoind instance.
-			chainConn := unittest.NewBitcoindBackend(
+			chainConn, _ := unittest.NewBitcoindBackend(
 				t, unittest.NetParams, miningNode, true, true,
 			)
 
 			// Create a btcwallet bitcoind client for both Alice and
 			// Bob.
-			aliceClient = chainConn.NewBitcoindClient()
-			bobClient = chainConn.NewBitcoindClient()
+			aliceClient, err = chainConn.NewBitcoindClient()
+			require.NoError(t, err)
+			bobClient, err = chainConn.NewBitcoindClient()
+			require.NoError(t, err)
 
 		default:
 			t.Fatalf("unknown chain driver: %v", backEnd)
+		}
+
+		aliceMgrCfg := wallet.ManagerConfig{
+			Backend: wallet.DBBackendSQLite,
+			DataSource: filepath.Join(
+				tempTestDirAlice, lncfg.SqliteWalletDBName,
+			),
+			ChainParams:    *netParams,
+			ChainSource:    aliceClient,
+			RecoveryWindow: 2,
+		}
+
+		bobMgrCfg := wallet.ManagerConfig{
+			Backend: wallet.DBBackendSQLite,
+			DataSource: filepath.Join(
+				tempTestDirBob, lncfg.SqliteWalletDBName,
+			),
+			ChainParams: *netParams,
+			ChainSource: bobClient,
 		}
 
 		aliceSeed := sha256.New()
@@ -3387,63 +3500,80 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 		aliceSeed.Write(aliceHDSeed[:])
 		aliceSeedBytes := aliceSeed.Sum(nil)
 
+		alicePrivPass := []byte("alice-pass")
+		aliceW, aliceCleanup, err :=
+			testutil.OpenOrCreateManagedWallet(
+				t.Context(), testutil.ManagedWalletConfig{
+					PrivatePass: alicePrivPass,
+					HdSeed:      aliceSeedBytes,
+				}, aliceMgrCfg,
+			)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			require.NoError(t, aliceCleanup())
+		})
+
 		aliceWalletConfig := &btcwallet.Config{
-			PrivatePass: []byte("alice-pass"),
-			HdSeed:      aliceSeedBytes,
-			NetParams:   netParams,
-			ChainSource: aliceClient,
-			CoinType:    keychain.CoinTypeTestnet,
-			// wallet starts in recovery mode
+			PrivatePass:    alicePrivPass,
+			NetParams:      netParams,
+			ChainSource:    aliceClient,
+			CoinType:       keychain.CoinTypeTestnet,
+			Wallet:         aliceW,
+			Backend:        aliceMgrCfg.Backend,
 			RecoveryWindow: 2,
-			LoaderOptions: []btcwallet.LoaderOption{
-				btcwallet.LoaderWithLocalWalletDB(
-					tempTestDirAlice, false, time.Minute,
-				),
-			},
 		}
+
 		aliceWalletController, err = walletDriver.New(
 			aliceWalletConfig, blockCache,
 		)
-		if err != nil {
-			t.Fatalf("unable to create btcwallet: %v", err)
-		}
-		aliceSigner = aliceWalletController.(*btcwallet.BtcWallet)
+		require.NoError(t, err, "unable to create btcwallet")
+		aliceWallet, ok := aliceWalletController.(*btcwallet.BtcWallet)
+		require.True(t, ok)
+		aliceSigner = aliceWallet
 		aliceKeyRing = keychain.NewBtcWalletKeyRing(
-			aliceWalletController.(*btcwallet.BtcWallet).InternalWallet(),
-			keychain.CoinTypeTestnet,
+			aliceWallet.InternalWallet(), keychain.CoinTypeTestnet,
 		)
+		aliceBio = aliceWallet
 
 		bobSeed := sha256.New()
 		bobSeed.Write([]byte(backEnd))
 		bobSeed.Write(bobHDSeed[:])
 		bobSeedBytes := bobSeed.Sum(nil)
 
+		bobPrivPass := []byte("bob-pass")
+		bobW, bobCleanup, err :=
+			testutil.OpenOrCreateManagedWallet(
+				t.Context(), testutil.ManagedWalletConfig{
+					PrivatePass: bobPrivPass,
+					HdSeed:      bobSeedBytes,
+				}, bobMgrCfg,
+			)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			require.NoError(t, bobCleanup())
+		})
+
 		bobWalletConfig := &btcwallet.Config{
-			PrivatePass: []byte("bob-pass"),
-			HdSeed:      bobSeedBytes,
-			NetParams:   netParams,
-			ChainSource: bobClient,
-			CoinType:    keychain.CoinTypeTestnet,
-			// wallet starts without recovery mode
+			PrivatePass:    bobPrivPass,
+			NetParams:      netParams,
+			ChainSource:    bobClient,
+			CoinType:       keychain.CoinTypeTestnet,
+			Wallet:         bobW,
+			Backend:        bobMgrCfg.Backend,
 			RecoveryWindow: 0,
-			LoaderOptions: []btcwallet.LoaderOption{
-				btcwallet.LoaderWithLocalWalletDB(
-					tempTestDirBob, false, time.Minute,
-				),
-			},
 		}
+
 		bobWalletController, err = walletDriver.New(
 			bobWalletConfig, blockCache,
 		)
-		if err != nil {
-			t.Fatalf("unable to create btcwallet: %v", err)
-		}
-		bobSigner = bobWalletController.(*btcwallet.BtcWallet)
+		require.NoError(t, err, "unable to create btcwallet")
+		bobWallet, ok := bobWalletController.(*btcwallet.BtcWallet)
+		require.True(t, ok)
+		bobSigner = bobWallet
 		bobKeyRing = keychain.NewBtcWalletKeyRing(
-			bobWalletController.(*btcwallet.BtcWallet).InternalWallet(),
-			keychain.CoinTypeTestnet,
+			bobWallet.InternalWallet(), keychain.CoinTypeTestnet,
 		)
-		bio = bobWalletController.(*btcwallet.BtcWallet)
+		bobBio = bobWallet
 	default:
 		t.Fatalf("unknown wallet driver: %v", walletType)
 	}
@@ -3452,24 +3582,26 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 	alice := createTestWallet(
 		t, tempTestDirAlice, miningNode, netParams,
 		chainNotifier, aliceWalletController, aliceKeyRing,
-		aliceSigner, bio,
+		aliceSigner, aliceBio,
 	)
 
 	bob := createTestWallet(
 		t, tempTestDirBob, miningNode, netParams,
-		chainNotifier, bobWalletController, bobKeyRing, bobSigner, bio,
+		chainNotifier, bobWalletController, bobKeyRing, bobSigner,
+		bobBio,
 	)
 
-	// Both wallets should now have 80BTC available for
-	// spending.
+	// Both wallets should now have 80BTC available for spending. Wait for
+	// Alice to finish scanning the blocks mined while funding Bob (Bob's
+	// loadTestCredits already synced Bob to the current tip) before
+	// executing subtests.
 	assertProperBalance(t, alice, 1, 80)
 	assertProperBalance(t, bob, 1, 80)
+	require.NoError(t, waitForWalletSync(miningNode, alice))
 
 	// Execute every test, clearing possibly mutated
 	// wallet state after each step.
 	for _, walletTest := range walletTests {
-
-		walletTest := walletTest
 
 		testName := fmt.Sprintf("%v/%v:%v", walletType, backEnd,
 			walletTest.name)
@@ -3499,6 +3631,11 @@ func runTests(t *testing.T, walletDriver *lnwallet.WalletDriver,
 
 			t.Fatalf("unable to wipe wallet state: %v", err)
 		}
+
+		// Drain any blocks mined at the end of the subtest so the next
+		// subtest starts with both wallets synced at the chain tip.
+		require.NoError(t, waitForWalletSync(miningNode, alice))
+		require.NoError(t, waitForWalletSync(miningNode, bob))
 	}
 
 	return true

@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/lnutils"
 	"github.com/stretchr/testify/require"
@@ -35,8 +35,11 @@ func newMockRebroadcaster(falseStart bool) *mockRebroadcaster {
 
 func (m *mockRebroadcaster) Start() error {
 	if !m.falseStart {
-		defer m.started.Store(true)
-		defer close(m.startSignal)
+		// Mark the rebroadcaster as started before signalling that it
+		// has, so a waiter woken by startSignal never observes
+		// Started() as false.
+		m.started.Store(true)
+		close(m.startSignal)
 	}
 
 	return nil

@@ -5,12 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"sort"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
-	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/record"
@@ -22,6 +23,11 @@ import (
 const (
 	// oneMillion is a constant used frequently in fee rate calculations.
 	oneMillion = uint32(1_000_000)
+
+	// payerOnionReserve is the part of the payer's onion that a blinded
+	// path with an invoice envelope leaves free. It holds five clear hops
+	// of the payer to the introduction node, at 59 bytes each.
+	payerOnionReserve = 295
 )
 
 // errInvalidBlindedPath indicates that the chosen real path is not usable as
@@ -46,7 +52,7 @@ type BuildBlindedPathCfg struct {
 		*models.ChannelEdgePolicy, *models.ChannelEdgePolicy, error)
 
 	// FetchOurOpenChannels fetches this node's set of open channels.
-	FetchOurOpenChannels func() ([]*channeldb.OpenChannel, error)
+	FetchOurOpenChannels func() ([]*chanstate.OpenChannel, error)
 
 	// BestHeight can be used to fetch the best block height that this node
 	// is aware of.
@@ -56,9 +62,8 @@ type BuildBlindedPathCfg struct {
 	// values of the given channel edge. The main reason for doing this is
 	// to add a safety buffer so that if the node makes small policy changes
 	// during the lifetime of the blinded path, then the path remains valid
-	// and so probing is more difficult. Note that this will only be called
-	// for the policies of real nodes and won't be applied to
-	// DefaultDummyHopPolicy.
+	// and so probing is more difficult. It applies to every hop, dummy hops
+	// included.
 	AddPolicyBuffer func(policy *BlindedHopPolicy) (*BlindedHopPolicy,
 		error)
 
@@ -67,6 +72,11 @@ type BuildBlindedPathCfg struct {
 	// payment address used in normal payments. It lets the recipient check
 	// that the path is being used in the correct context.
 	PathID []byte
+
+	// InvoiceEnvelope is an optional envelope for stateless BOLT 12
+	// invoice settlement. When set, it is embedded alongside PathID in the
+	// final hop's encrypted data.
+	InvoiceEnvelope []byte
 
 	// ValueMsat is the payment amount in milli-satoshis that must be
 	// routed. This will be used for selecting appropriate routes to use for
@@ -100,12 +110,12 @@ type BuildBlindedPathCfg struct {
 	// route.
 	MinNumHops uint8
 
-	// DefaultDummyHopPolicy holds the policy values that should be used for
-	// dummy hops in the cases where it cannot be derived via other means
-	// such as averaging the policy values of other hops on the path. This
-	// would happen in the case where the introduction node is also the
-	// introduction node. If these default policy values are used, then
-	// the MaxHTLCMsat value must be carefully chosen.
+	// DefaultDummyHopPolicy holds the CLTV delta and MinHTLCMsat values
+	// that should be used for dummy hops in the cases where they cannot be
+	// derived via other means such as averaging the policy values of other
+	// hops on the path. This happens when we are the introduction node.
+	// Dummy hops have zero fees, and their MaxHTLCMsat value is the
+	// average capacity of our channels. So the other fields are not used.
 	DefaultDummyHopPolicy *BlindedHopPolicy
 }
 
@@ -144,8 +154,8 @@ func BuildBlindedPaymentPaths(cfg *BuildBlindedPathCfg) (
 		path, err := buildBlindedPaymentPath(cfg, candidatePath)
 		if errors.Is(err, errInvalidBlindedPath) {
 			log.Debugf("Not using route (%s) as a blinded path "+
-				"since it resulted in an invalid blinded path",
-				route)
+				"since it resulted in an invalid blinded "+
+				"path: %v", route, err)
 
 			continue
 		} else if err != nil {
@@ -185,9 +195,13 @@ func buildBlindedPaymentPath(cfg *BuildBlindedPathCfg, path *candidatePath) (
 
 	// Using the collected relay info, we can calculate the aggregated
 	// policy values for the route.
-	baseFee, feeRate, cltvDelta := calcBlindedPathPolicies(
+	baseFee, feeRate, cltvDelta, err := calcBlindedPathPolicies(
 		relayInfo, uint16(cfg.MinFinalCLTVExpiryDelta),
 	)
+	if err != nil {
+		return nil, fmt.Errorf("could not calculate blinded path "+
+			"policies: %w", err)
+	}
 
 	currentHeight, err := cfg.BestHeight()
 	if err != nil {
@@ -221,10 +235,9 @@ func buildBlindedPaymentPath(cfg *BuildBlindedPathCfg, path *candidatePath) (
 		finalHopPubKey = path.hops[len(path.hops)-1].pubKey
 	}
 
-	// For the final hop, we only send it the path ID and payment
-	// constraints.
 	info, err := buildFinalHopRouteData(
-		finalHopPubKey, cfg.PathID, constraints,
+		finalHopPubKey, cfg.PathID, cfg.InvoiceEnvelope,
+		constraints,
 	)
 	if err != nil {
 		return nil, err
@@ -294,6 +307,23 @@ func buildBlindedPaymentPath(cfg *BuildBlindedPathCfg, path *candidatePath) (
 			"hop")
 	}
 
+	// The padding gives every hop the size of the final hop, so an
+	// invoice envelope grows each hop. The payer cannot use a path that
+	// leaves no room in its onion for its own hops.
+	if len(cfg.InvoiceEnvelope) > 0 {
+		size := blindedPathOnionSize(
+			blindedPath, cfg.ValueMsat, cltvExpiry,
+		)
+		maxSize := uint64(
+			sphinx.MaxRoutingPayloadSize - payerOnionReserve,
+		)
+		if size > maxSize {
+			return nil, fmt.Errorf("%w: blinded hops use %d bytes "+
+				"of the onion, maximum is %d",
+				errInvalidBlindedPath, size, maxSize)
+		}
+	}
+
 	// Overwrite the introduction point's blinded pub key with the real
 	// pub key since then we can use this more compact format in the
 	// invoice without needing to encode the un-used blinded node pub key of
@@ -303,7 +333,7 @@ func buildBlindedPaymentPath(cfg *BuildBlindedPathCfg, path *candidatePath) (
 
 	// Now construct a z32 blinded path.
 	return &zpay32.BlindedPaymentPath{
-		FeeBaseMsat:                 uint32(baseFee),
+		FeeBaseMsat:                 baseFee,
 		FeeRate:                     feeRate,
 		CltvExpiryDelta:             cltvDelta,
 		HTLCMinMsat:                 uint64(minHTLC),
@@ -312,6 +342,32 @@ func buildBlindedPaymentPath(cfg *BuildBlindedPathCfg, path *candidatePath) (
 		FirstEphemeralBlindingPoint: blindedPath.BlindingPoint,
 		Hops:                        blindedPath.BlindedHops,
 	}, nil
+}
+
+// blindedPathOnionSize returns the number of onion bytes that the payer
+// spends on the hops of the blinded path. The final hop amount and CLTV are
+// upper bounds, so the result does not underestimate the size.
+func blindedPathOnionSize(path *sphinx.BlindedPath, amt lnwire.MilliSatoshi,
+	cltvExpiry uint32) uint64 {
+
+	var size uint64
+	for i, blindedHop := range path.BlindedHops {
+		hop := route.Hop{
+			EncryptedData: blindedHop.CipherText,
+		}
+		if i == 0 {
+			hop.BlindingPoint = path.BlindingPoint
+		}
+		if i == len(path.BlindedHops)-1 {
+			hop.AmtToForward = amt
+			hop.TotalAmtMsat = amt
+			hop.OutgoingTimeLock = cltvExpiry
+		}
+
+		size += hop.PayloadSize(0)
+	}
+
+	return size
 }
 
 // hopRelayInfo packages together the relay info to send to hop on a blinded
@@ -349,11 +405,9 @@ type hopRelayInfo struct {
 // 1.
 //
 // For any dummy hops on the route, this function also decides what to use as
-// policy values for the dummy hops. If there are other real hops, then the
-// dummy hop policy values are derived by taking the average of the real
-// policy values. If there are no real hops (in other words we are the
-// introduction node), then we use some default routing values and we use the
-// average of our channel capacities for the MaxHTLC value.
+// policy values for the dummy hops. Dummy hops have zero fees.
+// computeDummyHopPolicy gives their CLTV delta and HTLC values, and the policy
+// buffer applies to them too.
 func collectRelayInfo(cfg *BuildBlindedPathCfg, path *candidatePath) (
 	[]*hopRelayInfo, lnwire.MilliSatoshi, lnwire.MilliSatoshi, error) {
 
@@ -459,6 +513,16 @@ func collectRelayInfo(cfg *BuildBlindedPathCfg, path *candidatePath) (
 			policy = bufferPolicy
 		}
 
+		// The payer should not pay for the privacy of the recipient,
+		// so dummy hops have zero fees. They keep the CLTV delta so
+		// that the payer cannot tell them from real hops.
+		if hop.isDummy {
+			dummyPolicy := *policy
+			dummyPolicy.BaseFee = 0
+			dummyPolicy.FeeRate = 0
+			policy = &dummyPolicy
+		}
+
 		// If this is the first policy we are collecting, then use this
 		// policy to set the base values for min/max htlc.
 		if len(hops) == 0 {
@@ -522,14 +586,13 @@ func buildDummyRouteData(node route.Vertex, relayInfo *record.PaymentRelayInfo,
 	}, nil
 }
 
-// computeDummyHopPolicy determines policy values to use for a dummy hop on a
-// blinded path. If other real policy values exist, then we use the average of
-// those values for the dummy hop policy values. Otherwise, in the case were
-// there are no real policy values due to this node being the introduction node,
-// we use the provided default policy values, and we get the average capacity of
-// this node's channels to compute a MaxHTLC value.
+// computeDummyHopPolicy determines the CLTV delta and HTLC values to use for a
+// dummy hop on a blinded path. The returned policy has zero fees. It uses the
+// average of the real policy values. If there are none, we are the
+// introduction node. Then it uses the default policy values, and the MaxHTLC
+// value is the average capacity of our channels.
 func computeDummyHopPolicy(defaultPolicy *BlindedHopPolicy,
-	fetchOurChannels func() ([]*channeldb.OpenChannel, error),
+	fetchOurChannels func() ([]*chanstate.OpenChannel, error),
 	policies map[uint64]*BlindedHopPolicy) (*BlindedHopPolicy, error) {
 
 	numPolicies := len(policies)
@@ -559,8 +622,6 @@ func computeDummyHopPolicy(defaultPolicy *BlindedHopPolicy,
 
 		return &BlindedHopPolicy{
 			CLTVExpiryDelta: defaultPolicy.CLTVExpiryDelta,
-			FeeRate:         defaultPolicy.FeeRate,
-			BaseFee:         defaultPolicy.BaseFee,
 			MinHTLCMsat:     defaultPolicy.MinHTLCMsat,
 			MaxHTLCMsat:     lnwire.NewMSatFromSatoshis(maxHTLC),
 		}, nil
@@ -571,8 +632,6 @@ func computeDummyHopPolicy(defaultPolicy *BlindedHopPolicy,
 	for _, policy := range policies {
 		avgPolicy.MinHTLCMsat += policy.MinHTLCMsat
 		avgPolicy.MaxHTLCMsat += policy.MaxHTLCMsat
-		avgPolicy.BaseFee += policy.BaseFee
-		avgPolicy.FeeRate += policy.FeeRate
 		avgPolicy.CLTVExpiryDelta += policy.CLTVExpiryDelta
 	}
 
@@ -581,12 +640,6 @@ func computeDummyHopPolicy(defaultPolicy *BlindedHopPolicy,
 	)
 	avgPolicy.MaxHTLCMsat = lnwire.MilliSatoshi(
 		float64(avgPolicy.MaxHTLCMsat) / float64(numPolicies),
-	)
-	avgPolicy.BaseFee = lnwire.MilliSatoshi(
-		float64(avgPolicy.BaseFee) / float64(numPolicies),
-	)
-	avgPolicy.FeeRate = uint32(
-		float64(avgPolicy.FeeRate) / float64(numPolicies),
 	)
 	avgPolicy.CLTVExpiryDelta = uint16(
 		float64(avgPolicy.CLTVExpiryDelta) / float64(numPolicies),
@@ -621,10 +674,11 @@ func buildHopRouteData(node route.Vertex, scid lnwire.ShortChannelID,
 // final hop and packages it with the real node ID of the node it is intended
 // for.
 func buildFinalHopRouteData(node route.Vertex, pathID []byte,
+	invoiceEnvelope []byte,
 	constraints *record.PaymentConstraints) (*hopData, error) {
 
 	blindedRouteHopData := record.NewFinalHopBlindedRouteData(
-		constraints, pathID,
+		constraints, pathID, invoiceEnvelope,
 	)
 	nodeID, err := btcec.ParsePubKey(node[:])
 	if err != nil {
@@ -829,13 +883,19 @@ func AddPolicyBuffer(policy *BlindedHopPolicy, incMultiplier,
 // These values include the total base fee, the total proportional fee and the
 // total CLTV delta. This function assumes that all the passed relay infos have
 // already been adjusted with a buffer to account for easy probing attacks.
+//
+// The aggregate fees are advertised in the invoice's uint32 payinfo fields, so
+// they must represent the fees enforced inside the blinded path exactly. If
+// either aggregate does not fit, an error wrapping errInvalidBlindedPath is
+// returned so that the path is not advertised.
 func calcBlindedPathPolicies(relayInfo []*record.PaymentRelayInfo,
-	ourMinFinalCLTVDelta uint16) (lnwire.MilliSatoshi, uint32, uint16) {
+	ourMinFinalCLTVDelta uint16) (uint32, uint32, uint16, error) {
 
 	var (
-		totalFeeBase lnwire.MilliSatoshi
+		totalFeeBase uint32
 		totalFeeProp uint32
 		totalCLTV    = ourMinFinalCLTVDelta
+		err          error
 	)
 	// Use the algorithms defined in BOLT 4 to calculate the accumulated
 	// relay fees for the route:
@@ -844,39 +904,111 @@ func calcBlindedPathPolicies(relayInfo []*record.PaymentRelayInfo,
 	for i := len(relayInfo) - 1; i >= 0; i-- {
 		info := relayInfo[i]
 
-		totalFeeBase = calcNextTotalBaseFee(
+		totalFeeBase, err = calcNextTotalBaseFee(
 			totalFeeBase, info.BaseFee, info.FeeRate,
 		)
+		if err != nil {
+			return 0, 0, 0, err
+		}
 
-		totalFeeProp = calcNextTotalFeeRate(totalFeeProp, info.FeeRate)
+		totalFeeProp, err = calcNextTotalFeeRate(
+			totalFeeProp, info.FeeRate,
+		)
+		if err != nil {
+			return 0, 0, 0, err
+		}
 
 		totalCLTV += info.CltvExpiryDelta
 	}
 
-	return totalFeeBase, totalFeeProp, totalCLTV
+	return totalFeeBase, totalFeeProp, totalCLTV, nil
 }
 
 // calcNextTotalBaseFee takes the current total accumulated base fee of a
 // blinded path at hop `n` along with the fee rate and base fee of the hop at
-// `n+1` and uses these to calculate the accumulated base fee at hop `n+1`.
-func calcNextTotalBaseFee(currentTotal, hopBaseFee lnwire.MilliSatoshi,
-	hopFeeRate uint32) lnwire.MilliSatoshi {
+// `n+1` and uses these to calculate the accumulated base fee at hop `n+1`. An
+// error wrapping errInvalidBlindedPath is returned if the calculation
+// overflows or the result does not fit in a uint32.
+func calcNextTotalBaseFee(currentTotal uint32, hopBaseFee lnwire.MilliSatoshi,
+	hopFeeRate uint32) (uint32, error) {
 
-	numerator := (uint32(hopBaseFee) * oneMillion) +
-		(uint32(currentTotal) * (oneMillion + hopFeeRate)) +
-		oneMillion - 1
+	million := uint64(oneMillion)
 
-	return lnwire.MilliSatoshi(numerator / oneMillion)
+	// Calculate the numerator for the accumulated base fee. Adding
+	// million-1 before dividing by million rounds any fractional fee up
+	// to the next whole millisatoshi.
+	//
+	// Formula: hopBaseFee*1e6 + currentTotal*(1e6+hopFeeRate) + (1e6-1).
+	baseTerm, baseTermOK := mulUint64(uint64(hopBaseFee), million)
+	totalTerm, totalTermOK := mulUint64(
+		uint64(currentTotal), million+uint64(hopFeeRate),
+	)
+	numerator, termsSumOK := addUint64(baseTerm, totalTerm)
+	roundedNumerator, roundingOK := addUint64(numerator, million-1)
+	if !baseTermOK || !totalTermOK || !termsSumOK || !roundingOK {
+		return 0, fmt.Errorf("%w: aggregate base fee overflows uint64",
+			errInvalidBlindedPath)
+	}
+
+	total := roundedNumerator / million
+	if total > math.MaxUint32 {
+		return 0, fmt.Errorf("%w: aggregate base fee of %d msat "+
+			"exceeds the maximum of %d msat", errInvalidBlindedPath,
+			total, uint32(math.MaxUint32))
+	}
+
+	return uint32(total), nil
 }
 
-// calculateNextTotalFeeRate takes the current total accumulated fee rate of a
+// calcNextTotalFeeRate takes the current total accumulated fee rate of a
 // blinded path at hop `n` along with the fee rate of the hop at `n+1` and uses
-// these to calculate the accumulated fee rate at hop `n+1`.
-func calcNextTotalFeeRate(currentTotal, hopFeeRate uint32) uint32 {
-	numerator := (currentTotal+hopFeeRate)*oneMillion +
-		currentTotal*hopFeeRate + oneMillion - 1
+// these to calculate the accumulated fee rate at hop `n+1`. An error wrapping
+// errInvalidBlindedPath is returned if the calculation overflows or the
+// result does not fit in a uint32.
+func calcNextTotalFeeRate(currentTotal, hopFeeRate uint32) (uint32, error) {
+	million := uint64(oneMillion)
 
-	return numerator / oneMillion
+	// Calculate the numerator for the accumulated fee rate. Adding
+	// million-1 before dividing by million rounds any fractional rate up
+	// to the next whole part per million.
+	//
+	// Formula: (currentTotal+hopFeeRate)*1e6 + currentTotal*hopFeeRate +
+	// (1e6-1).
+	sumTerm, sumTermOK := mulUint64(
+		uint64(currentTotal)+uint64(hopFeeRate), million,
+	)
+	productTerm, productTermOK := mulUint64(
+		uint64(currentTotal), uint64(hopFeeRate),
+	)
+	numerator, termsSumOK := addUint64(sumTerm, productTerm)
+	roundedNumerator, roundingOK := addUint64(numerator, million-1)
+	if !sumTermOK || !productTermOK || !termsSumOK || !roundingOK {
+		return 0, fmt.Errorf("%w: aggregate fee rate overflows uint64",
+			errInvalidBlindedPath)
+	}
+
+	total := roundedNumerator / million
+	if total > math.MaxUint32 {
+		return 0, fmt.Errorf("%w: aggregate fee rate of %d ppm "+
+			"exceeds the maximum of %d ppm", errInvalidBlindedPath,
+			total, uint32(math.MaxUint32))
+	}
+
+	return uint32(total), nil
+}
+
+// mulUint64 returns a*b and true, or false if the product overflows a uint64.
+func mulUint64(a, b uint64) (uint64, bool) {
+	hi, lo := bits.Mul64(a, b)
+
+	return lo, hi == 0
+}
+
+// addUint64 returns a+b and true, or false if the sum overflows a uint64.
+func addUint64(a, b uint64) (uint64, bool) {
+	sum, carry := bits.Add64(a, b, 0)
+
+	return sum, carry == 0
 }
 
 // hopData packages the record.BlindedRouteData for a hop on a blinded path with

@@ -5,9 +5,9 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/lntypes"
@@ -162,6 +162,112 @@ func TestBudgetAggregatorFilterInputs(t *testing.T) {
 	// be included.
 	require.Contains(t, result, opEqual)
 	require.Contains(t, result, opHigh)
+}
+
+// TestBudgetAggregatorFilterInputsAuxBudget checks that the aux sweeper's
+// extra budget is folded into the filter's budget check, and that an aux
+// lookup failure falls back to gating on the input's own budget rather than
+// silently dropping the input.
+func TestBudgetAggregatorFilterInputsAuxBudget(t *testing.T) {
+	t.Parallel()
+
+	const wu lntypes.WeightUnit = 100
+	inpSize := lntypes.VByte(input.InputSize).ToWU() + wu
+
+	const minFeeRate = chainfee.SatPerKWeight(1000)
+	minFee := minFeeRate.FeeForWeight(inpSize)
+
+	// shortfall is how much the own budget falls short of minFee; the aux
+	// sweeper covers exactly this gap in the "rescue" cases.
+	const shortfall = btcutil.Amount(100)
+	auxErr := errors.New("aux failure")
+
+	testCases := []struct {
+		name       string
+		ownBudget  btcutil.Amount
+		auxResult  fn.Result[btcutil.Amount]
+		expectKept bool
+	}{
+		{
+			// The input's own budget falls short of the min fee,
+			// but the aux sweeper contributes enough extra budget
+			// to clear it. Pre-fix this input would have been
+			// filtered out.
+			name:       "aux budget rescues low-own-budget input",
+			ownBudget:  minFee - shortfall,
+			auxResult:  fn.Ok(shortfall),
+			expectKept: true,
+		},
+		{
+			// The aux lookup errors but the input's own budget
+			// already covers the min fee, so the conservative
+			// fallback (extraBudget=0) keeps it in. Pre-fix this
+			// input would have been silently dropped.
+			name:       "aux error keeps sufficient input",
+			ownBudget:  minFee,
+			auxResult:  fn.Err[btcutil.Amount](auxErr),
+			expectKept: true,
+		},
+		{
+			// The aux lookup errors and the input cannot pay its
+			// own way, so it is correctly filtered.
+			name:       "aux error drops below-min-fee input",
+			ownBudget:  minFee - shortfall,
+			auxResult:  fn.Err[btcutil.Amount](auxErr),
+			expectKept: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			estimator := &chainfee.MockEstimator{}
+			defer estimator.AssertExpectations(t)
+			estimator.On("RelayFeePerKW").Return(minFeeRate).Once()
+
+			wt := &input.MockWitnessType{}
+			defer wt.AssertExpectations(t)
+			wt.On("SizeUpperBound").Return(wu, true, nil).Once()
+
+			mockInput := &input.MockInput{}
+			defer mockInput.AssertExpectations(t)
+			op := wire.OutPoint{Hash: chainhash.Hash{1}}
+			mockInput.On("WitnessType").Return(wt)
+			mockInput.On("OutPoint").Return(op)
+
+			// Stub RequiredTxOut unconditionally so a regression
+			// that lets the dropped case fall through to the dust
+			// check surfaces as a clean assertion failure rather
+			// than an unstubbed-mock panic. `Maybe()` is needed
+			// because the dropped case shouldn't actually reach
+			// this call.
+			mockInput.On("RequiredTxOut").Return(nil).Maybe()
+
+			mockAux := &MockAuxSweeper{}
+			defer mockAux.AssertExpectations(t)
+			mockAux.On("ExtraBudgetForInputs").Return(tc.auxResult)
+
+			inputs := InputsMap{
+				op: &SweeperInput{
+					Input:  mockInput,
+					params: Params{Budget: tc.ownBudget},
+				},
+			}
+
+			b := NewBudgetAggregator(
+				estimator, 0,
+				fn.Some[AuxSweeper](mockAux),
+			)
+			result := b.filterInputs(inputs)
+
+			if tc.expectKept {
+				require.Contains(t, result, op)
+			} else {
+				require.NotContains(t, result, op)
+			}
+		})
+	}
 }
 
 // TestBudgetAggregatorSortInputs checks that inputs are sorted by based on
@@ -370,7 +476,6 @@ func TestBudgetAggregatorCreateInputSets(t *testing.T) {
 
 	// Iterate over the test cases.
 	for _, tc := range testCases {
-		tc := tc
 
 		t.Run(tc.name, func(t *testing.T) {
 			// Setup the mocks.
@@ -399,10 +504,10 @@ func TestBudgetInputSetClusterInputs(t *testing.T) {
 	wt := &input.MockWitnessType{}
 	defer wt.AssertExpectations(t)
 
-	// Mock the `SizeUpperBound` method to return the size 10 times since
-	// we are using ten inputs.
+	// Mock the `SizeUpperBound` method to return the size 11 times since
+	// we are using eleven inputs.
 	const wu lntypes.WeightUnit = 100
-	wt.On("SizeUpperBound").Return(wu, true, nil).Times(10)
+	wt.On("SizeUpperBound").Return(wu, true, nil).Times(11)
 
 	// Calculate the input size.
 	inpSize := lntypes.VByte(input.InputSize).ToWU() + wu
@@ -455,6 +560,25 @@ func TestBudgetInputSetClusterInputs(t *testing.T) {
 		params: Params{
 			Budget:         budgetHigh,
 			ExclusiveGroup: &exclusiveGroup,
+		},
+		DeadlineHeight: deadline1,
+	}
+
+	// Add an input whose own policy disables batching. It has the same
+	// deadline as ordinary inputs, but must still get its own input set.
+	inpNoBatch := &input.MockInput{}
+	defer inpNoBatch.AssertExpectations(t)
+
+	opNoBatch := wire.OutPoint{Hash: chainhash.Hash{6, 7, 8, 9, 10}}
+	inpNoBatch.On("OutPoint").Return(opNoBatch).Maybe()
+	inpNoBatch.On("WitnessType").Return(wt)
+	inpNoBatch.On("RequiredTxOut").Return(nil)
+
+	inputs[opNoBatch] = &SweeperInput{
+		Input: inpNoBatch,
+		params: Params{
+			Budget:       budgetHigh,
+			NoInputBatch: true,
 		},
 		DeadlineHeight: deadline1,
 	}
@@ -547,31 +671,180 @@ func TestBudgetInputSetClusterInputs(t *testing.T) {
 	// Call the method under test.
 	result := b.ClusterInputs(inputs)
 
-	// We expect four input sets to be returned, one for each deadline and
-	// extra one for the exclusive input.
-	require.Len(t, result, 4)
+	// We expect five input sets: one for each deadline, one for the
+	// exclusive input and one for the non-batchable input.
+	require.Len(t, result, 5)
 
-	// The last set should be the exclusive input that has only one input.
-	setExclusive := result[3]
-	require.Len(t, setExclusive.Inputs(), 1)
-
-	// Check the each of rest has exactly two inputs.
+	// Check the ordinary deadline groups and the two grouping-policy
+	// singletons without relying on their position in deadline order.
 	deadlines := make(map[int32]struct{})
-	for _, set := range result[:3] {
-		// We expect two inputs in each set.
-		require.Len(t, set.Inputs(), 2)
+	separateOutpoints := make(map[wire.OutPoint]struct{})
+	for _, set := range result {
+		switch len(set.Inputs()) {
+		case 1:
+			separateOutpoints[set.Inputs()[0].OutPoint()] =
+				struct{}{}
 
-		// We expect each set to have the expected budget.
-		require.Equal(t, budgetHigh*2, set.Budget())
+		case 2:
+			require.Equal(t, budgetHigh*2, set.Budget())
+			deadlines[set.DeadlineHeight()] = struct{}{}
 
-		// Save the deadlines.
-		deadlines[set.DeadlineHeight()] = struct{}{}
+		default:
+			require.FailNowf(t, "unexpected test result",
+				"unexpected input set size: %d",
+				len(set.Inputs()),
+			)
+		}
 	}
 
 	// We expect to see all three deadlines.
 	require.Contains(t, deadlines, defaultDeadline)
 	require.Contains(t, deadlines, deadline1)
 	require.Contains(t, deadlines, deadline2)
+
+	require.Contains(t, separateOutpoints, opExclusive)
+	require.Contains(t, separateOutpoints, opNoBatch)
+}
+
+// TestBudgetAggregatorOrdersScarceWalletSets checks that set construction
+// origin does not override deadline, Immediate, and budget precedence when the
+// sweeper reserves wallet inputs, while isolated outgoing Stage 1 timeouts
+// yield to healthy sets.
+func TestBudgetAggregatorOrdersScarceWalletSets(t *testing.T) {
+	t.Parallel()
+
+	// Arrange healthy earlier/later deadline sets (including non-timeout
+	// NoInputBatch) alongside an urgent isolated Stage 1 timeout.
+	const (
+		minFeeRate = chainfee.SatPerKWeight(1_000)
+		witnessWU  = lntypes.WeightUnit(100)
+	)
+	deadline := testHeight + 2
+
+	estimator := &chainfee.MockEstimator{}
+	defer estimator.AssertExpectations(t)
+	estimator.On("RelayFeePerKW").Return(minFeeRate).Once()
+
+	witness := &input.MockWitnessType{}
+	defer witness.AssertExpectations(t)
+	witness.On("SizeUpperBound").Return(
+		witnessWU, true, nil,
+	).Maybe()
+	witness.On("String").Return("ordering witness").Maybe()
+
+	makeInput := func(tag byte, wt input.WitnessType,
+		requiredOutput *wire.TxOut, lockTime uint32,
+		lockTimeRequired bool) (wire.OutPoint, *input.MockInput) {
+
+		op := wire.OutPoint{Hash: chainhash.Hash{tag}}
+		inp := &input.MockInput{}
+		t.Cleanup(func() { inp.AssertExpectations(t) })
+		inp.On("OutPoint").Return(op).Maybe()
+		inp.On("WitnessType").Return(wt).Maybe()
+		inp.On("RequiredTxOut").Return(requiredOutput).Maybe()
+		inp.On("RequiredLockTime").Return(
+			lockTime, lockTimeRequired,
+		).Maybe()
+
+		return op, inp
+	}
+
+	ordinaryOp, ordinary := makeInput(1, witness, nil, 10, true)
+	successOp, success := makeInput(2, witness, &wire.TxOut{
+		Value:    400_000,
+		PkScript: bytes.Repeat([]byte{0}, input.P2WSHSize),
+	}, 0, true)
+	noBatchOp, noBatch := makeInput(
+		3, input.HtlcAcceptedSuccessSecondLevel, nil, 0, false,
+	)
+	laterHealthyOp, laterHealthy := makeInput(4, witness, nil, 20, true)
+	isolatedTimeoutOp, isolatedTimeout := makeInput(
+		5, input.HtlcOfferedRemoteTimeout, nil, 5, true,
+	)
+	batchableTimeoutOp, batchableTimeout := makeInput(
+		6, input.HtlcOfferedRemoteTimeout, nil, 15, true,
+	)
+	isolatedTaprootOp, isolatedTaproot := makeInput(
+		7, input.TaprootHtlcLocalOfferedTimeout, nil, 6, true,
+	)
+
+	inputs := InputsMap{
+		ordinaryOp: {
+			Input: ordinary,
+			params: Params{
+				Budget: 4_000,
+			},
+			DeadlineHeight: deadline,
+		},
+		successOp: {
+			Input: success,
+			params: Params{
+				Budget:         1_000,
+				Immediate:      true,
+				DeadlineHeight: fn.Some(deadline),
+			},
+			DeadlineHeight: deadline,
+		},
+		noBatchOp: {
+			Input: noBatch,
+			params: Params{
+				Budget:       2_000,
+				NoInputBatch: true,
+			},
+			DeadlineHeight: deadline,
+		},
+		batchableTimeoutOp: {
+			Input: batchableTimeout,
+			params: Params{
+				Budget: 600,
+			},
+			DeadlineHeight: testHeight + 3,
+		},
+		laterHealthyOp: {
+			Input: laterHealthy,
+			params: Params{
+				Budget: 500,
+			},
+			DeadlineHeight: testHeight + 5,
+		},
+		isolatedTimeoutOp: {
+			Input: isolatedTimeout,
+			params: Params{
+				Budget:       9_000,
+				Immediate:    true,
+				NoInputBatch: true,
+			},
+			DeadlineHeight: testHeight + 1,
+		},
+		isolatedTaprootOp: {
+			Input: isolatedTaproot,
+			params: Params{
+				Budget:       8_000,
+				Immediate:    true,
+				NoInputBatch: true,
+			},
+			DeadlineHeight: testHeight + 1,
+		},
+	}
+
+	// Act by clustering the pending inputs.
+	aggregator := NewBudgetAggregator(
+		estimator, DefaultMaxInputsPerTx, fn.None[AuxSweeper](),
+	)
+	sets := aggregator.ClusterInputs(inputs)
+
+	// Assert healthy sets preserve deadline/immediate/budget ordering,
+	// non-timeout NoInputBatch and batchable outgoing timeouts stay in
+	// the healthy tier, and isolated outgoing Stage 1 timeouts (both
+	// remote and taproot local) sort last despite earlier deadlines.
+	require.Len(t, sets, 7)
+	require.Equal(t, successOp, sets[0].Inputs()[0].OutPoint())
+	require.Equal(t, ordinaryOp, sets[1].Inputs()[0].OutPoint())
+	require.Equal(t, noBatchOp, sets[2].Inputs()[0].OutPoint())
+	require.Equal(t, batchableTimeoutOp, sets[3].Inputs()[0].OutPoint())
+	require.Equal(t, laterHealthyOp, sets[4].Inputs()[0].OutPoint())
+	require.Equal(t, isolatedTimeoutOp, sets[5].Inputs()[0].OutPoint())
+	require.Equal(t, isolatedTaprootOp, sets[6].Inputs()[0].OutPoint())
 }
 
 // TestSplitOnLocktime asserts `splitOnLocktime` works as expected.
