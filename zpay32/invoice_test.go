@@ -11,11 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/address/v2/bech32"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/lnwire"
@@ -66,12 +67,28 @@ var (
 	testExpiry0  = time.Duration(0) * time.Second
 	testExpiry60 = time.Duration(60) * time.Second
 
-	testAddrTestnet, _       = btcutil.DecodeAddress("mk2QpYatsKicvFVuTAQLBryyccRXMUaGHP", &chaincfg.TestNet3Params)
-	testRustyAddr, _         = btcutil.DecodeAddress("1RustyRX2oai4EYYDpQGWvEL62BBGqN9T", &chaincfg.MainNetParams)
-	testAddrMainnetP2SH, _   = btcutil.DecodeAddress("3EktnHQD7RiAE6uzMj2ZifT9YgRrkSgzQX", &chaincfg.MainNetParams)
-	testAddrMainnetP2WPKH, _ = btcutil.DecodeAddress("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", &chaincfg.MainNetParams)
-	testAddrMainnetP2WSH, _  = btcutil.DecodeAddress("bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3", &chaincfg.MainNetParams)
-	testAddrMainnetP2TR, _   = btcutil.DecodeAddress("bc1pptdvg0d2nj99568"+
+	testAddrTestnet, _ = address.DecodeAddress(
+		"mk2QpYatsKicvFVuTAQLBryyccRXMUaGHP",
+		&chaincfg.TestNet3Params,
+	)
+	testRustyAddr, _ = address.DecodeAddress(
+		"1RustyRX2oai4EYYDpQGWvEL62BBGqN9T",
+		&chaincfg.MainNetParams,
+	)
+	testAddrMainnetP2SH, _ = address.DecodeAddress(
+		"3EktnHQD7RiAE6uzMj2ZifT9YgRrkSgzQX",
+		&chaincfg.MainNetParams,
+	)
+	testAddrMainnetP2WPKH, _ = address.DecodeAddress(
+		"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+		&chaincfg.MainNetParams,
+	)
+	testAddrMainnetP2WSH, _ = address.DecodeAddress(
+		"bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0"+
+			"gdcccefvpysxf3qccfmv3",
+		&chaincfg.MainNetParams,
+	)
+	testAddrMainnetP2TR, _ = address.DecodeAddress("bc1pptdvg0d2nj99568"+
 		"qn6ssdy4cygnwuxgw2ukmnwgwz7jpqjz2kszse2s3lm",
 		&chaincfg.MainNetParams)
 
@@ -926,7 +943,6 @@ func TestDecodeEncode(t *testing.T) {
 	}
 
 	for i, test := range tests {
-		test := test
 
 		t.Run(fmt.Sprintf("%d", i), func(t *testing.T) {
 			t.Parallel()
@@ -1010,6 +1026,41 @@ func TestDecodeDuplicatePaymentHashes(t *testing.T) {
 			require.ErrorIs(t, err, ErrDuplicatePaymentHash)
 		})
 	}
+}
+
+// TestDecodeHighSWithDestination checks that Decode rejects a high-S
+// signature when the invoice carries an explicit `n` field, and accepts the
+// low-S form of the same signature. The two invoices differ only in the
+// signature, so the rejection can only come from the low-S check.
+func TestDecodeHighSWithDestination(t *testing.T) {
+	t.Parallel()
+
+	highS := "lnbc25m1p70xwfzpp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyq" +
+		"cyq5rqwzqfqypqdpl2pkx2ctnv5sxxmmwwd5kgetjypeh2ursdae8g6t" +
+		"wvus8g6rfwvs8qun0dfjkxaqnp4q0n326hr8v9zprg8gsvezcch06gfa" +
+		"qqhde2aj730yg0durunfhv66sp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3z" +
+		"yg3zyg3zyg3zyg3zyg3zygs9qrsgq4dnj26gykrcyg6rw2pyk7sshrg8" +
+		"890l9q0vxvvnq7c6q7n7fhn4uhw89rghjljt2a4q0he7ka3cefq84r79" +
+		"w4n2cthhrhtyzqtc99qcpl325ac"
+	lowS := "lnbc25m1p70xwfzpp5qqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqqqsyq" +
+		"cyq5rqwzqfqypqdpl2pkx2ctnv5sxxmmwwd5kgetjypeh2ursdae8g6t" +
+		"wvus8g6rfwvs8qun0dfjkxaqnp4q0n326hr8v9zprg8gsvezcch06gfa" +
+		"qqhde2aj730yg0durunfhv66sp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3z" +
+		"yg3zyg3zyg3zyg3zyg3zygs9qrsgq4dnj26gykrcyg6rw2pyk7sshrg8" +
+		"890l9q0vxvvnq7c6q7n7fhn4ng3c6uhgdqd54z2lsgxpfzw8x5wdeh4d" +
+		"ug768mhgedvs2e4z7a0sq6zvx67"
+
+	_, err := Decode(highS, &chaincfg.MainNetParams)
+	require.ErrorIs(t, err, ErrHighSSignature)
+
+	invoice, err := Decode(lowS, &chaincfg.MainNetParams)
+	require.NoError(t, err)
+	require.True(t, invoice.PaymentAddr.IsSome())
+	require.Equal(
+		t, "03e7156ae33b0a208d0744199163177e909e80176e55d97a2f22"+
+			"1ede0f934dd9ad",
+		hex.EncodeToString(invoice.Destination.SerializeCompressed()),
+	)
 }
 
 // TestNewInvoice tests that providing the optional arguments to the NewInvoice
@@ -1114,7 +1165,6 @@ func TestNewInvoice(t *testing.T) {
 	}
 
 	for i, test := range tests {
-		test := test
 
 		t.Run(fmt.Sprintf("%d", i), func(t *testing.T) {
 			t.Parallel()
@@ -1130,6 +1180,78 @@ func TestNewInvoice(t *testing.T) {
 			require.NoError(t, err)
 
 			require.Equal(t, test.encodedInvoice, encoded)
+		})
+	}
+}
+
+// invoiceDescriptionTextCases covers the BOLT 1 Unicode rules shared by
+// invoice description parsing, construction and encoding.
+func invoiceDescriptionTextCases() []struct {
+	name  string
+	text  string
+	valid bool
+} {
+
+	return []struct {
+		name  string
+		text  string
+		valid bool
+	}{
+		{name: "Cc control", text: "coffee\t"},
+		{name: "Cf format", text: "coffee\u200b"},
+		{name: "Co private use", text: "coffee\ue000"},
+		{name: "Zl line separator", text: "coffee\u2028"},
+		{name: "Zp paragraph separator", text: "coffee\u2029"},
+		{name: "NUL", text: "coffee\x00"},
+		{name: "malformed UTF-8", text: "coffee\xff"},
+		{name: "Japanese", text: "ナンセンス 1杯", valid: true},
+		{name: "emoji", text: "coffee \U0001f369", valid: true},
+		{name: "combining mark", text: "cafe\u0301", valid: true},
+		{name: "Cn unassigned", text: "coffee \u0378", valid: true},
+	}
+}
+
+// TestInvoiceDescriptionBoltText verifies that local invoice construction and
+// direct encoding reject the same invalid descriptions as the decoder.
+func TestInvoiceDescriptionBoltText(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range invoiceDescriptionTextCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			invoice, err := NewInvoice(
+				&chaincfg.MainNetParams, testPaymentHash,
+				time.Unix(1496314658, 0), Description(tc.text),
+			)
+			if tc.valid && tc.name != "Cn unassigned" {
+				require.NoError(t, err)
+				_, err = invoice.Encode(testMessageSigner)
+				require.NoError(t, err)
+
+				return
+			}
+
+			expectedErr := "disallowed Unicode character"
+			if tc.name == "malformed UTF-8" {
+				expectedErr = "description is not valid UTF-8"
+			}
+			require.ErrorContains(t, err, expectedErr)
+
+			// A directly built invoice takes the same validation
+			// path in Encode and must not be sanitized into a
+			// different string.
+			invoice = &Invoice{
+				Net:         &chaincfg.MainNetParams,
+				PaymentHash: &testPaymentHash,
+				Timestamp:   time.Unix(1496314658, 0),
+				Description: &tc.text,
+				Features: lnwire.NewFeatureVector(
+					nil, lnwire.Features,
+				),
+			}
+			_, err = invoice.Encode(testMessageSigner)
+			require.ErrorContains(t, err, expectedErr)
 		})
 	}
 }
@@ -1216,6 +1338,101 @@ func TestInvoiceChecksumMalleability(t *testing.T) {
 	}
 }
 
+// TestDecodeRejectsAmbiguousSignatureBoundary verifies that an invoice cannot
+// move an amount suffix across the HRP/data boundary while retaining the same
+// signed bytes and a second valid interpretation.
+func TestDecodeRejectsAmbiguousSignatureBoundary(t *testing.T) {
+	t.Parallel()
+
+	const amount = lnwire.MilliSatoshi(150_000)
+
+	// The first two timestamp groups encode five. After moving the
+	// five-byte
+	// amount suffix into the data, that value becomes the length of an
+	// unknown field and skips the remaining five timestamp groups.
+	timestamp := time.Unix(5<<25, 0)
+	invoice, err := NewInvoice(
+		&chaincfg.MainNetParams, testPaymentHash, timestamp,
+		Amount(amount), Description("boundary test"),
+	)
+	require.NoError(t, err)
+
+	encoded, err := invoice.encode(testMessageSigner)
+	require.NoError(t, err)
+
+	hrp, data, err := decodeBech32(encoded)
+	require.NoError(t, err)
+	require.Equal(t, "lnbc1500n", hrp)
+
+	shiftedGroups, err := bech32.ConvertBits(
+		[]byte("1500n"), 8, 5, true,
+	)
+	require.NoError(t, err)
+
+	shiftedData := make([]byte, 0, len(shiftedGroups)+len(data))
+	shiftedData = append(shiftedData, shiftedGroups...)
+	shiftedData = append(shiftedData, data...)
+	shifted, err := bech32.Encode("lnbc", shiftedData)
+	require.NoError(t, err)
+
+	// Without the boundary check, both readings have the same valid
+	// signature, payment hash, and recovered destination.
+	decoded, err := Decode(
+		shifted, &chaincfg.MainNetParams, withSkipBoundaryCheck(),
+	)
+	require.NoError(t, err)
+	require.Nil(t, decoded.MilliSat)
+	require.Equal(t, &testPaymentHash, decoded.PaymentHash)
+	require.True(t, decoded.Destination.IsEqual(testPubKey))
+
+	_, err = Decode(shifted, &chaincfg.MainNetParams)
+	require.ErrorIs(t, err, errAmbiguousSignatureBoundary)
+
+	_, err = Decode(encoded, &chaincfg.MainNetParams)
+	require.ErrorIs(t, err, errAmbiguousSignatureBoundary)
+
+	_, err = invoice.Encode(testMessageSigner)
+	require.ErrorIs(t, err, errAmbiguousSignatureBoundary)
+}
+
+// TestBase32DataRepresentations verifies that every possible group count is
+// considered and that each returned representation reproduces the exact byte
+// stream.
+func TestBase32DataRepresentations(t *testing.T) {
+	t.Parallel()
+
+	for numGroups := 1; numGroups <= 64; numGroups++ {
+		groups := make([]byte, numGroups)
+		for i := range groups {
+			groups[i] = byte((i*7 + numGroups) % 32)
+		}
+
+		data, err := bech32.ConvertBits(groups, 5, 8, true)
+		require.NoError(t, err)
+
+		representations, err := base32DataRepresentations(data)
+		require.NoError(t, err)
+		require.LessOrEqual(t, len(representations), 2)
+
+		var found bool
+		for _, representation := range representations {
+			decoded, err := bech32.ConvertBits(
+				representation, 5, 8, true,
+			)
+			require.NoError(t, err)
+			require.Equal(t, data, decoded)
+
+			if bytes.Equal(groups, representation) {
+				found = true
+			}
+		}
+
+		require.Truef(
+			t, found, "missing %d-group representation", numGroups,
+		)
+	}
+}
+
 func comparePubkeys(a, b *btcec.PublicKey) bool {
 	if a == b {
 		return true
@@ -1277,4 +1494,41 @@ func compareRouteHints(a, b []HopHint) error {
 	}
 
 	return nil
+}
+
+// TestCandidateValidAmountMatchesDecodeAmount verifies that the amount check
+// used by the signature boundary search accepts every amount that the amount
+// parse in Decode accepts. A reading that Decode would accept must be tried as
+// an alternate reading, including zero-padded amounts that lnd would not write.
+func TestCandidateValidAmountMatchesDecodeAmount(t *testing.T) {
+	t.Parallel()
+
+	accepted := []string{
+		"", "1", "0", "01500n", "0001", "12m", "12u", "12n", "10p",
+		"1500n", "21m",
+	}
+	for _, amount := range accepted {
+		require.True(t, candidateValidAmount(amount),
+			"amount %q should be a candidate", amount)
+
+		if amount == "" {
+			continue
+		}
+
+		_, err := decodeAmount(amount)
+		require.NoError(t, err, "amount %q", amount)
+	}
+
+	rejected := []string{"1x", "abc", "x", "1 x", "1.5", "12p"}
+	for _, amount := range rejected {
+		_, err := decodeAmount(amount)
+		require.Error(t, err, "amount %q", amount)
+
+		require.False(t, candidateValidAmount(amount),
+			"amount %q does not decode but is a candidate", amount)
+	}
+
+	// An amount longer than any lnd writer produces is not tried, even
+	// though the amount parse accepts it.
+	require.False(t, candidateValidAmount("0000000000000000000001"))
 }

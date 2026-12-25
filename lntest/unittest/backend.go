@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/btcsuite/btcd/rpcclient"
 	"github.com/btcsuite/btcwallet/chain"
@@ -81,10 +81,12 @@ func NewMiner(t *testing.T, netParams *chaincfg.Params, extraArgs []string,
 // backend node should maintain a transaction index. The rpcpolling boolean
 // can be set to determine whether bitcoind's RPC polling interface should be
 // used for block and tx notifications or if its ZMQ interface should be used.
-// A connection to the newly spawned bitcoind node is returned once the bitcoind
-// is synced to the miner's best height.
+// A connection to the newly spawned bitcoind node and an isolated copy of the
+// chain parameters carrying its P2P port are returned once bitcoind is synced
+// to the miner's best height.
 func NewBitcoindBackend(t *testing.T, netParams *chaincfg.Params,
-	miner *rpctest.Harness, txindex, rpcpolling bool) *chain.BitcoindConn {
+	miner *rpctest.Harness, txindex, rpcpolling bool) (*chain.BitcoindConn,
+	*chaincfg.Params) {
 
 	t.Helper()
 
@@ -97,10 +99,11 @@ func NewBitcoindBackend(t *testing.T, netParams *chaincfg.Params,
 	zmqBlockHost := fmt.Sprintf("tcp://127.0.0.1:%d", zmqBlockPort)
 	zmqTxHost := fmt.Sprintf("tcp://127.0.0.1:%d", zmqTxPort)
 
-	// TODO(yy): Make this configurable via `chain.BitcoindConfig` and
-	// replace the default P2P port when set.
+	// Copy the caller's chain parameters before setting DefaultPort so
+	// concurrent tests sharing unittest.NetParams do not race on it.
 	p2pPort := port.NextAvailablePort()
-	netParams.DefaultPort = fmt.Sprintf("%d", p2pPort)
+	netParamsCopy := *netParams
+	netParamsCopy.DefaultPort = fmt.Sprintf("%d", p2pPort)
 
 	args := []string{
 		"-datadir=" + tempBitcoindDir,
@@ -144,12 +147,9 @@ func NewBitcoindBackend(t *testing.T, netParams *chaincfg.Params,
 		require.NoError(t, err)
 	})
 
-	// Wait for the bitcoind instance to start up.
-	time.Sleep(time.Second)
-
 	host := fmt.Sprintf("127.0.0.1:%d", rpcPort)
 	cfg := &chain.BitcoindConfig{
-		ChainParams: netParams,
+		ChainParams: &netParamsCopy,
 		Host:        host,
 		User:        "weks",
 		Pass:        "weks",
@@ -172,22 +172,6 @@ func NewBitcoindBackend(t *testing.T, netParams *chaincfg.Params,
 		}
 	}
 
-	var conn *chain.BitcoindConn
-	err = wait.NoError(func() error {
-		var err error
-		conn, err = chain.NewBitcoindConn(cfg)
-		if err != nil {
-			return err
-		}
-
-		return conn.Start()
-	}, 10*time.Second)
-	if err != nil {
-		t.Fatalf("unable to establish connection to bitcoind at %v: "+
-			"%v", tempBitcoindDir, err)
-	}
-	t.Cleanup(conn.Stop)
-
 	// Assert that the connection with the miner is made.
 	//
 	// Create a new RPC client.
@@ -203,6 +187,13 @@ func NewBitcoindBackend(t *testing.T, netParams *chaincfg.Params,
 
 	rpcClient, err := rpcclient.New(&rpcCfg, nil)
 	require.NoError(t, err, "failed to create RPC client")
+
+	// Wait for the bitcoind RPC server to accept requests before using it.
+	err = wait.NoError(func() error {
+		_, err := rpcClient.GetBlockChainInfo()
+		return err
+	}, 10*time.Second)
+	require.NoError(t, err, "unable to reach bitcoind RPC")
 
 	// Connect to the miner node.
 	err = rpcClient.AddNode(miner.P2PAddress(), rpcclient.ANAdd)
@@ -233,7 +224,28 @@ func NewBitcoindBackend(t *testing.T, netParams *chaincfg.Params,
 	// Tear down the rpc client.
 	rpcClient.Shutdown()
 
-	return conn
+	// Only now connect to bitcoind. In RPC polling mode the chain
+	// connection starts polling from bitcoind's height at the time it is
+	// started. Starting it before bitcoind has synced would make it replay
+	// every historical block, including the tip, to any client that
+	// registers while it is still catching up.
+	var conn *chain.BitcoindConn
+	err = wait.NoError(func() error {
+		var err error
+		conn, err = chain.NewBitcoindConn(cfg)
+		if err != nil {
+			return err
+		}
+
+		return conn.Start()
+	}, 10*time.Second)
+	if err != nil {
+		t.Fatalf("unable to establish connection to bitcoind at %v: "+
+			"%v", tempBitcoindDir, err)
+	}
+	t.Cleanup(conn.Stop)
+
+	return conn, &netParamsCopy
 }
 
 // syncBitcoindWithMiner waits until the bitcoind node is synced with the miner.

@@ -1,21 +1,23 @@
 package lnwallet
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/btcsuite/btcd/btcjson"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/btcutil/hdkeychain"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	base "github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wallet/txauthor"
@@ -31,15 +33,19 @@ const (
 	// DefaultAccountName is the name for the default account used to manage
 	// on-chain funds within the wallet.
 	DefaultAccountName = "default"
+
+	// DefaultWalletName is the durable wallet name used by lnd for its
+	// managed btcwallet instance.
+	DefaultWalletName = "default"
 )
 
 // AddressType is an enum-like type which denotes the possible address types
 // WalletController supports.
 type AddressType uint8
 
-// AccountAddressMap maps the account properties to an array of
-// address properties.
-type AccountAddressMap map[*waddrmgr.AccountProperties][]AddressProperty
+// AccountAddressMap maps the account metadata to an array of address
+// properties.
+type AccountAddressMap map[*base.AccountInfo][]AddressProperty
 
 const (
 	// UnknownAddressType represents an output with an unknown or non-standard
@@ -136,7 +142,7 @@ type Utxo struct {
 // OutputDetail contains additional information on a destination address.
 type OutputDetail struct {
 	OutputType   txscript.ScriptClass
-	Addresses    []btcutil.Address
+	Addresses    []address.Address
 	PkScript     []byte
 	OutputIndex  int
 	Value        btcutil.Amount
@@ -274,11 +280,10 @@ type WalletController interface {
 	// pkScript and constructs the derivation info and returns it.
 	FetchDerivationInfo(pkScript []byte) (*psbt.Bip32Derivation, error)
 
-	// ScriptForOutput returns the address, witness program and redeem
-	// script for a given UTXO. An error is returned if the UTXO does not
-	// belong to our wallet or it is not a managed pubKey address.
-	ScriptForOutput(output *wire.TxOut) (waddrmgr.ManagedPubKeyAddress,
-		[]byte, []byte, error)
+	// ScriptForOutput returns the wallet metadata and spending scripts for
+	// a given UTXO. An error is returned if the UTXO does not belong to our
+	// wallet or it is not a managed pubKey address.
+	ScriptForOutput(output *wire.TxOut) (*base.OutputScriptInfo, error)
 
 	// ConfirmedBalance returns the sum of all the wallet's unspent outputs
 	// that have at least confs confirmations. If confs is set to zero,
@@ -301,30 +306,30 @@ type WalletController interface {
 	// p2wsh, etc. The account parameter must be non-empty as it determines
 	// which account the address should be generated from.
 	NewAddress(addrType AddressType, change bool,
-		account string) (btcutil.Address, error)
+		account string) (address.Address, error)
 
-	// LastUnusedAddress returns the last *unused* address known by the
-	// wallet. An address is unused if it hasn't received any payments.
-	// This can be useful in UIs in order to continually show the
-	// "freshest" address without having to worry about "address inflation"
-	// caused by continual refreshing. Similar to NewAddress it can derive
-	// a specified address type. By default, this is a non-change address.
-	// The account parameter must be non-empty as it determines which
-	// account the address should be generated from.
+	// LastUnusedAddress returns the oldest *unused* external address known
+	// by the wallet, allocating a new external address only when every
+	// previously derived external address has received a payment. An
+	// address is unused if it hasn't received any payments. This can be
+	// useful in UIs in order to avoid "address inflation" caused by
+	// continual refreshing. Similar to NewAddress it derives an address of
+	// the specified address type. The account parameter must be non-empty
+	// as it determines which account the address is retrieved from.
 	LastUnusedAddress(addrType AddressType,
-		account string) (btcutil.Address, error)
+		account string) (address.Address, error)
 
 	// IsOurAddress checks if the passed address belongs to this wallet
-	IsOurAddress(a btcutil.Address) bool
+	IsOurAddress(a address.Address) bool
 
 	// AddressInfo returns the information about an address, if it's known
 	// to this wallet.
-	AddressInfo(a btcutil.Address) (waddrmgr.ManagedAddress, error)
+	AddressInfo(a address.Address) (*base.AddressInfo, error)
 
 	// ListAccounts retrieves all accounts belonging to the wallet by
 	// default. A name and key scope filter can be provided to filter
 	// through all of the wallet accounts and return only those matching.
-	ListAccounts(string, *waddrmgr.KeyScope) ([]*waddrmgr.AccountProperties,
+	ListAccounts(string, *waddrmgr.KeyScope) ([]*base.AccountInfo,
 		error)
 
 	// RequiredReserve returns the minimum amount of satoshis that should be
@@ -356,7 +361,7 @@ type WalletController interface {
 	// NOTE: The wallet must be unlocked, as deriving the account key
 	// requires access to the master private key.
 	CreateAccount(keyScope waddrmgr.KeyScope,
-		name string) (*waddrmgr.AccountProperties, error)
+		name string) (*base.AccountInfo, error)
 
 	// ImportAccount imports an account backed by an account extended public
 	// key. The master key fingerprint denotes the fingerprint of the root
@@ -379,8 +384,8 @@ type WalletController interface {
 	// (nested pubkeys externally, witness pubkeys internally).
 	ImportAccount(name string, accountPubKey *hdkeychain.ExtendedKey,
 		masterKeyFingerprint uint32, addrType *waddrmgr.AddressType,
-		dryRun bool) (*waddrmgr.AccountProperties, []btcutil.Address,
-		[]btcutil.Address, error)
+		dryRun bool) (*base.AccountInfo, []address.Address,
+		[]address.Address, error)
 
 	// ImportPublicKey imports a single derived public key into the wallet.
 	// The address type can usually be inferred from the key's version, but
@@ -396,8 +401,8 @@ type WalletController interface {
 	// NOTE: Taproot keys imported through this RPC currently _cannot_ be
 	// used for funding PSBTs. Only tracking the balance and UTXOs is
 	// currently supported.
-	ImportTaprootScript(scope waddrmgr.KeyScope,
-		tapscript *waddrmgr.Tapscript) (waddrmgr.ManagedAddress, error)
+	ImportTaprootScript(
+		tapscript *waddrmgr.Tapscript) (*base.AddressInfo, error)
 
 	// SendOutputs funds, signs, and broadcasts a Bitcoin transaction paying
 	// out to the specified outputs. In the case the wallet has insufficient
@@ -447,14 +452,24 @@ type WalletController interface {
 		accountFilter string) ([]*Utxo, error)
 
 	// ListTransactionDetails returns a list of all transactions which are
-	// relevant to the wallet over [startHeight;endHeight]. If start height
-	// is greater than end height, the transactions will be retrieved in
-	// reverse order. To include unconfirmed transactions, endHeight should
-	// be set to the special value -1. This will return transactions from
-	// the tip of the chain until the start height (inclusive) and
-	// unconfirmed transactions. The account parameter serves as a filter to
-	// retrieve the transactions relevant to a specific account. When
-	// empty, transactions of all wallet accounts are returned.
+	// relevant to the wallet over [startHeight;endHeight]. To include
+	// unconfirmed transactions, endHeight should be set to the special
+	// value -1. This will return transactions from the tip of the chain
+	// until the start height (inclusive) and unconfirmed transactions.
+	// The account parameter serves as a filter to retrieve the
+	// transactions relevant to a specific account. When empty,
+	// transactions of all wallet accounts are returned.
+	//
+	// NOTE: The returned confirmed transactions are ordered from the
+	// oldest to the newest when startHeight is not greater than
+	// endHeight. If startHeight is greater than endHeight, the blocks are
+	// read in reverse and the confirmed transactions are ordered from the
+	// newest to the oldest instead. For this comparison the special value
+	// -1 counts as the chain tip rather than as a negative height, so
+	// startHeight=0 with endHeight=-1 reads the blocks forward, oldest
+	// first. Unconfirmed transactions always come last. Pagination
+	// (indexOffset/maxTransactions) is applied over this ordering. Any
+	// presentation ordering is left to the caller.
 	ListTransactionDetails(startHeight, endHeight int32,
 		accountFilter string, indexOffset uint32,
 		maxTransactions uint32) ([]*TransactionDetail, uint64, uint64,
@@ -546,7 +561,7 @@ type WalletController interface {
 		feeRate chainfee.SatPerKWeight, account string,
 		changeScope *waddrmgr.KeyScope,
 		strategy base.CoinSelectionStrategy,
-		allowUtxo func(wtxmgr.Credit) bool) (int32, error)
+		allowUtxo func(base.Utxo) bool) (int32, error)
 
 	// SignPsbt expects a partial transaction with all inputs and outputs
 	// fully declared and tries to sign all unsigned inputs that have all
@@ -597,14 +612,33 @@ type WalletController interface {
 	// known to the wallet, expressed in Unix epoch time
 	IsSynced() (bool, int64, error)
 
+	// WaitForSync waits until the wallet can follow the live chain tip.
+	// It returns an error if the wallet stops or ctx is canceled.
+	WaitForSync(ctx context.Context) error
+
+	// WaitForBlock blocks until the wallet's synced tip reaches
+	// (height, hash) or advances past height, or until ctx is canceled.
+	WaitForBlock(ctx context.Context, height int32,
+		hash chainhash.Hash) error
+
 	// GetRecoveryInfo returns a boolean indicating whether the wallet is
 	// started in recovery mode. It also returns a float64 indicating the
 	// recovery progress made so far.
 	GetRecoveryInfo() (bool, float64, error)
 
+	// Birthday returns the birthday of the wallet's master key, meaning the
+	// earliest time at which keys derived from that master key could have
+	// been used. Independently imported accounts can have older history and
+	// are not bounded by this timestamp.
+	Birthday() time.Time
+
 	// Start initializes the wallet, making any necessary connections,
 	// starting up required goroutines etc.
 	Start() error
+
+	// RequireSignal returns a channel which is sent over with no error,
+	// once the wallet is ready to be used.
+	ReadySignal(ctx context.Context) chan error
 
 	// Stop signals the wallet for shutdown. Shutdown may entail closing
 	// any active sockets, database handles, stopping goroutines, etc.
@@ -698,7 +732,7 @@ func InternalKeyForAddr(wallet WalletController, netParams *chaincfg.Params,
 	// If it's not a taproot address, we don't require to know the internal
 	// key in the first place. So we don't return an error here, but also no
 	// internal key.
-	_, isTaproot := addr.(*btcutil.AddressTaproot)
+	_, isTaproot := addr.(*address.AddressTaproot)
 	if !isTaproot {
 		return none, nil
 	}
@@ -711,9 +745,13 @@ func InternalKeyForAddr(wallet WalletController, netParams *chaincfg.Params,
 		// address. In this case there is no internal key associated
 		// with the address. Callers can use the .Option() method to get
 		// an option value.
+		// Check the legacy waddrmgr sentinel for KVDB.
+		// TODO(yy): remove it once kvdb is deprecated.
 		var managerErr waddrmgr.ManagerError
-		if errors.As(err, &managerErr) &&
-			managerErr.ErrorCode == waddrmgr.ErrAddressNotFound {
+		if errors.Is(err, base.ErrAddressNotFound) ||
+			(errors.As(err, &managerErr) &&
+				managerErr.ErrorCode ==
+					waddrmgr.ErrAddressNotFound) {
 
 			return none, nil
 		}
@@ -727,26 +765,25 @@ func InternalKeyForAddr(wallet WalletController, netParams *chaincfg.Params,
 		return none, nil
 	}
 
-	// Imported addresses do not provide private keys, so they do not
-	// implement waddrmgr.ManagedPubKeyAddress. See RPC ImportTapscript.
-	if walletAddr.Imported() {
+	// Imported addresses do not provide private keys, so they carry no
+	// wallet-derived internal key. See RPC ImportTapscript.
+	if walletAddr.Imported {
 		return none, nil
 	}
 
-	pubKeyAddr, ok := walletAddr.(waddrmgr.ManagedPubKeyAddress)
-	if !ok {
-		return none, fmt.Errorf("expected pubkey addr, got %T",
+	if walletAddr.PubKey == nil || walletAddr.Derivation == nil {
+		return none, fmt.Errorf("expected pubkey addr, got %+v",
 			walletAddr)
 	}
 
-	_, derivationPath, _ := pubKeyAddr.DerivationInfo()
-
 	return fn.Some[keychain.KeyDescriptor](keychain.KeyDescriptor{
 		KeyLocator: keychain.KeyLocator{
-			Family: keychain.KeyFamily(derivationPath.Account),
-			Index:  derivationPath.Index,
+			Family: keychain.KeyFamily(
+				walletAddr.Derivation.Account,
+			),
+			Index: walletAddr.Derivation.Index,
 		},
-		PubKey: pubKeyAddr.PubKey(),
+		PubKey: walletAddr.PubKey,
 	}), nil
 }
 
@@ -911,4 +948,42 @@ func FetchPKScriptWithQuit(chain BlockChainIO, chanID lnwire.ShortChannelID,
 	}
 
 	return output.PkScript, nil
+}
+
+// SelectDefaultWallet selects lnd's default wallet from mgr.Start's loaded
+// wallets by matching Info.Name against DefaultWalletName.
+func SelectDefaultWallet(ctx context.Context,
+	wallets []*base.Wallet) (*base.Wallet, error) {
+
+	if len(wallets) == 0 {
+		return nil, fmt.Errorf("wallet not found")
+	}
+
+	// TODO(yy): remove it once kvdb is deprecated.
+	var firstName string
+	for i, w := range wallets {
+		info, err := w.Info(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		// TODO(yy): remove it once kvdb is deprecated.
+		if i == 0 {
+			firstName = info.Name
+		}
+		if info.Name == DefaultWalletName {
+			return w, nil
+		}
+	}
+
+	// Reopened legacy KVDB wallets do not persist wallet names across
+	// restarts and report an empty Name when a single wallet is present.
+	//
+	// TODO(yy): remove this legacy empty-name fallback once KVDB is
+	// deprecated.
+	if len(wallets) == 1 && firstName == "" {
+		return wallets[0], nil
+	}
+
+	return nil, fmt.Errorf("default wallet %q not found", DefaultWalletName)
 }

@@ -1,6 +1,7 @@
 package invoices
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/lightningnetwork/lnd/feature"
+	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/record"
@@ -221,16 +223,28 @@ const (
 	// ContractOpen means the invoice has only been created.
 	ContractOpen ContractState = 0
 
-	// ContractSettled means the htlc is settled and the invoice has been
-	// paid.
+	// ContractSettled means an ordinary invoice collected every released
+	// payment HTLC. A later duplicate HTLC can still await its own final
+	// outcome while the parent stays settled.
 	ContractSettled ContractState = 1
 
-	// ContractCanceled means the invoice has been canceled.
+	// ContractCanceled means the invoice has been canceled. If a released
+	// HTLC failed, AmtPaid retains the funds collected from other HTLCs.
 	ContractCanceled ContractState = 2
 
 	// ContractAccepted means the HTLC has been accepted but not settled
 	// yet.
 	ContractAccepted ContractState = 3
+
+	// ContractPendingSettle means we decided to settle an ordinary invoice
+	// released the preimage, but at least one of its htlcs has not been
+	// irrevocably settled yet. Until then the payer can still recover an
+	// htlc on chain, so the invoice must not be reported as paid. The
+	// invoice cannot be manually canceled. Once every outcome is known,
+	// it moves to ContractSettled only if all released HTLCs settled, or
+	// ContractCanceled if any failed. AMP invoices retain their existing
+	// set-level settlement behavior and do not enter this state.
+	ContractPendingSettle ContractState = 4
 )
 
 // String returns a human readable identifier for the ContractState type.
@@ -247,6 +261,9 @@ func (c ContractState) String() string {
 
 	case ContractAccepted:
 		return "Accepted"
+
+	case ContractPendingSettle:
+		return "PendingSettle"
 	}
 
 	return "Unknown"
@@ -255,6 +272,12 @@ func (c ContractState) String() string {
 // IsFinal returns a boolean indicating whether an invoice state is final.
 func (c ContractState) IsFinal() bool {
 	return c == ContractSettled || c == ContractCanceled
+}
+
+// PreimageReleased returns true if we have decided to settle the invoice and
+// may have revealed its preimage, whether or not the htlcs are final yet.
+func (c ContractState) PreimageReleased() bool {
+	return c == ContractSettled || c == ContractPendingSettle
 }
 
 // ContractTerm is a companion struct to the Invoice struct. This struct houses
@@ -430,6 +453,45 @@ type Invoice struct {
 	// HodlInvoice indicates whether the invoice should be held in the
 	// Accepted state or be settled right away.
 	HodlInvoice bool
+
+	// IsBolt12 indicates whether this invoice was created via the
+	// BOLT 12 offer/invoice-request protocol.
+	IsBolt12 bool
+
+	// OfferID is the database primary key of the offer that spawned
+	// this invoice. It is None for BOLT 11 invoices and BOLT 12 invoices
+	// not tied to an offer. The caller sets it from the offer that the
+	// offer hash in Bolt12Envelope names. The store does not check this.
+	OfferID fn.Option[int64]
+
+	// Bolt12Envelope is the invoice envelope that the payment of a BOLT 12
+	// invoice carried. It is the authoritative source of the BOLT 12
+	// order data. The store writes it and refuses a BOLT 12 invoice
+	// without it. It is nil for BOLT 11.
+	Bolt12Envelope []byte
+
+	// OfferHash is the 32-byte SHA256 hash of the TLV-encoded offer. It
+	// is the external identifier in RPC responses. The store decodes it
+	// from Bolt12Envelope on read. It is nil for an invoice that answers
+	// no offer.
+	OfferHash []byte
+
+	// InvreqPayerID is the 33-byte compressed pubkey from the
+	// invreq_payer_id TLV (type 88) in the invoice request. The store
+	// decodes it from Bolt12Envelope on read. Nil for BOLT 11.
+	InvreqPayerID []byte
+
+	// InvreqQuantity is the number of items requested by the payer
+	// (invreq_quantity, TLV type 86). The store decodes it from
+	// Bolt12Envelope on read. Zero when the request has no
+	// invreq_quantity, and for BOLT 11.
+	InvreqQuantity uint64
+
+	// InvreqPayerNote is the invreq_payer_note of the invoice request
+	// (TLV type 89), cut to its first 64 bytes. The store decodes it from
+	// Bolt12Envelope on read. Nil when the request has no note, and for
+	// BOLT 11.
+	InvreqPayerNote []byte
 }
 
 // HTLCSet returns the set of HTLCs belonging to setID and in the provided
@@ -486,7 +548,10 @@ func (i *Invoice) HTLCSetCompliment(setID *[32]byte,
 func (i *Invoice) IsKeysend() bool {
 	// TODO(positiveblue): look for a more reliable way to tests if
 	// an invoice is keysend.
-	return len(i.PaymentRequest) == 0 && !i.IsAMP()
+	//
+	// A settled BOLT 12 invoice also has no payment request, because the
+	// signed lni1... string is not kept after it is sent to the payer.
+	return len(i.PaymentRequest) == 0 && !i.IsAMP() && !i.IsBolt12
 }
 
 // IsAMP returns true if the invoice is an AMP invoice.
@@ -520,9 +585,53 @@ const (
 	// sender.
 	HtlcStateCanceled
 
-	// HtlcStateSettled indicates the htlc is settled.
+	// HtlcStateSettled indicates the htlc is settled. For ordinary HTLCs
+	// its outcome is irrevocable; AMP retains release-time settlement.
 	HtlcStateSettled
+
+	// HtlcStatePendingSettle indicates that we released the preimage for
+	// an ordinary htlc, but its settlement is not irrevocable yet. It moves
+	// to HtlcStateSettled once the settle is locked in off chain or the
+	// htlc is swept on chain, and to HtlcStateFailed if the payer
+	// reclaims it on chain instead.
+	HtlcStatePendingSettle
+
+	// HtlcStateFailed indicates a final failure after an ordinary HTLC's
+	// preimage was released. Unlike an attempt canceled before release,
+	// this prevents a pending invoice from completing successfully.
+	HtlcStateFailed
 )
+
+// String identifies the HTLC state in logs, distinguishing preimage release
+// from final settlement while keeping unknown persisted values visible.
+func (h HtlcState) String() string {
+	switch h {
+	case HtlcStateAccepted:
+		return "Accepted"
+
+	case HtlcStateCanceled:
+		return "Canceled"
+
+	case HtlcStateSettled:
+		return "Settled"
+
+	case HtlcStatePendingSettle:
+		return "PendingSettle"
+
+	case HtlcStateFailed:
+		return "Failed"
+	}
+
+	return "Unknown"
+}
+
+// PreimageReleased returns true if we decided to settle the htlc and may have
+// revealed its preimage to our peer, whether or not the settle is final yet.
+// The preimage of such an htlc must stay available so that it can be claimed
+// on chain. A final failure no longer has an outstanding claim.
+func (h HtlcState) PreimageReleased() bool {
+	return h == HtlcStateSettled || h == HtlcStatePendingSettle
+}
 
 // InvoiceHTLC contains details about an htlc paying to this invoice.
 type InvoiceHTLC struct {
@@ -705,6 +814,10 @@ const (
 	// CancelInvoiceUpdate indicates that this update is trying to cancel
 	// an invoice.
 	CancelInvoiceUpdate
+
+	// FinalizeHTLCsUpdate records final outcomes of one or more ordinary
+	// htlcs in HtlcStatePendingSettle, without changing AMP settlement.
+	FinalizeHTLCsUpdate
 )
 
 // String returns a human readable string for the UpdateType.
@@ -721,6 +834,9 @@ func (u UpdateType) String() string {
 
 	case CancelInvoiceUpdate:
 		return "CancelInvoiceUpdate"
+
+	case FinalizeHTLCsUpdate:
+		return "FinalizeHTLCsUpdate"
 
 	default:
 		return fmt.Sprintf("unknown invoice update type: %d", u)
@@ -740,6 +856,11 @@ type InvoiceUpdateDesc struct {
 	// AddHtlcs describes the newly accepted htlcs that need to be added to
 	// the invoice.
 	AddHtlcs map[CircuitKey]*HtlcAcceptDesc
+
+	// FinalizeHtlcs maps ordinary htlcs in HtlcStatePendingSettle to their
+	// outcome: true if the htlc was irrevocably settled, false if the
+	// payer reclaimed it on chain.
+	FinalizeHtlcs map[CircuitKey]bool
 
 	// SetID is an optional set ID for AMP invoices that allows operations
 	// to be more efficient by ensuring we don't need to read out the
@@ -806,7 +927,9 @@ func ValidateInvoice(i *Invoice, paymentHash lntypes.Hash) error {
 		return errors.New("this invoice must have a preimage")
 	}
 
-	if len(i.Htlcs) > 0 {
+	// Only a BOLT 12 invoice gets its row when its HTLC set completes, so
+	// only such an invoice can have HTLCs when it is added.
+	if len(i.Htlcs) > 0 && !i.IsBolt12 {
 		return ErrInvoiceHasHtlcs
 	}
 
@@ -824,9 +947,12 @@ func (i *Invoice) requiresPreimage() bool {
 	return true
 }
 
-// IsPending returns true if the invoice is in ContractOpen state.
+// IsPending returns true if the invoice has not reached a final state yet,
+// meaning it is open, accepted or waiting for its settled htlcs to become
+// final.
 func (i *Invoice) IsPending() bool {
-	return i.State == ContractOpen || i.State == ContractAccepted
+	return i.State == ContractOpen || i.State == ContractAccepted ||
+		i.State == ContractPendingSettle
 }
 
 // copySlice allocates a new slice and copies the source into it.
@@ -853,6 +979,14 @@ func CopyInvoice(src *Invoice) (*Invoice, error) {
 		),
 		AMPState:    make(map[SetID]InvoiceStateAMP),
 		HodlInvoice: src.HodlInvoice,
+
+		IsBolt12:        src.IsBolt12,
+		OfferID:         src.OfferID,
+		Bolt12Envelope:  bytes.Clone(src.Bolt12Envelope),
+		OfferHash:       bytes.Clone(src.OfferHash),
+		InvreqPayerID:   bytes.Clone(src.InvreqPayerID),
+		InvreqQuantity:  src.InvreqQuantity,
+		InvreqPayerNote: bytes.Clone(src.InvreqPayerNote),
 	}
 
 	dest.Terms.Features = src.Terms.Features.Clone()

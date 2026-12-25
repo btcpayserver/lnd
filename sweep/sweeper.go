@@ -6,9 +6,10 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/btcsuite/btcwallet/chain"
 	"github.com/lightningnetwork/lnd/chainio"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/fn/v2"
@@ -44,10 +45,34 @@ var (
 
 // Params contains the parameters that control the sweeping process.
 type Params struct {
-	// ExclusiveGroup is an identifier that, if set, ensures this input is
-	// swept in a transaction by itself, and not batched with any other
-	// inputs.
+	// StrengthenOnly merges strictly higher budgets and earlier deadlines
+	// without adding a result listener or weakening existing settings.
+	StrengthenOnly bool
+
+	// ExclusiveGroup identifies mutually exclusive inputs. Each member is
+	// swept in a transaction by itself. Spending one member, or offering it
+	// to the sweeper again, excludes all other members from the sweeper.
+	// Use NoInputBatch when an independent input only needs transaction
+	// isolation.
 	ExclusiveGroup *uint64
+
+	// ParentConfirmed records caller-known parent confirmation. For an
+	// exclusive group, it excludes alternatives even if this input was
+	// previously removed and is now offered as new.
+	ParentConfirmed bool
+
+	// NoInputBatch prevents this input from being batched with other sweep
+	// inputs. Wallet inputs may still be added to fund the sweep. Unlike an
+	// exclusive group, this does not create a relationship with any other
+	// input, so spending it never excludes another input.
+	//
+	// Note: BudgetAggregator ranks single-input NoInputBatch Stage 1
+	// outgoing HTLC timeouts behind healthy sets when ordering scarce
+	// wallet funding, because the sweeper sets this flag on foreign
+	// mempool conflicts. Callers must not set NoInputBatch on unconflicted
+	// Stage 1 outgoing HTLC timeouts if they require normal deadline
+	// funding priority.
+	NoInputBatch bool
 
 	// DeadlineHeight specifies an absolute block height that this input
 	// should be confirmed by. This value is used by the fee bumper to
@@ -81,8 +106,9 @@ func (p Params) String() string {
 	}
 
 	return fmt.Sprintf("startingFeeRate=%v, immediate=%v, "+
-		"exclusive_group=%v, budget=%v, deadline=%v", p.StartingFeeRate,
-		p.Immediate, exclusiveGroup, p.Budget, deadline)
+		"exclusive_group=%v, no_input_batch=%v, budget=%v, "+
+		"deadline=%v", p.StartingFeeRate, p.Immediate, exclusiveGroup,
+		p.NoInputBatch, p.Budget, deadline)
 }
 
 // SweepState represents the current state of a pending input.
@@ -123,6 +149,7 @@ const (
 	// state won't be retried. This could happen,
 	// - when a pending input has too many failed publish attempts;
 	// - the input has been spent by another party;
+	// - a singleton mempool probe isolated an input-attributable failure;
 	// - unknown broadcast error is returned.
 	Fatal
 )
@@ -177,6 +204,17 @@ type SweeperInput struct {
 
 	// state tracks the current state of the input.
 	state SweepState
+
+	// refreshAfterPublish records parameters that changed after the current
+	// publication request was sent.
+	refreshAfterPublish bool
+
+	// refreshImmediately schedules that follow-up between blockbeats.
+	refreshImmediately bool
+
+	// manualUpdatePending protects a new fee preference from the result
+	// of a publication that used the previous one.
+	manualUpdatePending bool
 
 	// listeners is a list of channels over which the final outcome of the
 	// sweep needs to be broadcasted.
@@ -353,6 +391,10 @@ type UtxoSweeper struct {
 	// to sweep.
 	inputs InputsMap
 
+	// excludedWalletInputs contains wallet UTXOs diagnosed as invalid. They
+	// remain excluded from coin selection for the lifetime of the sweeper.
+	excludedWalletInputs fn.Set[wire.OutPoint]
+
 	currentOutputScript fn.Option[lnwallet.AddrWithKey]
 
 	relayFeeRate chainfee.SatPerKWeight
@@ -367,6 +409,30 @@ type UtxoSweeper struct {
 	// bumpRespChan is a channel that receives broadcast results from the
 	// TxPublisher.
 	bumpRespChan chan *bumpResp
+
+	// preSignedReqs delivers PublishPreSignedTx requests into the main
+	// event loop.
+	preSignedReqs chan *preSignedTxMessage
+
+	// preSignedAnchorResults delivers the final result of a pre-signed
+	// tx's anchor sweep back into the main event loop.
+	preSignedAnchorResults chan *preSignedAnchorResult
+
+	// preSignedSpends delivers confirmed spends of the inputs of
+	// pre-signed txs into the main event loop.
+	preSignedSpends chan *preSignedSpend
+
+	// preSigned tracks the pre-signed transactions whose lifecycle the
+	// sweeper currently owns, keyed by txid.
+	preSigned map[chainhash.Hash]*preSignedTxState
+
+	// inFlightAttempts tracks active publisher requests keyed by attemptID
+	// so foreign-conflict funder release skips still-live sweeps and queued
+	// wallet UTXOs stay reserved until initial publication completes.
+	inFlightAttempts map[uint64]*inFlightAttempt
+
+	// nextAttemptID assigns unique IDs to active publisher attempts.
+	nextAttemptID uint64
 }
 
 // Compile-time check for the chainio.Consumer interface.
@@ -443,17 +509,37 @@ type sweepInputMessage struct {
 	resultChan chan Result
 }
 
+// inFlightAttempt tracks an active publisher request and whether its initial
+// broadcast attempt has completed.
+type inFlightAttempt struct {
+	// set is the input set submitted to the publisher.
+	set InputSet
+
+	// initialDone reports whether the publisher has emitted a non-terminal
+	// result (TxPublished or TxReplaced), meaning selected wallet UTXOs are
+	// now reflected in wallet state rather than only queued in flight.
+	initialDone bool
+}
+
 // New returns a new Sweeper instance.
 func New(cfg *UtxoSweeperConfig) *UtxoSweeper {
 	s := &UtxoSweeper{
-		cfg:               cfg,
-		newInputs:         make(chan *sweepInputMessage),
-		spendChan:         make(chan *chainntnfs.SpendDetail),
-		updateReqs:        make(chan *updateReq),
-		pendingSweepsReqs: make(chan *pendingSweepsReq),
-		quit:              make(chan struct{}),
-		inputs:            make(InputsMap),
-		bumpRespChan:      make(chan *bumpResp, 100),
+		cfg:                  cfg,
+		newInputs:            make(chan *sweepInputMessage),
+		spendChan:            make(chan *chainntnfs.SpendDetail),
+		updateReqs:           make(chan *updateReq),
+		pendingSweepsReqs:    make(chan *pendingSweepsReq),
+		quit:                 make(chan struct{}),
+		inputs:               make(InputsMap),
+		excludedWalletInputs: fn.NewSet[wire.OutPoint](),
+		bumpRespChan:         make(chan *bumpResp, 100),
+		preSignedReqs:        make(chan *preSignedTxMessage),
+		preSignedAnchorResults: make(
+			chan *preSignedAnchorResult, 100,
+		),
+		preSignedSpends:  make(chan *preSignedSpend, 100),
+		preSigned:        make(map[chainhash.Hash]*preSignedTxState),
+		inFlightAttempts: make(map[uint64]*inFlightAttempt),
 	}
 
 	// Mount the block consumer.
@@ -556,22 +642,31 @@ func (s *UtxoSweeper) SweepInput(inp input.Input,
 	return sweeperInput.resultChan, nil
 }
 
-// removeConflictSweepDescendants removes any transactions from the wallet that
-// spend outputs included in the passed outpoint set. This needs to be done in
-// cases where we're not the only ones that can sweep an output, but there may
-// exist unconfirmed spends that spend outputs created by a sweep transaction.
-// The most common case for this is when someone sweeps our anchor outputs
-// after 16 blocks. Moreover this is also needed for wallets which use neutrino
-// as a backend when a channel is force closed and anchor cpfp txns are
-// created to bump the initial commitment transaction. In this case an anchor
-// cpfp is broadcasted for up to 3 commitment transactions (local,
-// remote-dangling, remote). Using neutrino all of those transactions will be
-// accepted (the commitment tx will be different in all of those cases) and have
-// to be removed as soon as one of them confirmes (they do have the same
-// ExclusiveGroup). For neutrino backends the corresponding BIP 157 serving full
-// nodes do not signal invalid transactions anymore.
+// activeAttemptInputs returns the union of outpoints across all still-live
+// publisher attempts tracked by the collector.
+func (s *UtxoSweeper) activeAttemptInputs() fn.Set[wire.OutPoint] {
+	live := fn.NewSet[wire.OutPoint]()
+	for _, attempt := range s.inFlightAttempts {
+		for _, inp := range attempt.set.Inputs() {
+			live.Add(inp.OutPoint())
+		}
+	}
+
+	return live
+}
+
+// removeConflictSweepDescendants queries all historic sweeps recorded in the
+// store and removes any tx (along with its descendants) from the wallet that
+// spends any outpoint in outpoints, unless it spends an outpoint in
+// skipOutpoints.
+//
+// Background rebroadcasting via CancelRebroadcast is stopped before removing
+// descendants so an already-evicted sweep cannot be re-published while
+// draining; synchronous draining of an active neutrino/pushtx snapshot pass
+// remains upstream in neutrino/pushtx.
 func (s *UtxoSweeper) removeConflictSweepDescendants(
-	outpoints map[wire.OutPoint]struct{}) error {
+	outpoints map[wire.OutPoint]struct{},
+	skipOutpoints fn.Set[wire.OutPoint]) error {
 
 	// Obtain all the past sweeps that we've done so far. We'll need these
 	// to ensure that if the spendingTx spends any of the same inputs, then
@@ -598,46 +693,77 @@ func (s *UtxoSweeper) removeConflictSweepDescendants(
 			return err
 		}
 
-		// Transaction wasn't found in the wallet, may have already
-		// been replaced/removed.
+		// Skip sweeps absent from the wallet: a missing row supplies
+		// no inputs with which to establish a conflict and can belong
+		// to an unrelated publication still in progress.
 		if sweepTx == nil {
-			// If it was removed, then we'll play it safe and mark
-			// it as no longer need to be rebroadcasted.
-			s.cfg.Wallet.CancelRebroadcast(sweepHash)
 			continue
 		}
 
 		// Check to see if this past sweep transaction spent any of the
-		// same inputs as spendingTx.
-		var isConflicting bool
+		// same inputs as spendingTx or any protected live outpoint.
+		var (
+			isConflicting bool
+			skip          bool
+		)
 		for _, txIn := range sweepTx.TxIn {
+			if skipOutpoints.Contains(txIn.PreviousOutPoint) {
+				skip = true
+				break
+			}
 			if _, ok := outpoints[txIn.PreviousOutPoint]; ok {
 				isConflicting = true
-				break
 			}
 		}
 
-		if !isConflicting {
+		if skip || !isConflicting {
 			continue
 		}
 
-		// If it is conflicting, then we'll signal the wallet to remove
-		// all the transactions that are descendants of outputs created
-		// by the sweepTx and the sweepTx itself.
+		// Stop background rebroadcasting before removing descendants so
+		// wallet rebroadcasting cannot resurrect the evicted tx.
 		log.Debugf("Removing sweep txid=%v from wallet: %v",
 			sweepTx.TxHash(), lnutils.SpewLogClosure(sweepTx))
+
+		s.cfg.Wallet.CancelRebroadcast(sweepHash)
 
 		err = s.cfg.Wallet.RemoveDescendants(sweepTx)
 		if err != nil {
 			log.Warnf("Unable to remove descendants: %v", err)
 		}
-
-		// If this transaction was conflicting, then we'll stop
-		// rebroadcasting it in the background.
-		s.cfg.Wallet.CancelRebroadcast(sweepHash)
 	}
 
 	return nil
+}
+
+// releaseConflictFunders removes unconfirmed stored sweep txns that conflict
+// with outpoints under the wallet coin-selection lock so their confirmed
+// wallet funders can be re-selected for healthy survivor sweeps. Any stored
+// sweep sharing an input with skipOutpoints (still-live publisher attempts) is
+// left untouched.
+//
+// Previously persisted WalletInputs/Replaces lineage TLVs,
+// evicted-lineage recovery, and unconflicted restart-resume handling are
+// omitted here in favor of activeAttemptInputs() protection, strict
+// MempoolWatcherWithError + store.GetTx == ErrTxNotFound attribution,
+// releaseConflictFunders cleanup under WithCoinSelectLock, ordinary
+// BudgetAggregator/AddWalletInputs reselection, and preflight
+// CheckMempoolAcceptance. If no foreign conflict exists, an accepted sweep
+// remains in the mempool and continues wallet rebroadcasting across restart; if
+// a foreign conflict later evicts it, the next sweep pass frees its funders
+// here. Keeping 4-field TxRecords without superseded-row pruning preserves
+// IsOurTx for late confirmations while WalletKit.ListSweeps intersects stored
+// hashes with wallet tx details and conflict cleanup skips hashes where
+// Wallet.FetchTx returns (nil, nil).
+func (s *UtxoSweeper) releaseConflictFunders(
+	outpoints map[wire.OutPoint]struct{},
+	skipOutpoints fn.Set[wire.OutPoint]) error {
+
+	return s.cfg.Wallet.WithCoinSelectLock(func() error {
+		return s.removeConflictSweepDescendants(
+			outpoints, skipOutpoints,
+		)
+	})
 }
 
 // collector is the sweeper main loop. It processes new inputs, spend
@@ -675,7 +801,7 @@ func (s *UtxoSweeper) collector() {
 			// sweeper.
 			if input.params.Immediate {
 				inputs := s.updateSweeperInputs()
-				s.sweepPendingInputs(inputs)
+				s.sweepPendingInputs(inputs, nil)
 			}
 
 		// A spend of one of our inputs is detected. Signal sweep
@@ -691,16 +817,26 @@ func (s *UtxoSweeper) collector() {
 		// A new external request has been received to bump the fee rate
 		// of a given input.
 		case req := <-s.updateReqs:
-			resultChan, err := s.handleUpdateReq(req)
+			resultChan, sweepNow, err := s.handleUpdateReq(req)
 			req.responseChan <- &updateResp{
 				resultChan: resultChan,
 				err:        err,
 			}
 
-			// Perform an sweep immediately if asked.
-			if req.params.Immediate {
+			// Perform a sweep immediately if asked and the update
+			// scheduled a fresh attempt. Only sweep the updated
+			// input so sibling inputs (e.g., peer anchors in
+			// BumpForceCloseFee) are not prematurely marked
+			// PendingPublish with stale parameters.
+			if err == nil && sweepNow {
 				inputs := s.updateSweeperInputs()
-				s.sweepPendingInputs(inputs)
+				ready, ok := inputs[req.input]
+				if ok {
+					single := InputsMap{
+						req.input: ready,
+					}
+					s.sweepPendingInputs(single, nil)
+				}
 			}
 
 		case resp := <-s.bumpRespChan:
@@ -710,6 +846,20 @@ func (s *UtxoSweeper) collector() {
 				log.Errorf("Failed to handle bump event: %v",
 					err)
 			}
+
+		// A pre-signed transaction is handed to us to publish and
+		// CPFP; take ownership of its lifecycle.
+		case msg := <-s.preSignedReqs:
+			s.handlePreSignedTxReq(msg)
+
+		// The anchor sweep of a pre-signed transaction concluded.
+		case r := <-s.preSignedAnchorResults:
+			s.handlePreSignedAnchorResult(r)
+
+		// An input of a pre-signed transaction was spent on chain,
+		// either by the transaction itself or by a conflicting one.
+		case ps := <-s.preSignedSpends:
+			s.handlePreSignedSpend(ps)
 
 		// A new block comes in, update the bestHeight, perform a check
 		// over all pending inputs and publish sweeping txns if needed.
@@ -728,12 +878,20 @@ func (s *UtxoSweeper) collector() {
 				}))
 
 			// Attempt to sweep any pending inputs.
-			s.sweepPendingInputs(inputs)
+			s.sweepPendingInputs(inputs, nil)
+
+			// Drive the pre-signed transactions we own one step
+			// further (publish once the locktime allows, register
+			// their anchors).
+			s.processPreSignedTxs()
 
 			// Notify we've processed the block.
 			s.NotifyBlockProcessed(beat, nil)
 
 		case <-s.quit:
+			// Release anyone waiting on a pre-signed tx outcome.
+			s.failPreSignedTxs(ErrSweeperShuttingDown)
+
 			return
 		}
 	}
@@ -746,8 +904,11 @@ func (s *UtxoSweeper) collector() {
 // future sweep transactions that would fail. In addition sweep transactions of
 // those inputs will be removed from the wallet.
 func (s *UtxoSweeper) removeExclusiveGroup(group uint64, op wire.OutPoint) {
+	// Publisher requests can outlive their tracked inputs. Deliver the
+	// exclusion even when no alternative remains in the live input map.
+	s.cfg.Publisher.NotifyExclusiveGroup(group, op)
+
 	for outpoint, input := range s.inputs {
-		outpoint := outpoint
 
 		// Skip the input that caused the exclusive group to be removed.
 		if outpoint == op {
@@ -789,7 +950,7 @@ func (s *UtxoSweeper) removeExclusiveGroup(group uint64, op wire.OutPoint) {
 		outpoints := map[wire.OutPoint]struct{}{
 			outpoint: {},
 		}
-		err := s.removeConflictSweepDescendants(outpoints)
+		err := s.removeConflictSweepDescendants(outpoints, nil)
 		if err != nil {
 			log.Warnf("Unable to remove conflicting sweep tx from "+
 				"wallet for outpoint %v : %v", outpoint, err)
@@ -830,8 +991,12 @@ func (s *UtxoSweeper) signalResult(pi *SweeperInput, result Result) {
 
 // sweep takes a set of preselected inputs, creates a sweep tx and publishes
 // the tx. The output address is only marked as used if the publish succeeds.
-func (s *UtxoSweeper) sweep(set InputSet) error {
-	// Generate an output script if there isn't an unused script available.
+// walletConflicts follows this attempt until publication or normal block retry.
+func (s *UtxoSweeper) sweep(set InputSet,
+	walletConflicts fn.Set[wire.OutPoint]) error {
+
+	// Generate an output script if there isn't an unused script
+	// available.
 	if s.currentOutputScript.IsNone() {
 		addr, err := s.cfg.GenSweepScript().Unpack()
 		if err != nil {
@@ -850,18 +1015,55 @@ func (s *UtxoSweeper) sweep(set InputSet) error {
 		return err
 	}
 
+	hasWalletInputs := false
+	if walletSet, ok := set.(interface {
+		WalletInputOutpoints() []wire.OutPoint
+	}); ok {
+		hasWalletInputs = len(walletSet.WalletInputOutpoints()) > 0
+	}
+
 	// Create a fee bump request and ask the publisher to broadcast it. The
 	// publisher will then take over and start monitoring the tx for
 	// potential fee bump.
 	req := &BumpRequest{
 		Inputs:          set.Inputs(),
-		Budget:          set.Budget(),
+		Budget:          feeBudget(set, sweepAddr.DeliveryAddress),
 		DeadlineHeight:  set.DeadlineHeight(),
 		DeliveryAddress: sweepAddr,
 		MaxFeeRate:      s.cfg.MaxFeeRate.FeePerKWeight(),
 		StartingFeeRate: set.StartingFeeRate(),
 		Immediate:       set.Immediate(),
+		HasWalletInputs: hasWalletInputs,
 		// TODO(yy): pass the strategy here.
+	}
+
+	// Retain group identity and sole tracked input before publication; a
+	// later failed attempt may remove the tracked input while this request
+	// remains accepted. Knowing the sole tracked input lets TxPublisher
+	// continue RBF escalation on fee errors for singletons (including
+	// wallet-funded ones) while still isolating conflicted wallet funders
+	// and multi-tracked batches promptly.
+	var (
+		trackedCount int
+		soleTracked  wire.OutPoint
+	)
+	for _, inp := range req.Inputs {
+		op := inp.OutPoint()
+		pi, ok := s.inputs[op]
+		if !ok {
+			continue
+		}
+
+		trackedCount++
+		soleTracked = op
+		if req.ExclusiveGroup == nil &&
+			pi.params.ExclusiveGroup != nil {
+
+			req.ExclusiveGroup = pi.params.ExclusiveGroup
+		}
+	}
+	if trackedCount == 1 {
+		req.SoleTrackedInput = &soleTracked
 	}
 
 	// Reschedule the inputs that we just tried to sweep. This is done in
@@ -869,17 +1071,52 @@ func (s *UtxoSweeper) sweep(set InputSet) error {
 	// publish attempts and rescue them in the next sweep.
 	s.markInputsPendingPublish(set)
 
+	// Record the attempt before Broadcast so activeAttemptInputs and queued
+	// wallet-UTXO reservations cover it for the publisher call lifetime.
+	s.nextAttemptID++
+	attemptID := s.nextAttemptID
+	s.inFlightAttempts[attemptID] = &inFlightAttempt{set: set}
+
 	// Broadcast will return a read-only chan that we will listen to for
 	// this publish result and future RBF attempt.
 	resp := s.cfg.Publisher.Broadcast(req)
+
+	// Immediate requests execute initial construction and broadcast
+	// synchronously, so any failure is already buffered on resp. Release
+	// the wallet reservation immediately on a synchronous terminal failure
+	// so subsequent sets in the same sweep round are not starved.
+	initialResult := s.consumeInitialBumpResult(attemptID, resp)
 
 	// Successfully sent the broadcast attempt, we now handle the result by
 	// subscribing to the result chan and listen for future updates about
 	// this tx.
 	s.wg.Add(1)
-	go s.monitorFeeBumpResult(set, resp)
+	go s.monitorFeeBumpResult(
+		set, initialResult, resp, walletConflicts, attemptID,
+	)
 
 	return nil
+}
+
+// consumeInitialBumpResult performs a non-blocking check on resp for a
+// synchronous initial result returned by an immediate Broadcast call. If a
+// valid terminal result is already buffered, it releases the attempt's
+// in-flight wallet reservation immediately so later sets in the same sweep
+// round can reuse those coins.
+func (s *UtxoSweeper) consumeInitialBumpResult(attemptID uint64,
+	resp <-chan *BumpResult) *BumpResult {
+
+	select {
+	case r := <-resp:
+		if r.Validate() == nil && isTerminalBumpEvent(r.Event) {
+			delete(s.inFlightAttempts, attemptID)
+		}
+
+		return r
+
+	default:
+		return nil
+	}
 }
 
 // markInputsPendingPublish updates the pending inputs with the given tx
@@ -912,22 +1149,20 @@ func (s *UtxoSweeper) markInputsPendingPublish(set InputSet) {
 
 		// Update the input's state.
 		pi.state = PendingPublish
+		pi.refreshAfterPublish = false
+		pi.refreshImmediately = false
+		pi.manualUpdatePending = false
 
 		// Record another publish attempt.
 		pi.publishAttempts++
 	}
 }
 
-// markInputsPublished updates the sweeping tx in db and marks the list of
-// inputs as published.
+// markInputsPublished confirms that the sweeping tx is durable, then marks
+// the list of inputs as published.
 func (s *UtxoSweeper) markInputsPublished(tr *TxRecord, set InputSet) error {
-	// Mark this tx in db once successfully published.
-	//
-	// NOTE: this will behave as an overwrite, which is fine as the record
-	// is small.
 	tr.Published = true
-	err := s.cfg.Store.StoreTx(tr)
-	if err != nil {
+	if err := s.cfg.Store.StoreTx(tr); err != nil {
 		return fmt.Errorf("store tx: %w", err)
 	}
 
@@ -959,6 +1194,7 @@ func (s *UtxoSweeper) markInputsPublished(tr *TxRecord, set InputSet) error {
 
 		// Update the input's latest fee rate.
 		pi.lastFeeRate = chainfee.SatPerKWeight(tr.FeeRate)
+		s.retryUpdatedInput(pi, true)
 	}
 
 	return nil
@@ -966,11 +1202,13 @@ func (s *UtxoSweeper) markInputsPublished(tr *TxRecord, set InputSet) error {
 
 // markInputsPublishFailed marks the list of inputs as failed to be published.
 func (s *UtxoSweeper) markInputsPublishFailed(set InputSet,
-	feeRate fn.Option[fn.Option[chainfee.SatPerKWeight]]) {
+	feeRate fn.Option[fn.Option[chainfee.SatPerKWeight]],
+	allowImmediate bool) {
 
 	// Reschedule sweep.
 	for _, inp := range set.Inputs() {
 		op := inp.OutPoint()
+
 		pi, ok := s.inputs[op]
 		if !ok {
 			// It could be that this input is an additional wallet
@@ -997,12 +1235,14 @@ func (s *UtxoSweeper) markInputsPublishFailed(set InputSet,
 
 		// An absent update preserves the rate. A present update may
 		// clear it so that the next attempt uses the estimator.
-		feeRate.WhenSome(func(rate fn.Option[chainfee.SatPerKWeight]) {
+		if feeRate.IsSome() && !pi.manualUpdatePending {
+			rate := feeRate.UnsafeFromSome()
 			log.Debugf("Input(%v): updating starting fee rate "+
 				"[%v -> %v]", op,
 				pi.params.StartingFeeRate, rate)
 			pi.params.StartingFeeRate = rate
-		})
+		}
+		s.retryUpdatedInput(pi, allowImmediate)
 	}
 }
 
@@ -1115,7 +1355,17 @@ func (s *UtxoSweeper) handlePendingSweepsReq(
 // UtxoSweeper. This function can be used to provide an updated fee preference
 // and force flag that will be used for a new sweep transaction of the input
 // that will act as a replacement transaction (RBF) of the original sweeping
-// transaction, if any. The exclusive group is left unchanged.
+// transaction, if any. The input grouping policy (`ExclusiveGroup` and
+// `NoInputBatch`) is left unchanged.
+//
+// A zero budget or an absent deadline or starting fee rate preserves the
+// current value. Manual updates apply Immediate as supplied. Updates received
+// in PendingPublish defer the retry and any immediate sweep until the in-flight
+// publication finishes.
+//
+// A successful StrengthenOnly update returns a nil result channel, even if
+// it strengthens the limits. Other successful updates return a buffered
+// listener channel for the sweep result.
 //
 // NOTE: This currently doesn't do any fee rate validation to ensure that a bump
 // is actually successful. The responsibility of doing so should be handled by
@@ -1143,8 +1393,9 @@ func (s *UtxoSweeper) UpdateParams(input wire.OutPoint,
 }
 
 // handleUpdateReq handles an update request by simply updating the sweep
-// parameters of the pending input. Currently, no validation is done on the new
-// fee preference to ensure it will properly create a replacement transaction.
+// parameters of the pending input and reports whether to sweep immediately.
+// Currently, no validation is done on the new fee preference to ensure it will
+// properly create a replacement transaction.
 //
 // TODO(wilmer):
 //   - Validate fee preference to ensure we'll create a valid replacement
@@ -1154,7 +1405,7 @@ func (s *UtxoSweeper) UpdateParams(input wire.OutPoint,
 //     did not exist in the original sweep transaction, resulting in an invalid
 //     replacement transaction.
 func (s *UtxoSweeper) handleUpdateReq(req *updateReq) (
-	chan Result, error) {
+	chan Result, bool, error) {
 
 	// If the UtxoSweeper is already trying to sweep this input, then we can
 	// simply just increase its fee rate. This will allow the input to be
@@ -1163,29 +1414,56 @@ func (s *UtxoSweeper) handleUpdateReq(req *updateReq) (
 	// sweeping transaction.
 	sweeperInput, ok := s.inputs[req.input]
 	if !ok {
-		return nil, lnwallet.ErrNotMine
+		return nil, false, lnwallet.ErrNotMine
 	}
 
-	// Create the updated parameters struct. Leave the exclusive group
-	// unchanged.
-	newParams := Params{
-		StartingFeeRate: req.params.StartingFeeRate,
-		Immediate:       req.params.Immediate,
-		Budget:          req.params.Budget,
-		DeadlineHeight:  req.params.DeadlineHeight,
-		ExclusiveGroup:  sweeperInput.params.ExclusiveGroup,
+	if req.params.StrengthenOnly {
+		budget := max(sweeperInput.params.Budget, req.params.Budget)
+		currentDeadline := sweeperInput.DeadlineHeight
+		deadline := min(
+			currentDeadline,
+			req.params.DeadlineHeight.UnwrapOr(currentDeadline),
+		)
+		if budget == sweeperInput.params.Budget &&
+			deadline == sweeperInput.DeadlineHeight {
+
+			return nil, false, nil
+		}
+
+		sweeperInput.params.Budget = budget
+		if deadline < sweeperInput.DeadlineHeight {
+			sweeperInput.params.DeadlineHeight = fn.Some(deadline)
+			sweeperInput.DeadlineHeight = deadline
+		}
+		if req.params.Immediate {
+			sweeperInput.params.Immediate = true
+		}
+
+		sweepNow := sweeperInput.scheduleUpdate(req.params.Immediate)
+
+		return nil, sweepNow, nil
+	}
+
+	// Merge the supplied preferences with the current values in the
+	// collector so concurrent updates cannot restore stale preferences.
+	newParams := sweeperInput.params
+	newParams.Immediate = req.params.Immediate
+	if req.params.Budget != 0 {
+		newParams.Budget = req.params.Budget
+	}
+	if req.params.DeadlineHeight.IsSome() {
+		newParams.DeadlineHeight = req.params.DeadlineHeight
+	}
+	if req.params.StartingFeeRate.IsSome() {
+		newParams.StartingFeeRate = req.params.StartingFeeRate
 	}
 
 	log.Debugf("Updating parameters for %v(state=%v) from (%v) to (%v)",
 		req.input, sweeperInput.state, sweeperInput.params, newParams)
 
 	sweeperInput.params = newParams
-
-	// We need to reset the state so this input will be attempted again by
-	// our sweeper.
-	//
-	// TODO(yy): a dedicated state?
-	sweeperInput.state = Init
+	sweeperInput.refreshImmediately = false
+	sweeperInput.manualUpdatePending = sweeperInput.state == PendingPublish
 
 	// If the new input specifies a deadline, update the deadline height.
 	sweeperInput.DeadlineHeight = req.params.DeadlineHeight.UnwrapOr(
@@ -1195,7 +1473,26 @@ func (s *UtxoSweeper) handleUpdateReq(req *updateReq) (
 	resultChan := make(chan Result, 1)
 	sweeperInput.listeners = append(sweeperInput.listeners, resultChan)
 
-	return resultChan, nil
+	sweepNow := sweeperInput.scheduleUpdate(req.params.Immediate)
+
+	return resultChan, sweepNow, nil
+}
+
+// scheduleUpdate makes the input eligible for a new sweep with its updated
+// parameters. A pending publisher request already has a snapshot of the old
+// parameters, so defer the new attempt until that request reports its result.
+func (p *SweeperInput) scheduleUpdate(immediate bool) bool {
+	if p.state == PendingPublish {
+		p.refreshAfterPublish = true
+		p.refreshImmediately = p.refreshImmediately || immediate
+		return false
+	}
+
+	// An already published child may need a separate confirmed wallet
+	// input for the replacement.
+	p.state = Init
+
+	return immediate
 }
 
 // ListSweeps returns a list of the sweeps recorded by the sweep store.
@@ -1254,6 +1551,12 @@ func (s *UtxoSweeper) handleNewInput(input *sweepInputMessage) error {
 		return nil
 	}
 
+	// Diagnosis may have removed this anchor before its parent confirmed.
+	// The resolver's explicit confirmation still excludes alternatives.
+	if input.params.ParentConfirmed && input.params.ExclusiveGroup != nil {
+		s.removeExclusiveGroup(*input.params.ExclusiveGroup, outpoint)
+	}
+
 	// This is a new input, and we want to query the mempool to see if this
 	// input has already been spent. If so, we'll start the input with the
 	// RBFInfo.
@@ -1282,6 +1585,25 @@ func (s *UtxoSweeper) handleNewInput(input *sweepInputMessage) error {
 
 	s.inputs[outpoint] = pi
 	log.Tracef("input %v, state=%v, added to inputs", outpoint, pi.state)
+
+	// Check whether a foreign mempool spend already competes for this new
+	// input. If so, isolate it immediately and release any non-live
+	// conflicting sweep funders.
+	if s.foreignConflictedOutpoints([]wire.OutPoint{outpoint}).
+		Contains(outpoint) {
+
+		pi.params.NoInputBatch = true
+		live := s.activeAttemptInputs()
+		if !live.Contains(outpoint) {
+			err := s.releaseConflictFunders(
+				map[wire.OutPoint]struct{}{outpoint: {}}, live,
+			)
+			if err != nil {
+				log.Warnf("Unable to release conflict funders "+
+					"for new input %v: %v", outpoint, err)
+			}
+		}
+	}
 
 	log.Infof("Registered sweep request at block %d: out_point=%v, "+
 		"witness_type=%v, amount=%v, deadline=%d, state=%v, "+
@@ -1393,10 +1715,18 @@ func (s *UtxoSweeper) handleExistingInput(input *sweepInputMessage,
 		*prevExclGroup = *oldInput.params.ExclusiveGroup
 	}
 
-	// Update input details and sweep parameters. The re-offered input
-	// details may contain a change to the unconfirmed parent tx info.
+	// Update input details and sweep parameters while preserving sticky
+	// batch isolation across re-offers.
+	wasNoInputBatch := oldInput.params.NoInputBatch
 	oldInput.params = input.params
+	oldInput.params.NoInputBatch = wasNoInputBatch ||
+		input.params.NoInputBatch
 	oldInput.Input = input.input
+
+	// Deferred updates belonged to the parameters we just replaced.
+	oldInput.refreshAfterPublish = false
+	oldInput.refreshImmediately = false
+	oldInput.manualUpdatePending = false
 
 	// If the new input specifies a deadline, update the deadline height.
 	oldInput.DeadlineHeight = input.params.DeadlineHeight.UnwrapOr(
@@ -1436,7 +1766,7 @@ func (s *UtxoSweeper) handleInputSpent(spend *chainntnfs.SpendDetail) {
 			"by (txid=%v): %v", spendingTx.TxHash(),
 			lnutils.SpewLogClosure(spendingTx))
 
-		err := s.removeConflictSweepDescendants(inputsSpent)
+		err := s.removeConflictSweepDescendants(inputsSpent, nil)
 		if err != nil {
 			log.Warnf("unable to remove descendant transactions "+
 				"due to tx %v: ", spendHash)
@@ -1579,9 +1909,112 @@ func (s *UtxoSweeper) updateSweeperInputs() InputsMap {
 	return inputs
 }
 
-// sweepPendingInputs is called when the ticker fires. It will create clusters
-// and attempt to create and publish the sweeping transactions.
-func (s *UtxoSweeper) sweepPendingInputs(inputs InputsMap) {
+// reservedWalletOutpoints adds to excluded every wallet input held by queued
+// attempts whose initial broadcast has not yet reported TxPublished or
+// TxReplaced, unless both sets belong to the same ExclusiveGroup. Callers must
+// pass a freshly allocated excluded set.
+func (s *UtxoSweeper) reservedWalletOutpoints(excluded fn.Set[wire.OutPoint],
+	current InputSet) fn.Set[wire.OutPoint] {
+
+	var ownGroup fn.Option[uint64]
+	if budgetSet, ok := current.(*BudgetInputSet); ok {
+		ownGroup = budgetSet.exclusiveGroup()
+	}
+
+	for _, attempt := range s.inFlightAttempts {
+		if attempt.initialDone {
+			continue
+		}
+
+		walletSet, ok := attempt.set.(interface {
+			WalletInputOutpoints() []wire.OutPoint
+		})
+		if !ok {
+			continue
+		}
+
+		if ownGroup.IsSome() {
+			otherSet, ok := attempt.set.(*BudgetInputSet)
+			if ok {
+				otherGroup := otherSet.exclusiveGroup()
+				if otherGroup.IsSome() &&
+					otherGroup.UnwrapOr(0) ==
+						ownGroup.UnwrapOr(0) {
+
+					continue
+				}
+			}
+		}
+
+		for _, op := range walletSet.WalletInputOutpoints() {
+			excluded.Add(op)
+		}
+	}
+
+	return excluded
+}
+
+// foreignConflictedOutpoints returns the subset of outpoints currently spent
+// in the mempool by a transaction absent from SweeperStore. Lookup failures
+// and non-ErrTxNotFound store errors fail closed.
+func (s *UtxoSweeper) foreignConflictedOutpoints(
+	outpoints []wire.OutPoint) fn.Set[wire.OutPoint] {
+
+	watcher, ok := s.cfg.Mempool.(chainntnfs.MempoolWatcherWithError)
+	if !ok || len(outpoints) == 0 {
+		return nil
+	}
+
+	spends := lookupMempoolSpends(watcher, outpoints)
+	if len(spends) == 0 {
+		return nil
+	}
+
+	conflicted := fn.NewSet[wire.OutPoint]()
+	for _, op := range outpoints {
+		if isForeignMempoolSpend(s.cfg.Store, spends, op) {
+			conflicted.Add(op)
+		}
+	}
+
+	return conflicted
+}
+
+// recoverForeignConflicts scans non-terminated, non-live inputs for foreign
+// mempool spends, marks any discovered conflicts NoInputBatch, and releases
+// their conflicting unconfirmed sweep funders.
+func (s *UtxoSweeper) recoverForeignConflicts() bool {
+	live := s.activeAttemptInputs()
+	candidates := make([]wire.OutPoint, 0, len(s.inputs))
+	for op, pi := range s.inputs {
+		if pi.terminated() || live.Contains(op) {
+			continue
+		}
+		candidates = append(candidates, op)
+	}
+
+	conflicted := s.foreignConflictedOutpoints(candidates)
+	if conflicted.IsEmpty() {
+		return false
+	}
+
+	for op := range conflicted {
+		s.inputs[op].params.NoInputBatch = true
+	}
+
+	if err := s.releaseConflictFunders(conflicted, live); err != nil {
+		log.Warnf("Unable to release conflict funders: %v", err)
+	}
+
+	return true
+}
+
+// sweepPendingInputs clusters inputs and attempts to publish their sweeps.
+// walletConflicts excludes transient funders within an immediate retry chain;
+// normal block retries supply nil so those funders can be considered again.
+func (s *UtxoSweeper) sweepPendingInputs(inputs InputsMap,
+	walletConflicts fn.Set[wire.OutPoint]) {
+
 	log.Debugf("Sweeping %v inputs", len(inputs))
 
 	// Cluster all of our inputs based on the specific Aggregator.
@@ -1599,35 +2032,87 @@ func (s *UtxoSweeper) sweepPendingInputs(inputs InputsMap) {
 		relayFeeRate := s.cfg.FeeEstimator.RelayFeePerKW()
 
 		return s.cfg.Wallet.WithCoinSelectLock(func() error {
-			// Try to add inputs from our wallet.
-			err := set.AddWalletInputs(s.cfg.Wallet, relayFeeRate)
+			// Combine permanent quarantine, retry-chain conflicts,
+			// and queued pre-publication reservations without
+			// mutating any source set.
+			baseExcluded := s.excludedWalletInputs.Union(
+				walletConflicts,
+			)
+			err := set.AddWalletInputs(
+				s.cfg.Wallet, relayFeeRate,
+				s.reservedWalletOutpoints(baseExcluded, set),
+			)
 			if err != nil {
 				return err
 			}
 
 			// Create sweeping transaction for each set.
-			err = s.sweep(set)
-			if err != nil {
-				return err
-			}
-
-			return nil
+			return s.sweep(set, walletConflicts)
 		})
 	}
 
-	for _, set := range sets {
-		var err error
+	sweepSingleSet := func(set InputSet) error {
+		if budgetSet, ok := set.(*BudgetInputSet); ok {
+			budgetSet.maxFeeRate = s.cfg.MaxFeeRate.FeePerKWeight()
+		}
 		if set.NeedWalletInput() {
-			// Sweep the set of inputs that need the wallet inputs.
-			err = sweepWithLock(set)
-		} else {
-			// Sweep the set of inputs that don't need the wallet
-			// inputs.
-			err = s.sweep(set)
+			return sweepWithLock(set)
 		}
 
-		if err != nil {
-			log.Errorf("Failed to sweep %v: %v", set, err)
+		return s.sweep(set, walletConflicts)
+	}
+
+	recoveredOnce := false
+	for _, set := range sets {
+		err := sweepSingleSet(set)
+		if err == nil {
+			continue
+		}
+
+		// When wallet UTXOs are locked behind an evicted sweep whose
+		// tracked input has a foreign mempool conflict, release its
+		// funders once and re-sweep remaining Init/PublishFailed
+		// inputs from this round.
+		if errors.Is(err, ErrNotEnoughInputs) && !recoveredOnce {
+			recoveredOnce = true
+			if s.recoverForeignConflicts() {
+				s.sweepRecoveredInputs(inputs, sweepSingleSet)
+				return
+			}
+		}
+
+		log.Errorf("Failed to sweep %v: %v", set, err)
+	}
+}
+
+// sweepRecoveredInputs reclusters and sweeps remaining Init or PublishFailed
+// entries from inputs after foreign-conflict funder release.
+func (s *UtxoSweeper) sweepRecoveredInputs(inputs InputsMap,
+	sweepSingleSet func(InputSet) error) {
+
+	retryInputs := make(InputsMap, len(inputs))
+	for op, pi := range inputs {
+		if pi.state == Init || pi.state == PublishFailed {
+			retryInputs[op] = pi
+		}
+	}
+	if len(retryInputs) == 0 {
+		return
+	}
+
+	for _, retrySet := range s.cfg.Aggregator.ClusterInputs(retryInputs) {
+		if err := sweepSingleSet(retrySet); err != nil {
+			// Remaining funding exhaustion after releasing
+			// conflicting funders is an expected thin-wallet
+			// condition, not an internal error.
+			if errors.Is(err, ErrNotEnoughInputs) {
+				log.Debugf("Unable to fund recovered sweep "+
+					"%v: %v", retrySet, err)
+
+				continue
+			}
+
+			log.Errorf("Failed to sweep %v: %v", retrySet, err)
 		}
 	}
 }
@@ -1641,69 +2126,84 @@ type bumpResp struct {
 
 	// set is the input set that was used in the bump attempt.
 	set InputSet
+
+	// walletConflicts carries transient exclusions across asynchronous
+	// retries of this set. Each continuation copies it before adding an
+	// outpoint, so independent monitors never share mutable history.
+	walletConflicts fn.Set[wire.OutPoint]
+
+	// attemptID identifies this request in UtxoSweeper.inFlightAttempts.
+	attemptID uint64
 }
 
-// monitorFeeBumpResult subscribes to the passed result chan to listen for
-// future updates about the sweeping tx.
+// monitorFeeBumpResult delivers an optional pre-read initial result and then
+// listens on resultChan for future updates about the sweeping tx.
 //
 // NOTE: must run as a goroutine.
 func (s *UtxoSweeper) monitorFeeBumpResult(set InputSet,
-	resultChan <-chan *BumpResult) {
+	initialResult *BumpResult, resultChan <-chan *BumpResult,
+	walletConflicts fn.Set[wire.OutPoint], attemptID uint64) {
 
 	defer s.wg.Done()
+
+	deliver := func(r *BumpResult) bool {
+		// Validate the result is valid.
+		if err := r.Validate(); err != nil {
+			log.Errorf("Received invalid result: %v", err)
+			return false
+		}
+
+		// Accepted publication ends the immediate retry chain. Other
+		// terminal results also release its temporary exclusions.
+		if r.Event != TxFailed {
+			walletConflicts = nil
+		}
+		terminal := isTerminalBumpEvent(r.Event)
+		if terminal && r.Tx != nil {
+			log.Debugf("Received %v for sweep tx %v, exit fee "+
+				"bump monitor", r.Event, r.Tx.TxHash())
+
+			// Stop wallet rebroadcast before notifying the sweeper
+			// loop so follow-up retries see rebroadcasting stopped.
+			s.cfg.Wallet.CancelRebroadcast(r.Tx.TxHash())
+		}
+
+		resp := &bumpResp{
+			result:          r,
+			set:             set,
+			walletConflicts: walletConflicts,
+			attemptID:       attemptID,
+		}
+
+		// Send the result back to the main event loop.
+		select {
+		case s.bumpRespChan <- resp:
+		case <-s.quit:
+			log.Debug("Sweeper shutting down, skip sending bump " +
+				"result")
+
+			return true
+		}
+
+		// Terminal results remove the publisher subscription. Exit
+		// instead of waiting forever.
+		return terminal
+	}
+
+	if initialResult != nil && deliver(initialResult) {
+		return
+	}
 
 	for {
 		select {
 		case r := <-resultChan:
-			// Validate the result is valid.
-			if err := r.Validate(); err != nil {
-				log.Errorf("Received invalid result: %v", err)
-				continue
-			}
-
-			resp := &bumpResp{
-				result: r,
-				set:    set,
-			}
-
-			// Send the result back to the main event loop.
-			select {
-			case s.bumpRespChan <- resp:
-			case <-s.quit:
-				log.Debug("Sweeper shutting down, skip " +
-					"sending bump result")
-
-				return
-			}
-
-			// The sweeping tx has been confirmed, we can exit the
-			// monitor now.
-			//
-			// TODO(yy): can instead remove the spend subscription
-			// in sweeper and rely solely on this event to mark
-			// inputs as Swept?
-			if r.Event == TxConfirmed || r.Event == TxFailed {
-				// Exit if the tx is failed to be created.
-				if r.Tx == nil {
-					log.Debugf("Received %v for nil tx, "+
-						"exit monitor", r.Event)
-
-					return
-				}
-
-				log.Debugf("Received %v for sweep tx %v, exit "+
-					"fee bump monitor", r.Event,
-					r.Tx.TxHash())
-
-				// Cancel the rebroadcasting of the failed tx.
-				s.cfg.Wallet.CancelRebroadcast(r.Tx.TxHash())
-
+			if deliver(r) {
 				return
 			}
 
 		case <-s.quit:
-			log.Debugf("Sweeper shutting down, exit fee " +
-				"bump handler")
+			log.Debugf("Sweeper shutting down, exit fee bump " +
+				"handler")
 
 			return
 		}
@@ -1719,6 +2219,14 @@ func (s *UtxoSweeper) handleBumpEventTxFailed(resp *bumpResp) {
 	if tx != nil {
 		log.Warnf("Fee bump attempt failed for tx=%v: %v", tx.TxHash(),
 			err)
+	}
+
+	// A diagnosed bad input means the publisher isolated one input via
+	// no-broadcast probes. Handle it separately so the bad input becomes
+	// fatal while the rest of the set can be retried.
+	if r.BadInput != nil {
+		s.handleBumpEventBadInputs(resp)
+		return
 	}
 
 	// NOTE: When marking the inputs as failed, we are using the input set
@@ -1738,7 +2246,95 @@ func (s *UtxoSweeper) handleBumpEventTxFailed(resp *bumpResp) {
 
 		feeRate = fn.Some(fn.None[chainfee.SatPerKWeight]())
 	}
-	s.markInputsPublishFailed(resp.set, feeRate)
+	s.markInputsPublishFailed(resp.set, feeRate, true)
+}
+
+// handleBumpEventBadInputs handles a failed tx after the fee bumper diagnosed a
+// singleton bad input using no-broadcast mempool probes.
+func (s *UtxoSweeper) handleBumpEventBadInputs(resp *bumpResp) {
+	r := resp.result
+	inputs := resp.set.Inputs()
+
+	log.Warnf("Fee bump attempt failed for requestID=%v after "+
+		"bad-input diagnosis: %v; inputs:\n%v", r.requestID, r.Err,
+		inputTypeSummary(inputs))
+
+	badInput := *r.BadInput
+	// Keep each input's preference while discarding the failed aggregate
+	// curve. The next set recalculates its own budget and fee trajectory.
+	s.markInputsPublishFailed(
+		resp.set, fn.None[fn.Option[chainfee.SatPerKWeight]](), false,
+	)
+
+	// An unconfirmed spend is reversible. Keep subscriptions and states
+	// retryable, isolate a tracked conflicted input via NoInputBatch,
+	// release non-live conflicting funders even when badInput was a wallet
+	// funder, and retry healthy siblings.
+	if errors.Is(r.Err, chain.ErrMempoolConflict) {
+		if pi, ok := s.inputs[badInput]; ok && !pi.terminated() {
+			pi.params.NoInputBatch = true
+		}
+
+		live := s.activeAttemptInputs()
+		if !live.Contains(badInput) {
+			conflict := map[wire.OutPoint]struct{}{
+				badInput: {},
+			}
+			err := s.releaseConflictFunders(conflict, live)
+			if err != nil {
+				log.Warnf("Unable to release conflict "+
+					"funders for input %v: %v",
+					badInput, err)
+			}
+		}
+
+		// Reuse readiness checks, but retry only this batch's
+		// survivors. Earlier isolated conflicts could otherwise
+		// alternate batches forever and prevent a healthy sibling from
+		// being published.
+		pending := s.updateSweeperInputs()
+		retryInputs := make(InputsMap, len(inputs))
+		for _, inp := range inputs {
+			op := inp.OutPoint()
+			if op == badInput {
+				continue
+			}
+			if pi, ok := pending[op]; ok {
+				retryInputs[op] = pi
+			}
+		}
+
+		// Keep earlier conflicted funders excluded when the next
+		// asynchronous result arrives. Copy before extending history
+		// so a split retry cannot mutate another monitor's snapshot.
+		if len(retryInputs) != 0 {
+			walletConflicts := resp.walletConflicts.Copy()
+			walletConflicts.Add(badInput)
+			s.sweepPendingInputs(retryInputs, walletConflicts)
+		}
+
+		return
+	}
+
+	// Wallet inputs are added only to the transient input set. Quarantine a
+	// diagnosed wallet UTXO so coin selection cannot recreate the same
+	// rejected batch every block.
+	pi, ok := s.inputs[badInput]
+	if !ok {
+		s.excludedWalletInputs.Add(badInput)
+		log.Warnf("Quarantined diagnosed wallet input %v", badInput)
+
+		return
+	}
+
+	if pi.terminated() {
+		log.Errorf("Skipped marking bad input=%v as fatal due to "+
+			"unexpected state=%v", badInput, pi.state)
+
+		return
+	}
+
+	s.markInputFatal(pi, nil, r.Err)
 }
 
 // handleBumpEventTxReplaced handles the case where the sweeping tx has been
@@ -1748,41 +2344,49 @@ func (s *UtxoSweeper) handleBumpEventTxReplaced(resp *bumpResp) error {
 	oldTx := r.ReplacedTx
 	newTx := r.Tx
 
-	// Prepare a new record to replace the old one.
+	// An identical txid still refers to the live wallet transaction.
+	oldTxid := oldTx.TxHash()
+	newTxid := newTx.TxHash()
+	if oldTxid == newTxid {
+		return nil
+	}
+
+	// Prepare a new record for the replacement transaction.
 	tr := &TxRecord{
-		Txid:    newTx.TxHash(),
+		Txid:    newTxid,
 		FeeRate: uint64(r.FeeRate),
 		Fee:     uint64(r.Fee),
 	}
 
 	// Get the old record for logging purpose.
-	oldTxid := oldTx.TxHash()
 	record, err := s.cfg.Store.GetTx(oldTxid)
 	if err != nil {
 		log.Errorf("Fetch tx record for %v: %v", oldTxid, err)
 		return err
 	}
 
-	// Cancel the rebroadcasting of the replaced tx.
+	// Cancel the rebroadcasting of the replaced tx and remove it from the
+	// wallet's unconfirmed transactions so ListSweeps and wallet balances
+	// only reflect the active replacement, while keeping the old txid in
+	// SweeperStore so a late confirmation is still recognized as ours.
 	s.cfg.Wallet.CancelRebroadcast(oldTxid)
+	if err := s.cfg.Wallet.RemoveDescendants(oldTx); err != nil {
+		log.Warnf("Unable to remove replaced sweep tx %v from "+
+			"wallet: %v", oldTxid, err)
+	}
 
 	log.Infof("RBFed tx=%v(fee=%v sats, feerate=%v sats/kw) with new "+
 		"tx=%v(fee=%v sats, feerate=%v sats/kw)", record.Txid,
 		record.Fee, record.FeeRate, tr.Txid, tr.Fee, tr.FeeRate)
 
-	// The old sweeping tx has been replaced by a new one, we will update
-	// the tx record in the sweeper db.
+	// Retain the old sweeping record so a late confirmation is still
+	// recognized as ours.
 	//
 	// TODO(yy): we may also need to update the inputs in this tx to a new
 	// state. Suppose a replacing tx only spends a subset of the inputs
 	// here, we'd end up with the rest being marked as `Published` and
 	// won't be aggregated in the next sweep. Atm it's fine as we always
 	// RBF the same input set.
-	if err := s.cfg.Store.DeleteTx(oldTxid); err != nil {
-		log.Errorf("Delete tx record for %v: %v", oldTxid, err)
-		return err
-	}
-
 	// Mark the inputs as published using the replacing tx.
 	return s.markInputsPublished(tr, resp.set)
 }
@@ -1798,19 +2402,15 @@ func (s *UtxoSweeper) handleBumpEventTxPublished(resp *bumpResp) error {
 		Fee:     uint64(r.Fee),
 	}
 
-	// Inputs have been successfully published so we update their
-	// states.
-	err := s.markInputsPublished(tr, resp.set)
-	if err != nil {
+	// Inputs have been successfully published so we update their states.
+	if err := s.markInputsPublished(tr, resp.set); err != nil {
 		return err
 	}
 
 	log.Debugf("Published sweep tx %v, num_inputs=%v, height=%v",
 		tx.TxHash(), len(tx.TxIn), s.currentHeight)
 
-	// If there's no error, remove the output script. Otherwise keep it so
-	// that it can be reused for the next transaction and causes no address
-	// inflation.
+	// Reset the output script so the next sweep allocates a fresh address.
 	s.currentOutputScript = fn.None[lnwallet.AddrWithKey]()
 
 	return nil
@@ -1880,6 +2480,16 @@ func (s *UtxoSweeper) markInputsFatal(set InputSet, err error) {
 func (s *UtxoSweeper) handleBumpEvent(r *bumpResp) error {
 	log.Debugf("Received bump result %v", r.result)
 
+	// Update inFlightAttempts before dispatching handlers: terminal results
+	// clear the live attempt, while non-terminal publication results lift
+	// the pre-publication wallet-UTXO reservation while keeping the set
+	// protected as active.
+	if isTerminalBumpEvent(r.result.Event) {
+		delete(s.inFlightAttempts, r.attemptID)
+	} else {
+		s.inFlightAttempts[r.attemptID].initialDone = true
+	}
+
 	switch r.result.Event {
 	// The tx has been published, we update the inputs' state and create a
 	// record to be stored in the sweeper db.
@@ -1906,9 +2516,37 @@ func (s *UtxoSweeper) handleBumpEvent(r *bumpResp) error {
 	// the sweeper db and mark the inputs as failed.
 	case TxFatal:
 		return s.handleBumpEventTxFatal(r)
+
 	}
 
 	return nil
+}
+
+// retryUpdatedInput makes a published input eligible for one more
+// attempt if its parameters changed while publication was pending. Failed
+// inputs are already eligible. Failure handlers with their own retry set
+// can suppress immediate scheduling here.
+func (s *UtxoSweeper) retryUpdatedInput(pi *SweeperInput,
+	allowImmediate bool) {
+
+	if !pi.refreshAfterPublish {
+		return
+	}
+
+	immediate := allowImmediate && pi.refreshImmediately
+	pi.refreshAfterPublish = false
+	pi.refreshImmediately = false
+	pi.manualUpdatePending = false
+	if pi.state == Published {
+		pi.state = Init
+	}
+
+	if immediate {
+		mature, _ := pi.isMature(uint32(s.currentHeight))
+		if mature {
+			s.sweepPendingInputs(InputsMap{pi.OutPoint(): pi}, nil)
+		}
+	}
 }
 
 // IsSweeperOutpoint determines whether the outpoint was created by the sweeper.
@@ -1975,7 +2613,7 @@ func (s *UtxoSweeper) handleUnknownSpendTx(inp *SweeperInput, tx *wire.MsgTx) {
 		spentInputs[txIn.PreviousOutPoint] = struct{}{}
 	}
 
-	err := s.removeConflictSweepDescendants(spentInputs)
+	err := s.removeConflictSweepDescendants(spentInputs, nil)
 	if err != nil {
 		log.Warnf("unable to remove descendant transactions "+
 			"due to tx %v: ", txid)
@@ -1989,7 +2627,9 @@ func (s *UtxoSweeper) handleUnknownSpendTx(inp *SweeperInput, tx *wire.MsgTx) {
 func (s *UtxoSweeper) handleBumpEventTxUnknownSpend(r *bumpResp) {
 	// Mark the inputs as publish failed, which means they will be retried
 	// later.
-	s.markInputsPublishFailed(r.set, fn.Some(fn.Some(r.result.FeeRate)))
+	s.markInputsPublishFailed(
+		r.set, fn.Some(fn.Some(r.result.FeeRate)), false,
+	)
 
 	// Get all the inputs that are not spent in the current sweeping tx.
 	spentInputs := r.result.SpentInputs
@@ -2046,5 +2686,5 @@ func (s *UtxoSweeper) handleBumpEventTxUnknownSpend(r *bumpResp) {
 	// now be swept with the updated StartingFeeRate immediately. We may
 	// also include more inputs in the new sweeping tx if new ones with the
 	// same deadline are offered.
-	s.sweepPendingInputs(inputs)
+	s.sweepPendingInputs(inputs, nil)
 }

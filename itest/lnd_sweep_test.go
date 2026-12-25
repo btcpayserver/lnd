@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/contractcourt"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/lncfg"
@@ -689,8 +689,20 @@ func testSweepCPFPAnchorIncomingTimeout(ht *lntest.HarnessTest) {
 	// contractcourt will offer the HTLC to his sweeper. We are not testing
 	// the HTLC sweeping behaviors so we just perform a simple check and
 	// exit the test.
-	ht.AssertNumPendingSweeps(bob, 1)
-	ht.MineBlocksAndAssertNumTxes(1, 1)
+	htlcSweep := ht.AssertNumPendingSweeps(bob, 1)[0]
+	htlcSweepOutpointHash, err := chainhash.NewHashFromStr(
+		htlcSweep.Outpoint.TxidStr,
+	)
+	require.NoError(ht, err)
+	htlcSweepOutpoint := wire.OutPoint{
+		Hash:  *htlcSweepOutpointHash,
+		Index: htlcSweep.Outpoint.OutputIndex,
+	}
+
+	// The final sweep may be RBFed between the mempool check and block
+	// generation, so assert that the mined tx spends the pending sweep's
+	// outpoint instead of asserting the txid observed before mining.
+	ht.MineBlockAndAssertOutpointSpent(1, htlcSweepOutpoint)
 
 	// Finally, clean the mempool for the next test.
 	ht.CleanShutDown()
@@ -1812,7 +1824,11 @@ func testFeeReplacement(ht *lntest.HarnessTest) {
 		// swept so we can focus on testing HTLCs.
 		fmt.Sprintf("--bitcoin.defaultremotedelay=%v", cltvDelta*10),
 	}
-	cfgs := [][]string{cfg, cfg, cfg}
+	// Carol reports the PENDING_SETTLE state this test asserts.
+	carolCfg := append(
+		append([]string{}, cfg...), "--invoices.usestatuspendingsettle",
+	)
+	cfgs := [][]string{cfg, cfg, carolCfg}
 
 	openChannelParams := lntest.OpenChannelParams{
 		Amt: invoiceAmt * 100,
@@ -1843,7 +1859,7 @@ func testFeeReplacement(ht *lntest.HarnessTest) {
 	// Create numPayments HTLCs on Bob's incoming and outgoing channels.
 	preimages := make([][]byte, 0, numPayments)
 	streams := make([]rpc.SingleInvoiceClient, 0, numPayments)
-	for i := 0; i < numPayments; i++ {
+	for range numPayments {
 		// Create the preimage.
 		var preimage lntypes.Preimage
 		copy(preimage[:], ht.Random32Bytes())
@@ -1897,9 +1913,10 @@ func testFeeReplacement(ht *lntest.HarnessTest) {
 	// Suspend Bob so he won't get the preimage from Carol.
 	restartBob := ht.SuspendNode(bob)
 
-	// Carol settles the first invoice.
+	// Carol settles the first invoice. Since Bob is offline, the settle
+	// can't be locked in, so the invoice is pending settlement.
 	carol.RPC.SettleInvoice(preimages[0])
-	ht.AssertInvoiceState(streams[0], lnrpc.Invoice_SETTLED)
+	ht.AssertInvoiceState(streams[0], lnrpc.Invoice_PENDING_SETTLE)
 
 	// Carol goes offline so the preimage won't be sent to Bob.
 	restartCarol := ht.SuspendNode(carol)
@@ -1968,15 +1985,58 @@ func testFeeReplacement(ht *lntest.HarnessTest) {
 	require.NoError(ht, restartCarol())
 
 	// Carol should have 1 incoming HTLC and 1 anchor output to sweep.
-	ht.AssertNumPendingSweeps(carol, 2)
+	carolSweeps := ht.AssertNumPendingSweeps(carol, 2)
 
-	// Assert Bob's sweeping tx has been replaced by Carol's.
+	// Find Carol's HTLC input, which she sweeps via the direct preimage
+	// spend.
+	var carolHtlc *walletrpc.PendingSweep
+	for _, s := range carolSweeps {
+		if s.WitnessType ==
+			walletrpc.WitnessType_HTLC_ACCEPTED_REMOTE_SUCCESS {
+
+			carolHtlc = s
+		}
+	}
+	require.NotNil(ht, carolHtlc, "carol's HTLC input not found")
+
+	// Carol registers the HTLC input once she sees Bob's commitment
+	// confirmed. If that happens after her sweeper has handled the current
+	// block, the input waits for the next block, which this test doesn't
+	// mine. In that case we ask her sweeper to sweep it now. Leaving the
+	// other fields unset keeps the input's budget and deadline.
+	if carolHtlc.BroadcastAttempts == 0 {
+		carol.RPC.BumpFee(&walletrpc.BumpFeeRequest{
+			Outpoint:  carolHtlc.Outpoint,
+			Immediate: true,
+		})
+	}
+
+	// Assert Bob's sweeping tx has been replaced by Carol's. Carol may
+	// also have anchor sweeps in the mempool, so we find her HTLC sweep by
+	// the outpoint it spends.
 	ht.AssertTxNotInMempool(outgoingSweep1.TxHash())
-	carolSweepTx := ht.GetNumTxsFromMempool(1)[0]
+	htlcTxid, err := chainhash.NewHash(carolHtlc.Outpoint.TxidBytes)
+	require.NoError(ht, err)
+	carolHtlcOp := wire.OutPoint{
+		Hash:  *htlcTxid,
+		Index: carolHtlc.Outpoint.OutputIndex,
+	}
+	carolSweepTx := ht.AssertOutpointInMempool(carolHtlcOp)
 
 	// Assume the miner is now happy with Carol's fee, and it gets included
 	// in the next block.
 	ht.MineBlockWithTx(carolSweepTx)
+
+	// Bob's remaining HTLC is the input of his last sweep that spends from
+	// the same commitment as Carol's HTLC and that Carol didn't sweep.
+	var bobHtlcOp *wire.OutPoint
+	for _, txIn := range outgoingSweep1.TxIn {
+		op := txIn.PreviousOutPoint
+		if op.Hash == carolHtlcOp.Hash && op != carolHtlcOp {
+			bobHtlcOp = &op
+		}
+	}
+	require.NotNil(ht, bobHtlcOp, "bob's remaining HTLC not found")
 
 	// Upon receiving the above block, Bob should immediately create a
 	// sweeping tx and broadcast it using the remaining outgoing HTLC.
@@ -1988,7 +2048,7 @@ func testFeeReplacement(ht *lntest.HarnessTest) {
 
 	// Assert Bob immediately sweeps his remaining HTLC with the previous
 	// fee rate.
-	outgoingSweep2 := ht.GetNumTxsFromMempool(1)[0]
+	outgoingSweep2 := ht.AssertOutpointInMempool(*bobHtlcOp)
 
 	// Calculate the fee rate.
 	feeRate := ht.CalculateTxFeeRate(outgoingSweep2)
@@ -2001,6 +2061,8 @@ func testFeeReplacement(ht *lntest.HarnessTest) {
 		uint64(feeRate), 0.02, "want %d, got %d in tx=%v",
 		currentFeeRate, feeRate, outgoingSweep2.TxHash())
 
-	// Finally, clean the mempool.
-	ht.MineBlocksAndAssertNumTxes(1, 1)
+	// Finally, clean the mempool, asserting that Bob's sweep confirms. The
+	// mempool may also hold Carol's anchor sweep, so we mine whatever is
+	// in it.
+	ht.MineBlockAndAssertOutpointSpent(len(ht.GetRawMempool()), *bobHtlcOp)
 }

@@ -30,11 +30,11 @@
   `WaitingCloseChannel.ClosingTx` is never empty.
 
 * Peer connections [now rate limit inbound ping replies and bound outgoing
-  message queue growth](https://github.com/lightningnetwork/lnd/pull/11131),
+  message queue growth](https://github.com/lightningnetwork/lnd/pull/11090),
   preventing peer-controlled resource exhaustion.
 
 * Channel updates carrying [inbound fees now sign the same bytes that are
-  broadcast](https://github.com/lightningnetwork/lnd/pull/11131), preventing
+  broadcast](https://github.com/lightningnetwork/lnd/pull/11090), preventing
   remote signature failures. Forwarded updates also preserve unknown signed
   TLV extensions.
 

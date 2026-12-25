@@ -5,7 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/lightningnetwork/lnd/amp"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwire"
@@ -30,11 +30,12 @@ type invoiceUpdateCtx struct {
 	// HTLC onion payload.
 	customRecords record.CustomSet
 
-	mpp          *record.MPP
-	amp          *record.AMP
-	metadata     []byte
-	pathID       *chainhash.Hash
-	totalAmtMsat lnwire.MilliSatoshi
+	mpp             *record.MPP
+	amp             *record.AMP
+	metadata        []byte
+	pathID          *chainhash.Hash
+	totalAmtMsat    lnwire.MilliSatoshi
+	invoiceEnvelope []byte
 }
 
 // invoiceRef returns an identifier that can be used to lookup or update the
@@ -121,13 +122,15 @@ func resolveReplayedHtlc(ctx *invoiceUpdateCtx, inv *Invoice) (bool,
 	}
 
 	switch htlc.State {
-	case HtlcStateCanceled:
+	case HtlcStateCanceled, HtlcStateFailed:
 		return true, ctx.failRes(ResultReplayToCanceled), nil
 
 	case HtlcStateAccepted:
 		return true, ctx.acceptRes(resultReplayToAccepted), nil
 
-	case HtlcStateSettled:
+	// A replayed htlc whose settle isn't final yet must be settled again,
+	// otherwise we could withhold a preimage our peer already learned.
+	case HtlcStateSettled, HtlcStatePendingSettle:
 		var preimage *lntypes.Preimage
 		switch {
 		// AMP invoices store a separate preimage on each HTLC.
@@ -276,6 +279,12 @@ func updateMpp(ctx *invoiceUpdateCtx, inv *Invoice) (*InvoiceUpdateDesc,
 
 	htlcSet := inv.HTLCSet(setID, HtlcStateAccepted)
 
+	// AMP invoices remain open after a set settles. Reject fresh shards
+	// for that set before their update can fail the link carrying them.
+	if len(inv.HTLCSet(setID, HtlcStateSettled)) > 0 {
+		return nil, ctx.failRes(ResultInvoiceNotOpen), nil
+	}
+
 	// Check whether total amt matches other HTLCs in the set.
 	var newSetTotal lnwire.MilliSatoshi
 	for _, htlc := range htlcSet {
@@ -288,14 +297,38 @@ func updateMpp(ctx *invoiceUpdateCtx, inv *Invoice) (*InvoiceUpdateDesc,
 
 	// Add amount of new htlc.
 	newSetTotal += ctx.amtPaid
+	setComplete := newSetTotal >= totalAmt
 
 	// The invoice is still open. Check the expiry.
-	if ctx.expiry < uint32(ctx.currentHeight+ctx.finalCltvRejectDelta) {
+	minRejectExpiry := uint32(
+		ctx.currentHeight + ctx.finalCltvRejectDelta,
+	)
+	if ctx.expiry < minRejectExpiry {
 		return nil, ctx.failRes(ResultExpiryTooSoon), nil
 	}
 
-	if ctx.expiry < uint32(ctx.currentHeight+inv.Terms.FinalCltvDelta) {
+	minInvoiceExpiry := uint32(
+		ctx.currentHeight + inv.Terms.FinalCltvDelta,
+	)
+	if ctx.expiry < minInvoiceExpiry {
 		return nil, ctx.failRes(ResultExpiryTooSoon), nil
+	}
+
+	// Before completing the set, ensure every previously accepted shard
+	// is still safe to settle at the current height. A shard may have
+	// satisfied these checks when it was first accepted but become stale
+	// while waiting for the rest of the set.
+	if setComplete {
+		for _, htlc := range htlcSet {
+			if htlc.Expiry < minRejectExpiry ||
+				htlc.Expiry < minInvoiceExpiry {
+
+				return cancelHtlcSetUpdate(htlcSet, setID),
+					ctx.failRes(
+						ResultHtlcSetExpiryTooSoon,
+					), nil
+			}
+		}
 	}
 
 	if setID != nil && *setID == BlankPayAddr {
@@ -313,7 +346,6 @@ func updateMpp(ctx *invoiceUpdateCtx, inv *Invoice) (*InvoiceUpdateDesc,
 	}
 
 	// If the invoice cannot be settled yet, only record the htlc.
-	setComplete := newSetTotal >= totalAmt
 	if !setComplete {
 		return &update, ctx.acceptRes(resultPartialAccepted), nil
 	}
@@ -335,26 +367,7 @@ func updateMpp(ctx *invoiceUpdateCtx, inv *Invoice) (*InvoiceUpdateDesc,
 		var failRes *HtlcFailResolution
 		htlcPreimages, failRes = reconstructAMPPreimages(ctx, htlcSet)
 		if failRes != nil {
-			// Reconstruction failure is a set-local condition: only
-			// the HTLCs of this set can never settle. Cancel just
-			// this set and keep the invoice open, since reusable
-			// static AMP invoices may carry other accepted sets
-			// that are unaffected by the failure. The current HTLC
-			// is failed directly via failRes and was never added
-			// to the invoice, so it is not part of the cancel set.
-			cancelHtlcs := make(
-				map[CircuitKey]struct{}, len(htlcSet),
-			)
-			for key := range htlcSet {
-				cancelHtlcs[key] = struct{}{}
-			}
-
-			update.UpdateType = CancelHTLCsUpdate
-			update.CancelHtlcs = cancelHtlcs
-			update.AddHtlcs = nil
-			update.SetID = (*SetID)(setID)
-
-			return &update, failRes, nil
+			return cancelHtlcSetUpdate(htlcSet, setID), failRes, nil
 		}
 
 		// The preimage for _this_ HTLC will be the one with context's
@@ -364,14 +377,38 @@ func updateMpp(ctx *invoiceUpdateCtx, inv *Invoice) (*InvoiceUpdateDesc,
 		htlcPreimage = *inv.Terms.PaymentPreimage
 	}
 
+	// Ordinary invoices wait for final outcomes. AMP keeps its existing
+	// release-time set settlement until its finality work is introduced.
+	newState := ContractPendingSettle
+	if ctx.amp != nil {
+		newState = ContractSettled
+	}
 	update.State = &InvoiceStateUpdateDesc{
-		NewState:      ContractSettled,
+		NewState:      newState,
 		Preimage:      inv.Terms.PaymentPreimage,
 		HTLCPreimages: htlcPreimages,
 		SetID:         setID,
 	}
 
 	return &update, ctx.settleRes(htlcPreimage, ResultSettled), nil
+}
+
+// cancelHtlcSetUpdate returns an update that cancels every previously accepted
+// HTLC in a payment set while leaving the invoice open. The completing HTLC is
+// not included because it has not been added to the invoice yet.
+func cancelHtlcSetUpdate(htlcSet HTLCSet,
+	setID *[32]byte) *InvoiceUpdateDesc {
+
+	cancelHtlcs := make(map[CircuitKey]struct{}, len(htlcSet))
+	for key := range htlcSet {
+		cancelHtlcs[key] = struct{}{}
+	}
+
+	return &InvoiceUpdateDesc{
+		UpdateType:  CancelHTLCsUpdate,
+		CancelHtlcs: cancelHtlcs,
+		SetID:       (*SetID)(setID),
+	}
 }
 
 // HTLCSet is a map of CircuitKey to InvoiceHTLC.
@@ -460,6 +497,19 @@ func updateLegacy(ctx *invoiceUpdateCtx,
 		return nil, ctx.failRes(ResultHtlcInvoiceTypeMismatch), nil
 	}
 
+	// Blinded invoices use the MPP update path as well, where the path ID
+	// recovered from the final hop's encrypted recipient data is what
+	// authorizes the payment. Such an invoice only has an optional payment
+	// address, so the payment address check further down cannot stand in
+	// for a credential and an HTLC reaching this path carries no
+	// credential at all.
+	if inv.IsBlinded() {
+		log.Warnf("Payment to blinded invoice pay_hash=%v doesn't "+
+			"include a path ID, rejecting", ctx.hash)
+
+		return nil, ctx.failRes(ResultHtlcInvoiceTypeMismatch), nil
+	}
+
 	// If the invoice is already canceled, there is no further
 	// checking to do.
 	if inv.State == ContractCanceled {
@@ -533,7 +583,7 @@ func updateLegacy(ctx *invoiceUpdateCtx,
 	case ContractAccepted:
 		return &update, ctx.acceptRes(resultDuplicateToAccepted), nil
 
-	case ContractSettled:
+	case ContractSettled, ContractPendingSettle:
 		// Legacy settlement uses the invoice-level payment preimage.
 		preimage := inv.Terms.PaymentPreimage
 		if preimage == nil {
@@ -564,7 +614,7 @@ func updateLegacy(ctx *invoiceUpdateCtx,
 	}
 
 	update.State = &InvoiceStateUpdateDesc{
-		NewState: ContractSettled,
+		NewState: ContractPendingSettle,
 		Preimage: preimage,
 	}
 

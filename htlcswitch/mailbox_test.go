@@ -8,9 +8,10 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/davecgh/go-spew/spew"
 	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/clock"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/lnmock"
@@ -178,7 +179,7 @@ func TestMailBoxAdmissionBudgets(t *testing.T) {
 		mailbox := newMemoryMailBox(&mailBoxConfig{})
 		msg := &lnwire.UpdateFee{}
 
-		for i := 0; i < maxWireMessages; i++ {
+		for range maxWireMessages {
 			require.NoError(t, mailbox.AddMessage(msg))
 		}
 
@@ -617,9 +618,9 @@ func TestMailBoxAddExpiry(t *testing.T) {
 	mockClock := &lnmock.MockClock{}
 	mockClock.On("Now").Return(time.Now())
 
-	// Mock TickAfter, which mounts the above `deadline` channel to the
+	// Mock TickAt, which mounts the above `deadline` channel to the
 	// returned value from `pktWithExpiry.deadline`.
-	mockClock.On("TickAfter", mock.Anything).Return(deadline)
+	mockClock.On("TickAt", mock.Anything).Return(deadline)
 
 	// Create a test mailbox context.
 	ctx := newMailboxContextWithClock(t, mockClock)
@@ -698,7 +699,7 @@ func TestMailBoxDustHandling(t *testing.T) {
 	})
 }
 
-func testMailBoxDust(t *testing.T, chantype channeldb.ChannelType) {
+func testMailBoxDust(t *testing.T, chantype chanstate.ChannelType) {
 	t.Parallel()
 
 	ctx := newMailboxContext(t, time.Now(), testExpiry)
@@ -715,7 +716,7 @@ func testMailBoxDust(t *testing.T, chantype channeldb.ChannelType) {
 
 	localDustLimit := btcutil.Amount(400)
 	remoteDustLimit := btcutil.Amount(500)
-	isDust := dustHelper(chantype, localDustLimit, remoteDustLimit)
+	isDust := dustHelper(chantype, localDustLimit, remoteDustLimit, false)
 	ctx.mailbox.SetDustClosure(isDust)
 
 	// The first packet will be dust according to the remote dust limit,

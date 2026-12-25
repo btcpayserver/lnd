@@ -16,8 +16,8 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/lightningnetwork/lnd/aliasmgr"
 	"github.com/lightningnetwork/lnd/batch"
@@ -198,10 +198,11 @@ const (
 type KVStore struct {
 	db kvdb.Backend
 
-	// cacheMu guards all caches (rejectCache and chanCache). If
-	// this mutex will be acquired at the same time as the DB mutex then
+	// cacheMu guards all caches (rejectCache and chanCache) and cacheGen.
+	// If this mutex will be acquired at the same time as the DB mutex then
 	// the cacheMu MUST be acquired first to prevent deadlock.
 	cacheMu     sync.RWMutex
+	cacheGen    uint64
 	rejectCache *rejectCache
 	chanCache   *channelCache
 
@@ -417,13 +418,10 @@ func (c *KVStore) AddrsForNode(ctx context.Context, v lnwire.GossipVersion,
 // NOTE: If an edge can't be found, or wasn't advertised, then a nil pointer
 // for that particular channel edge routing policy will be passed into the
 // callback.
-func (c *KVStore) ForEachChannel(_ context.Context, v lnwire.GossipVersion,
+func (c *KVStore) ForEachChannel(_ context.Context,
 	cb func(*models.ChannelEdgeInfo, *models.ChannelEdgePolicy,
-		*models.ChannelEdgePolicy) error, reset func()) error {
-
-	if v != lnwire.GossipVersion1 {
-		return ErrVersionNotSupportedForKVDB
-	}
+		*models.ChannelEdgePolicy) error,
+	reset func()) error {
 
 	return forEachChannel(c.db, cb, reset)
 }
@@ -712,8 +710,8 @@ func (c *KVStore) FetchNodeFeatures(_ context.Context, v lnwire.GossipVersion,
 //
 // NOTE: The callback contents MUST not be modified.
 func (c *KVStore) ForEachNodeCached(ctx context.Context,
-	v lnwire.GossipVersion, withAddrs bool,
-	cb func(ctx context.Context, node route.Vertex, addrs []net.Addr,
+	v lnwire.GossipVersion,
+	cb func(ctx context.Context, node route.Vertex,
 		chans map[uint64]*DirectedChannel) error, reset func()) error {
 
 	if v != lnwire.GossipVersion1 {
@@ -778,12 +776,7 @@ func (c *KVStore) ForEachNodeCached(ctx context.Context,
 			return err
 		}
 
-		var addrs []net.Addr
-		if withAddrs {
-			addrs = node.Addresses
-		}
-
-		return cb(ctx, node.PubKeyBytes, addrs, channels)
+		return cb(ctx, node.PubKeyBytes, channels)
 	}, reset)
 }
 
@@ -851,12 +844,8 @@ func (c *KVStore) DisabledChannelIDs(
 // early.
 //
 // NOTE: this is part of the Store interface.
-func (c *KVStore) ForEachNode(_ context.Context, v lnwire.GossipVersion,
+func (c *KVStore) ForEachNode(_ context.Context,
 	cb func(*models.Node) error, reset func()) error {
-
-	if v != lnwire.GossipVersion1 {
-		return ErrVersionNotSupportedForKVDB
-	}
 
 	return forEachNode(c.db, func(tx kvdb.RTx,
 		node *models.Node) error {
@@ -1025,7 +1014,10 @@ func (c *KVStore) SetSourceNode(_ context.Context,
 
 	nodePubBytes := node.PubKeyBytes[:]
 
-	return kvdb.Update(c.db, func(tx kvdb.RwTx) error {
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+
+	err := kvdb.Update(c.db, func(tx kvdb.RwTx) error {
 		// First grab the nodes bucket which stores the mapping from
 		// pubKey to node information.
 		nodes, err := tx.CreateTopLevelBucket(nodeBucket)
@@ -1043,6 +1035,13 @@ func (c *KVStore) SetSourceNode(_ context.Context,
 		// itself.
 		return addLightningNode(tx, node)
 	}, func() {})
+	if err != nil {
+		return err
+	}
+
+	c.cacheGen++
+
+	return nil
 }
 
 // AddNode adds a vertex/node to the graph database. If the node is not
@@ -1060,6 +1059,17 @@ func (c *KVStore) AddNode(ctx context.Context,
 		Opts: batch.NewSchedulerOptions(opts...),
 		Do: func(tx kvdb.RwTx) error {
 			return addLightningNode(tx, node)
+		},
+		OnCommit: func(err error) error {
+			if err != nil {
+				return err
+			}
+
+			c.cacheMu.Lock()
+			c.cacheGen++
+			c.cacheMu.Unlock()
+
+			return nil
 		},
 	}
 
@@ -1139,8 +1149,22 @@ func (c *KVStore) DeleteNode(_ context.Context, v lnwire.GossipVersion,
 		return ErrVersionNotSupportedForKVDB
 	}
 
+	// Like every other mutator of the graph, we take the cache mutex before
+	// opening the write transaction. Beyond guarding the caches, this mutex
+	// is also the in-process serialization point against the batched
+	// channel edge insertion path: addChannelEdge reads a node's row
+	// without writing it, so a node deletion that ran concurrently with it
+	// could remove a node that the edge being added still references,
+	// leaving a dangling edge behind. Holding the mutex for the duration of
+	// the transaction rules that interleaving out.
+	//
+	// NOTE: The lock ordering here is cacheMu -> DB, which all other
+	// callers respect.
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+
 	// TODO(roasbeef): ensure dangling edges are removed...
-	return kvdb.Update(c.db, func(tx kvdb.RwTx) error {
+	err := kvdb.Update(c.db, func(tx kvdb.RwTx) error {
 		nodes := tx.ReadWriteBucket(nodeBucket)
 		if nodes == nil {
 			return ErrGraphNodeNotFound
@@ -1148,6 +1172,13 @@ func (c *KVStore) DeleteNode(_ context.Context, v lnwire.GossipVersion,
 
 		return c.deleteLightningNode(nodes, nodePub[:])
 	}, func() {})
+	if err != nil {
+		return err
+	}
+
+	c.cacheGen++
+
+	return nil
 }
 
 // deleteLightningNode uses an existing database transaction to remove a
@@ -1234,6 +1265,7 @@ func (c *KVStore) AddChannelEdge(ctx context.Context,
 				c.chanCache.remove(
 					lnwire.GossipVersion1, edge.ChannelID,
 				)
+				c.cacheGen++
 
 				return nil
 			}
@@ -1478,7 +1510,10 @@ func (c *KVStore) AddEdgeProof(_ context.Context, chanID lnwire.ShortChannelID,
 	var chanKey [8]byte
 	binary.BigEndian.PutUint64(chanKey[:], chanID.ToUint64())
 
-	return kvdb.Update(c.db, func(tx kvdb.RwTx) error {
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+
+	err := kvdb.Update(c.db, func(tx kvdb.RwTx) error {
 		edges := tx.ReadWriteBucket(edgeBucket)
 		if edges == nil {
 			return ErrEdgeNotFound
@@ -1498,6 +1533,14 @@ func (c *KVStore) AddEdgeProof(_ context.Context, chanID lnwire.ShortChannelID,
 
 		return putChanEdgeInfo(edgeIndex, edge, chanKey)
 	}, func() {})
+	if err != nil {
+		return err
+	}
+
+	c.chanCache.remove(lnwire.GossipVersion1, chanID.ToUint64())
+	c.cacheGen++
+
+	return nil
 }
 
 const (
@@ -1637,6 +1680,7 @@ func (c *KVStore) PruneGraph(_ context.Context, spentOutputs []*wire.OutPoint,
 		c.rejectCache.remove(lnwire.GossipVersion1, channel.ChannelID)
 		c.chanCache.remove(lnwire.GossipVersion1, channel.ChannelID)
 	}
+	c.cacheGen++
 
 	return chansClosed, prunedNodes, nil
 }
@@ -1646,6 +1690,20 @@ func (c *KVStore) PruneGraph(_ context.Context, spentOutputs []*wire.OutPoint,
 // that we only maintain a graph of reachable nodes. In the event that a pruned
 // node gains more channels, it will be re-added back to the graph.
 func (c *KVStore) PruneGraphNodes(_ context.Context) ([]route.Vertex, error) {
+	// Like every other mutator of the graph, we take the cache mutex before
+	// opening the write transaction. Beyond guarding the caches, this mutex
+	// is also the in-process serialization point against the batched
+	// channel edge insertion path: addChannelEdge reads a node's row
+	// without writing it, so a node prune that ran concurrently with it
+	// could delete a node that the edge being added still references,
+	// leaving a dangling edge behind. Holding the mutex for the duration of
+	// the transaction rules that interleaving out.
+	//
+	// NOTE: The lock ordering here is cacheMu -> DB, which all other
+	// callers respect.
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+
 	var prunedNodes []route.Vertex
 	err := kvdb.Update(c.db, func(tx kvdb.RwTx) error {
 		nodes := tx.ReadWriteBucket(nodeBucket)
@@ -1671,8 +1729,13 @@ func (c *KVStore) PruneGraphNodes(_ context.Context) ([]route.Vertex, error) {
 	}, func() {
 		prunedNodes = nil
 	})
+	if err != nil {
+		return nil, err
+	}
 
-	return prunedNodes, err
+	c.cacheGen++
+
+	return prunedNodes, nil
 }
 
 // pruneGraphNodes attempts to remove any nodes from the graph who have had a
@@ -1906,6 +1969,7 @@ func (c *KVStore) DisconnectBlockAtHeight(_ context.Context,
 		c.rejectCache.remove(lnwire.GossipVersion1, channel.ChannelID)
 		c.chanCache.remove(lnwire.GossipVersion1, channel.ChannelID)
 	}
+	c.cacheGen++
 
 	return removedChans, nil
 }
@@ -2032,6 +2096,7 @@ func (c *KVStore) DeleteChannelEdges(_ context.Context,
 		c.rejectCache.remove(lnwire.GossipVersion1, chanID)
 		c.chanCache.remove(lnwire.GossipVersion1, chanID)
 	}
+	c.cacheGen++
 
 	return infos, nil
 }
@@ -2162,14 +2227,22 @@ type ChannelEdge struct {
 }
 
 // updateChanCacheBatch updates the channel cache with multiple edges at once.
-// This method acquires the cache lock only once for the entire batch.
-func (c *KVStore) updateChanCacheBatch(edgesToCache map[uint64]ChannelEdge) {
+// This method acquires the cache lock only once for the entire batch. If a
+// graph mutation advanced cacheGen since the batch was read, the update is
+// skipped so stale or deleted edges cannot be re-inserted into the cache.
+func (c *KVStore) updateChanCacheBatch(edgesToCache map[uint64]ChannelEdge,
+	gen uint64) {
+
 	if len(edgesToCache) == 0 {
 		return
 	}
 
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
+
+	if c.cacheGen != gen {
+		return
+	}
 
 	for cid, edge := range edgesToCache {
 		c.chanCache.insert(lnwire.GossipVersion1, cid, edge)
@@ -2229,9 +2302,10 @@ func newChanUpdatesIterator(batchSize int,
 }
 
 // fetchNextChanUpdateBatch retrieves the next batch of channel edges within the
-// horizon. Returns the batch, whether there are more edges, and any error.
+// horizon. Returns the batch, whether there are more edges, the cache
+// generation observed under the read lock, and any error.
 func (c *KVStore) fetchNextChanUpdateBatch(
-	state *chanUpdatesIterator) ([]ChannelEdge, bool, error) {
+	state *chanUpdatesIterator) ([]ChannelEdge, bool, uint64, error) {
 
 	var (
 		batch   []ChannelEdge
@@ -2243,6 +2317,7 @@ func (c *KVStore) fetchNextChanUpdateBatch(
 	// deadlock with write operations.
 	c.cacheMu.RLock()
 	defer c.cacheMu.RUnlock()
+	cacheGen := c.cacheGen
 
 	err := kvdb.View(c.db, func(tx kvdb.RTx) error {
 		edges := tx.ReadBucket(edgeBucket)
@@ -2406,10 +2481,10 @@ func (c *KVStore) fetchNextChanUpdateBatch(
 		hasMore = false
 	})
 	if err != nil {
-		return nil, false, err
+		return nil, false, 0, err
 	}
 
-	return batch, hasMore, nil
+	return batch, hasMore, cacheGen, nil
 }
 
 // ChanUpdatesInHorizon returns all the known channel edges which have at least
@@ -2444,7 +2519,7 @@ func (c *KVStore) ChanUpdatesInHorizon(_ context.Context,
 			// At the top of the loop, we'll read the next batch
 			// chunk from disk. We'll also determine if we have any
 			// more entries after this or not.
-			batch, hasMore, err := c.fetchNextChanUpdateBatch(
+			batch, hasMore, gen, err := c.fetchNextChanUpdateBatch(
 				iterState,
 			)
 			if err != nil {
@@ -2470,7 +2545,7 @@ func (c *KVStore) ChanUpdatesInHorizon(_ context.Context,
 			}
 
 			// Update cache after successful batch yield.
-			c.updateChanCacheBatch(iterState.edgesToCache)
+			c.updateChanCacheBatch(iterState.edgesToCache, gen)
 			iterState.edgesToCache = make(map[uint64]ChannelEdge)
 
 			// If we we're done, then we can just break out here
@@ -3362,25 +3437,37 @@ func (c *KVStore) delChannelEdgeUnsafe(edges, edgeIndex, chanIndex,
 func makeZombiePubkeys(node1, node2 [33]byte, e1, e2 *time.Time) ([33]byte,
 	[33]byte) {
 
+	// Work out which side is stale, then fill in that side's key. Each slot
+	// is only ever set from its own node's key, so the keys can't end up in
+	// the wrong slot, which would leave the channel impossible to
+	// resurrect.
+	var stale1, stale2 bool
 	switch {
-	// If we don't have either edge policy, we'll return both pubkeys so
-	// that the channel can be resurrected by either party.
+	// If we don't have either edge policy, both sides are stale, so that
+	// the channel can be resurrected by either party.
 	case e1 == nil && e2 == nil:
-		return node1, node2
+		stale1, stale2 = true, true
 
 	// If we're missing edge1, or if both edges are present but edge1 is
-	// older, we'll return edge1's pubkey and a blank pubkey for edge2. This
-	// means that only an update from edge1 will be able to resurrect the
-	// channel.
+	// older, only an update from node1 can resurrect the channel.
 	case e1 == nil || (e2 != nil && e1.Before(*e2)):
-		return node1, [33]byte{}
+		stale1 = true
 
-	// Otherwise, we're missing edge2 or edge2 is the older side, so we
-	// return a blank pubkey for edge1. In this case, only an update from
-	// edge2 can resurect the channel.
+	// Otherwise, we're missing edge2 or edge2 is the older side, so only an
+	// update from node2 can resurrect the channel.
 	default:
-		return [33]byte{}, node1
+		stale2 = true
 	}
+
+	var key1, key2 [33]byte
+	if stale1 {
+		key1 = node1
+	}
+	if stale2 {
+		key2 = node2
+	}
+
+	return key1, key2
 }
 
 // UpdateEdgePolicy updates the edge routing policy for a single directed edge
@@ -3440,6 +3527,7 @@ func (c *KVStore) UpdateEdgePolicy(ctx context.Context,
 				return ErrEdgeNotFound
 			default:
 				c.updateEdgeCache(edge, isUpdate1)
+				c.cacheGen++
 				return nil
 			}
 		},
@@ -4178,7 +4266,7 @@ func (c *KVStore) FetchChannelEdgesByID(_ context.Context,
 			// party as this is the only information we have about
 			// it and return an error signaling so.
 			zombieEdge, err := models.NewV1Channel(
-				0, chainhash.Hash{}, pubKey1, pubKey2,
+				chanID, chainhash.Hash{}, pubKey1, pubKey2,
 				&models.ChannelV1Fields{},
 			)
 			if err != nil {
@@ -4222,6 +4310,33 @@ func (c *KVStore) FetchChannelEdgesByID(_ context.Context,
 	}
 
 	return edgeInfo, policy1, policy2, nil
+}
+
+// FetchChannelEdgesByIDPreferred looks up the channel by ID. The KV store
+// only supports gossip v1, so this simply delegates to the versioned fetch.
+//
+// NOTE: part of the Store interface.
+func (c *KVStore) FetchChannelEdgesByIDPreferred(ctx context.Context,
+	chanID uint64) (
+	*models.ChannelEdgeInfo, *models.ChannelEdgePolicy,
+	*models.ChannelEdgePolicy, error) {
+
+	return c.FetchChannelEdgesByID(ctx, lnwire.GossipVersion1, chanID)
+}
+
+// FetchChannelEdgesByOutpointPreferred looks up the channel by funding
+// outpoint. The KV store only supports gossip v1, so this simply delegates to
+// the versioned fetch.
+//
+// NOTE: part of the Store interface.
+func (c *KVStore) FetchChannelEdgesByOutpointPreferred(
+	ctx context.Context, op *wire.OutPoint) (
+	*models.ChannelEdgeInfo, *models.ChannelEdgePolicy,
+	*models.ChannelEdgePolicy, error) {
+
+	return c.FetchChannelEdgesByOutpoint(
+		ctx, lnwire.GossipVersion1, op,
+	)
 }
 
 // IsPublicNode is a helper method that determines whether the node with the
@@ -4384,6 +4499,7 @@ func (c *KVStore) MarkEdgeZombie(_ context.Context, v lnwire.GossipVersion,
 
 	c.rejectCache.remove(lnwire.GossipVersion1, chanID)
 	c.chanCache.remove(lnwire.GossipVersion1, chanID)
+	c.cacheGen++
 
 	return nil
 }
@@ -4460,6 +4576,7 @@ func (c *KVStore) markEdgeLiveUnsafe(tx kvdb.RwTx, chanID uint64) error {
 
 	c.rejectCache.remove(lnwire.GossipVersion1, chanID)
 	c.chanCache.remove(lnwire.GossipVersion1, chanID)
+	c.cacheGen++
 
 	return nil
 }
@@ -4921,7 +5038,7 @@ func deserializeLightningNode(r io.Reader) (*models.Node, error) {
 	numAddresses := int(byteOrder.Uint16(scratch[:2]))
 
 	var addresses []net.Addr
-	for i := 0; i < numAddresses; i++ {
+	for range numAddresses {
 		address, err := DeserializeAddr(r)
 		if err != nil {
 			return nil, err

@@ -3,9 +3,9 @@ package htlcswitch
 import (
 	"context"
 
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/invoices"
@@ -24,6 +24,11 @@ type InvoiceDatabase interface {
 	// LookupInvoice attempts to look up an invoice according to its 32
 	// byte payment hash.
 	LookupInvoice(context.Context, lntypes.Hash) (invoices.Invoice, error)
+
+	// LookupInvoiceByRef attempts to look up an invoice using an explicit
+	// invoice reference.
+	LookupInvoiceByRef(context.Context, invoices.InvoiceRef) (
+		invoices.Invoice, error)
 
 	// NotifyExitHopHtlc attempts to mark an invoice as settled. If the
 	// invoice is a debug invoice, then this method is a noop as debug
@@ -76,10 +81,6 @@ type dustHandler interface {
 	// getDustClosure returns a closure that can evaluate whether a passed
 	// HTLC is dust.
 	getDustClosure() dustClosure
-
-	// getCommitFee returns the commitment fee in satoshis from either the
-	// local or remote commitment. This does not include dust.
-	getCommitFee(remote bool) btcutil.Amount
 }
 
 // scidAliasHandler is an interface that the ChannelLink implements so it can
@@ -112,19 +113,17 @@ type scidAliasHandler interface {
 	zeroConfConfirmed() bool
 }
 
-// ChannelUpdateHandler is an interface that provides methods that allow
-// sending lnwire.Message to the underlying link as well as querying state.
-type ChannelUpdateHandler interface {
-	// HandleChannelUpdate handles the htlc requests as settle/add/fail
-	// which sent to us from remote peer we have a channel with.
-	//
-	// NOTE: This function MUST be non-blocking (or block as little as
-	// possible).
-	HandleChannelUpdate(lnwire.Message)
-
+// ChannelInfoProvider provides a read-only view of a ChannelLink that exposes
+// forwarding bandwidth and eligibility information to external subsystems.
+type ChannelInfoProvider interface {
 	// ChanID returns the channel ID for the channel link. The channel ID
 	// is a more compact representation of a channel's full outpoint.
 	ChanID() lnwire.ChannelID
+
+	// ShortChanID returns the short channel ID for the channel link. The
+	// short channel ID encodes the exact location in the main chain that
+	// the original funding output can be found.
+	ShortChanID() lnwire.ShortChannelID
 
 	// Bandwidth returns the amount of milli-satoshis which current link
 	// might pass through channel link. The value returned from this method
@@ -144,6 +143,19 @@ type ChannelUpdateHandler interface {
 	// htlc to the channel, taking the amount of the htlc to add as a
 	// parameter.
 	MayAddOutgoingHtlc(lnwire.MilliSatoshi) error
+}
+
+// ChannelUpdateHandler is an interface that provides methods that allow
+// sending lnwire.Message to the underlying link as well as querying state.
+type ChannelUpdateHandler interface {
+	// HandleChannelUpdate handles the htlc requests as settle/add/fail
+	// which sent to us from remote peer we have a channel with.
+	//
+	// NOTE: This function MUST be non-blocking (or block as little as
+	// possible).
+	HandleChannelUpdate(lnwire.Message)
+
+	ChannelInfoProvider
 
 	// EnableAdds sets the ChannelUpdateHandler state to allow
 	// UpdateAddHtlc's in the specified direction. It returns true if the
@@ -265,21 +277,23 @@ type ChannelLink interface {
 	// ChannelPoint returns the channel outpoint for the channel link.
 	ChannelPoint() wire.OutPoint
 
-	// ShortChanID returns the short channel ID for the channel link. The
-	// short channel ID encodes the exact location in the main chain that
-	// the original funding output can be found.
-	ShortChanID() lnwire.ShortChannelID
-
-	// UpdateShortChanID updates the short channel ID for a link. This may
-	// be required in the event that a link is created before the short
-	// chan ID for it is known, or a re-org occurs, and the funding
-	// transaction changes location within the chain.
-	UpdateShortChanID() (lnwire.ShortChannelID, error)
+	// UpdateShortChanID sets the confirmed short channel ID of a
+	// zero-conf channel on the link's channel state, once the funding
+	// transaction has confirmed.
+	UpdateShortChanID(realScid lnwire.ShortChannelID) (
+		lnwire.ShortChannelID, error)
 
 	// UpdateForwardingPolicy updates the forwarding policy for the target
 	// ChannelLink. Once updated, the link will use the new forwarding
 	// policy to govern if it an incoming HTLC should be forwarded or not.
 	UpdateForwardingPolicy(models.ForwardingPolicy)
+
+	// AdvertisedFee returns the fee this link's current forwarding policy
+	// charges to forward the given outgoing amount (base fee plus the
+	// proportional fee). It is the fee the node advertised for this link,
+	// as distinct from the (possibly larger) fee actually offered by the
+	// incoming HTLC.
+	AdvertisedFee(amtToForward lnwire.MilliSatoshi) lnwire.MilliSatoshi
 
 	// CheckHtlcForward should return a nil error if the passed HTLC details
 	// satisfy the current forwarding policy fo the target link. Otherwise,
@@ -357,7 +371,7 @@ type TowerClient interface {
 	// parameters within the client. This should be called during link
 	// startup to ensure that the client is able to support the link during
 	// operation.
-	RegisterChannel(lnwire.ChannelID, channeldb.ChannelType) error
+	RegisterChannel(lnwire.ChannelID, chanstate.ChannelType) error
 
 	// BackupState initiates a request to back up a particular revoked
 	// state. If the method returns nil, the backup is guaranteed to be
@@ -533,6 +547,47 @@ type htlcNotifier interface {
 		info channeldb.FinalHtlcInfo)
 }
 
+// ReputationManager is the read-only seam through which the switch feeds HTLC
+// forwarding lifecycle events to the (optional) local reputation subsystem.
+// It is a black box that only observes events to update internal reputation
+// state; it never affects forwarding decisions or the wire (log-only). When no
+// reputation manager is configured this is nil and the hooks are skipped.
+type ReputationManager interface {
+	// OnForward observes a forwarded HTLC at the point the switch
+	// commits to forwarding it to the outgoing channel. incomingChan and
+	// outgoingChan are the channel_ids of the incoming and outgoing
+	// channels, which are stable for a channel's lifetime unlike its
+	// short channel id. advertisedFee is the total fee the node
+	// advertised for this forward (the outgoing link's outbound fee plus
+	// the incoming link's inbound fee, clamped at zero; not the fee
+	// offered by the incoming HTLC), height is the switch's current best
+	// block height, and accountable is the accountable bit as received on
+	// the incoming HTLC.
+	//
+	// Only the outgoing channel is identified, not the outgoing HTLC: at
+	// this point the switch has not yet handed the packet to the outgoing
+	// link, so no outgoing HTLC ID has been assigned. HTLCs are therefore
+	// tracked by their incoming circuit key, which is stable for the whole
+	// lifecycle.
+	OnForward(incoming CircuitKey, incomingChan,
+		outgoingChan lnwire.ChannelID, incomingAmt, outgoingAmt,
+		advertisedFee lnwire.MilliSatoshi, incomingCltv, height uint32,
+		accountable bool)
+
+	// OnSettle observes the successful resolution of a forwarded HTLC.
+	//
+	// Resolutions identify the HTLC by its incoming circuit key alone:
+	// not every resolution path knows the outgoing channel (an add failed
+	// back through the outgoing link's mailbox, for example, never had a
+	// keystone set), so the manager matches resolutions to the forwards
+	// it recorded by circuit key.
+	OnSettle(incoming CircuitKey)
+
+	// OnFail observes the failed resolution of a forwarded HTLC. See
+	// OnSettle for how the HTLC is identified.
+	OnFail(incoming CircuitKey)
+}
+
 // AuxHtlcModifier is an interface that allows the sender to modify the outgoing
 // HTLC of a payment by changing the amount or the wire message tlv records.
 type AuxHtlcModifier interface {
@@ -573,4 +628,84 @@ type AuxTrafficShaper interface {
 	// custom records to put it under the purview of the traffic shaper,
 	// meaning that it's from a custom channel.
 	IsCustomHTLC(htlcRecords lnwire.CustomRecords) bool
+}
+
+// AttemptStore defines the interface for initializing, managing, and tracking
+// the lifecycle of HTLC payment attempts. It supports both local and remote
+// payment lifecycle controllers.
+//
+// NOTE: This store is designed to be managed by a *single* logical dispatcher
+// (e.g., a ChannelRouter instance, or a remote payment orchestrator) at a time
+// to avoid collisions of attemptIDs and ensure an unambiguous source of truth
+// for payment state. Concurrent usage by multiple dispatchers is NOT supported.
+type AttemptStore interface {
+	// InitAttempt persists the intent to dispatch a payment attempt,
+	// creating a durable record that serves as an idempotency key. This
+	// method should be called before the HTLC is dispatched to the network.
+	//
+	// NOTE: This method provides a guarantee that only one HTLC can be
+	// initialized for a given attempt ID until the ID is explicitly cleaned
+	// from the store.
+	InitAttempt(attemptID uint64) error
+
+	// StoreResult stores the result of a given payment attempt (identified
+	// by attemptID). This will be called when a result is received from the
+	// network.
+	StoreResult(attemptID uint64, result *networkResult) error
+
+	// FailPendingAttempt transitions an initialized attempt from an
+	// initialized to a failed state and records the provided reason. This
+	// is the synchronous rollback mechanism for attempts that fail before
+	// being committed to the forwarding engine. It returns an error if the
+	// underlying storage fails.
+	FailPendingAttempt(attemptID uint64, reason *LinkError) error
+
+	// FetchPendingAttempts returns a list of all attempt IDs that are
+	// currently in the pending state.
+	//
+	// NOTE: This function is primarily used by the Switch's startup logic
+	// to identify and clean up internally orphaned payment attempts. These
+	// occur when an attempt is initialized via InitAttempt but a crash
+	// prevents its full dispatch to the network (e.g., between InitAttempt
+	// and CommitCircuits). By fetching these pending attempts, the Switch
+	// can transition their state to FAILED, preventing external callers
+	// from indefinitely hanging on GetAttemptResult for an un-dispatched
+	// attempt.
+	FetchPendingAttempts() ([]uint64, error)
+
+	// GetResult returns the network result for the specified attempt ID if
+	// it's available.
+	//
+	// NOTE: This method should return ErrAttemptResultPending for attempts
+	// that have been initialized via InitAttempt but for which a final
+	// result (settle/fail) has not yet been stored. ErrPaymentIDNotFound is
+	// returned for attempts that are unknown.
+	GetResult(attemptID uint64) (*networkResult, error)
+
+	// SubscribeResult subscribes to be notified when a result for a
+	// specific attempt ID becomes available. It returns a channel that will
+	// receive the result.
+	//
+	// NOTE: For backwards compatibility, the returned channel should only
+	// receive a value for attempts that have a final result (settle/fail).
+	// Subscribers should *not* be notified of the initial pending state
+	// created by InitAttempt.
+	SubscribeResult(attemptID uint64) (<-chan *networkResult, error)
+
+	// CleanStore removes all attempt results from the store except for
+	// those listed in the keepPids map. This allows for a "delete all
+	// except" approach to cleanup.
+	CleanStore(keepPids map[uint64]struct{}) error
+
+	// DeleteAttempts removes terminal (settled or failed) attempt results
+	// from the store. The returned map reports the outcome for each
+	// requested attempt ID.
+	DeleteAttempts(attemptIDs []uint64) (map[uint64]DeletionStatus, error)
+
+	// DisableRemoteRouter checks for attempt entries and, if none are
+	// found, deletes the remote router marker from the database. The
+	// external controller that dispatched the attempts is responsible
+	// for cleaning results from the store (e.g. via DeleteAttempts)
+	// before calling this method.
+	DisableRemoteRouter() error
 }

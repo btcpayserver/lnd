@@ -3,16 +3,18 @@
 2. [Minimum Recommended Skillset](#minimum-recommended-skillset)
 3. [Required Reading](#required-reading)
 4. [Substantial contributions only](#substantial-contributions-only)
-5. [Development Practices](#development-practices)
+5. [New Contributors](#new-contributors)
+6. [Development Practices](#development-practices)
    1. [Share Early, Share Often](#share-early-share-often)
    1. [Development Guidelines](#development-guidelines)
-5. [Code Approval Process](#code-approval-process)
+7. [Code Approval Process](#code-approval-process)
    1. [Code Review](#code-review)
+   1. [Continuous Integration](#continuous-integration)
    1. [Rework Code (if needed)](#rework-code-if-needed)
    1. [Acceptance](#acceptance)
    1. [Backporting Changes](#backporting-changes)
    1. [Review Bot](#review-bot)
-7. [Contribution Standards](#contribution-standards)
+8. [Contribution Standards](#contribution-standards)
    1. [Contribution Checklist](#contribution-checklist)
    1. [Licensing of Contributions](#licensing-of-contributions)
 
@@ -114,6 +116,19 @@ Also, consider increasing the test coverage of the code by writing more unit
 tests first, which is also a very valuable way to contribute and learn more
 about the code base.
 
+# New Contributors
+Due to the ubiquity of LLM coding tools, pull requests
+from new contributors are not prioritized for review. If you're a
+new contributor with aspirations to contribute to LND, we recommend starting
+with issue triage and PR reviews. These are a better avenue to demonstrate
+your knowledge and desire to contribute to open source than new code in this
+era of easy AI-assisted code generation. This should also help build a track 
+record that makes your future PRs easier to prioritize.
+
+If you spot a glaring issue, we may still merge the fix or take it over
+ourselves. And if you're a new developer who notices an issue with the code,
+consider opening a detailed issue instead of a PR.
+
 # Development Practices
 
 Developers are expected to work in their own trees and submit pull requests when
@@ -196,6 +211,23 @@ other checks which are generally performed as follows:
 - The change is not something which is deemed inappropriate by community
   consensus
 
+## Continuous Integration
+
+CI does not run automatically on a new pull request. When a pull request is
+opened it gets the `ci-hold` label, and while the label is present the CI
+workflow skips all of its jobs and the `CI result` check fails with "CI is
+held". This keeps the CI runners free for pull requests that are ready to be
+tested. Once a maintainer has taken a first look at the pull request they
+remove the label, which starts CI for the latest commit of the pull request.
+New commits pushed while the label is present are held as well. Maintainers can
+remove the label from their own pull requests right away.
+
+Once CI runs, pull requests only run the fast checks (linting, static checks,
+the commit checks, the cross compilation and part of the unit tests). The full
+unit test matrix and the integration tests run in the merge queue. A maintainer
+can add the `full-ci` label to run the merge queue checks on a pull request.
+See [CI Runs](ci-runs.md) for the complete trigger, job, and cache map.
+
 ## Rework Code (if needed)
 
 After the code review, the change will be accepted immediately if no issues are
@@ -220,7 +252,10 @@ Before your code is accepted, the [release notes we keep in-tree for the next
 upcoming milestone should be extended to describe the changes contained in your
 PR](https://github.com/lightningnetwork/lnd/tree/master/docs/release-notes).
 Unless otherwise mentioned by the reviewers of your PR, the description of your
-changes should live in the document set for the _next_ major release. 
+changes should be added as a release note fragment. Follow the [release note
+guide](release-notes/README.md) and add a file named after your PR to
+`docs/release-notes/unreleased/` instead of editing a shared release note
+document.
 
 Once your code is accepted, it will be integrated with the master branch. After
 2+ (sometimes 1) LGTM's (approvals) are given on a PR, it's eligible to land in

@@ -81,9 +81,16 @@ flowchart LR
 `BudgetAggregator` implements this interface by grouping inputs with the same
 deadline together. Inputs with the same deadline express the same time
 sensitivity, so it makes sense to sweep them in the same transaction. Once
-grouped, inputs in each batch are sorted based on their budgets. The only
-exception is inputs with the `ExclusiveGroup` flag set, which will be swept
-alone.
+grouped, inputs in each batch are sorted based on their budgets. Inputs with an
+`ExclusiveGroup` or the `NoInputBatch` flag set are instead placed in their own
+input set. `ExclusiveGroup` models mutually exclusive alternatives, while
+`NoInputBatch` isolates an independent sweep input without excluding any other
+input. When ordering sets for scarce wallet funding, `BudgetAggregator` ranks
+single-input `NoInputBatch` Stage 1 outgoing HTLC timeouts behind healthy sets
+so foreign-conflicted timeouts isolated by the sweeper do not starve uncontested
+sweeps; callers should not set `NoInputBatch` on unconflicted Stage 1 outgoing
+HTLC timeouts if they require normal deadline priority. Wallet inputs may still
+be added to either type of set to fund its fee.
 
 Once the batching is finished, an `InputSet` is returned, which is an interface
 used to decide whether a wallet UTXO is needed or not when creating the
@@ -111,6 +118,50 @@ perform an RBF again in the coming blocks.
 for the first time, unless its budget has been used up, `TxPublisher` will
 guarantee that the initial publish meets the RBF requirements.
 
+`TxPublisher` diagnoses constructed, non-fee mempool rejections with
+no-broadcast subset probes. It first attributes immediately available confirmed
+spends through `TxUnknownSpend`. If historical delivery is still pending for a
+multi-input missing-input failure, it instead isolates a rejected singleton.
+Underfunded probes, including small anchors, progressively borrow normal funding
+inputs and validate that group separately after rejection. A funding fee
+rejection proves input availability only, allowing missing-input attribution
+without treating it as script-validity evidence. Other funding failures remain
+inconclusive. An RBF fee rejection alone never identifies a bad input; its cause
+is retained even when funding cannot be checked. Probes use the failed attempt's
+fee and address policy and are never published, stored, or monitored. Auxiliary
+sweep logic is not bypassed.
+
+`UtxoSweeper` applies the resulting `BadInput` evidence. Permanent script or
+missing-input attribution terminates only that tracked input, or quarantines a
+diagnosed wallet UTXO. Survivors retain their requested starting rates while
+the new set recalculates its aggregate fee curve. Confirmed third-party spends
+retain the existing fee line. A backend- reported singleton mempool conflict
+remains retryable with its spend subscription intact; valid siblings are
+resubmitted without it. Temporary wallet exclusions accumulate across that
+immediate retry chain and clear when it ends or returns to normal block
+retries. Eligible diagnosis keeps unattributed conflicts retryable without fee
+escalation. Other requests use the normal retry-fee policy. Fee initialization
+follows existing budget and zero-delta retry paths. Transient backend failures
+and fee refusals (RBF, relay minimum or mempool minimum) during probing
+retain their cause and follow normal
+retry-fee policy, including retries at the cap. Full-RBF fee refusals retain
+whole-set retries instead of input attribution. Other aborted, unchanged-set
+diagnoses must advance their fee and become fatal if advancement fails; known
+terminal rejections with skipped or completed singleton-free diagnosis retain
+the whole-set fatal outcome.
+
+A rejected replacement does not displace an already accepted transaction.
+`TxPublisher` retains monitoring until an actual spend is attributed or the
+sweeper conclusively excludes its input. Requests retain their exclusive-group
+identity after tracked-input removal, so the confirmed anchor resolver excludes
+alternative commitments even when either anchor was previously removed. Retained
+rejected attempts then release monitoring even at the fee cap; legacy fee-only
+retention keeps its existing policy. Terminal cleanup identifies the accepted
+transaction. Initial
+bad-input diagnosis is therefore not applied to rejected replacements.
+Terminal results also release the fee-bump monitor and cancel rebroadcast when
+they identify a transaction.
+
 #### `FeeFunction`
 
 `FeeFunction` is an interface that specifies a function over a starting fee
@@ -135,6 +186,22 @@ directly.
 The ending fee rate is the value from dividing the budget by the size of the
 sweeping transaction, and capped at the `--sweeper.maxfeerate`. The ending fee
 rate can be overridden by setting the `--budget` via `bumpfee` cli.
+
+When the estimated starting fee rate is capped at the ending fee rate,
+`LinearFeeFunction` initializes with a zero delta. For self-funded sweeps
+(such as revoked breach outputs that do not borrow wallet coins),
+`TxPublisher` publishes immediately at that ceiling across any remaining
+deadline instead of failing initialization, and `Increment` then returns
+`ErrMaxPosition` immediately. For wallet-funded sweeps (such as anchor CPFPs),
+`TxPublisher` still rejects a zero-delta curve with `ErrZeroFeeRateDelta` while
+`width > 1` (`confTarget > 2`) so scarce confirmed wallet UTXOs are not locked
+in an under-priced sweep transaction. When integer rounding produces a zero
+delta while the starting fee rate is still below the ending fee rate on a
+self-funded sweep, `Increment` skips intermediate flat positions to `width - 1`
+before advancing to the ending fee rate on the next call. When more than one
+block remains (`confTarget > 1`), explicit caller-supplied starting fee rates
+above the budget-derived ending fee rate are still rejected (for
+`confTarget <= 1`, the curve immediately uses the ending fee rate).
 
 For instance, suppose `lnd` is using `bitcoind` as its fee estimator, and an
 input with a deadline of 1000 blocks and a budget of 200,000 sats is being
@@ -210,4 +277,26 @@ outputs minus the sum of their budgets. By default, 50% of this value is used
 as the budget, to customize it, either use
 `--sweeper.budget.anchorcpfp` to specify sats, or use
 `--sweeper.budget.anchorcpfpratio` to specify a ratio.
+
+#### Sweeping Breached Channel Outputs
+
+When a counterparty broadcasts a revoked commitment transaction,
+`BreachArbitrator` offers each breached output directly to `UtxoSweeper` once
+the breach transaction confirms:
+
+- Our own `to_remote` output is offered as a normal sweep using the `ToLocal`
+  budget, no deadline (`DeadlineHeight: None`), `NoInputBatch: false`, and
+  `Immediate: false`. Script-enforced lease `to_remote` outputs expose their
+  CLTV maturity via `RequiredLockTime()` so `UtxoSweeper` isolates and sweeps
+  them once mature without blocking revoked penalty claims.
+- Revoked `to_local` and second-level HTLC outputs are isolated with
+  `NoInputBatch: true`, `Immediate: true`, a hard deadline one block before
+  the peer's CSV delay expires (anchored to the breach or second-level
+  confirmation height), and the `DeadlineHTLC` budget capped at the output
+  value minus the dust floor.
+- Revoked first-level HTLC outputs are isolated with `NoInputBatch: true`,
+  `Immediate: false`, a soft deadline, and the same capped `DeadlineHTLC`
+  budget. If the peer takes a first-level HTLC to the second level, the
+  converted second-level output is offered immediately with its hard deadline
+  anchored to the second-level confirmation height.
 

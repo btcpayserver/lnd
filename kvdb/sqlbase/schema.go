@@ -62,7 +62,7 @@ CREATE INDEX IF NOT EXISTS `+table+`_p
 CREATE UNIQUE INDEX IF NOT EXISTS `+table+`_up
     ON `+tableInSchema+`
     (parent_id, key) WHERE parent_id IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS `+table+`_unp
+CREATE UNIQUE INDEX IF NOT EXISTS `+table+`_unp 
     ON `+tableInSchema+` (key) WHERE parent_id IS NULL;
 `)
 

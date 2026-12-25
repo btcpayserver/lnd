@@ -25,22 +25,16 @@
   leave HTLCs pending during channel lifecycle transitions, potentially causing
   unnecessary force closes and on-chain fees.
 
-* [Fixed historical graph
-  synchronization](https://github.com/lightningnetwork/lnd/pull/11173) so a
-  peer whose channel range response cannot be used is rotated out of the
-  current historical sync. The sync manager selects another peer without
-  disconnecting the first one or waiting for the historical sync interval.
-
-* [Fixed native SQL graph migration](https://github.com/lightningnetwork/lnd/pull/11179)
-  failing with `unable to decode features: EOF` for legacy channel records
-  with empty features. The migration now uses the regular graph reader's
-  existing feature-format compatibility handling.
-
 * The [HTLC forward
   interceptor](https://github.com/lightningnetwork/lnd/pull/11163) now
   reconciles incoming-link replays after a forward is resumed. This prevents
   the replay from being handled as a second interception while the original
   outgoing HTLC remains active.
+
+* [Fixed native SQL graph migration](https://github.com/lightningnetwork/lnd/pull/11179)
+  failing with `unable to decode features: EOF` for legacy channel records
+  with empty features. The migration now uses the regular graph reader's
+  existing feature-format compatibility handling.
 
 * [Fixed AMP reconstruction failure canceling the entire
   invoice](https://github.com/lightningnetwork/lnd/pull/11198). An AMP set

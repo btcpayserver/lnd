@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/batch"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/lnwire"
@@ -81,25 +81,19 @@ type Store interface { //nolint:interfacebloat
 			*models.ChannelEdgePolicy) error, reset func()) error
 
 	// ForEachNodeCached is similar to forEachNode, but it returns
-	// DirectedChannel data to the call-back. If withAddrs is true, then
-	// the call-back will also be provided with the addresses associated
-	// with the node. The address retrieval will likely result in an
-	// additional round-trip to the database, so it should only be used if
-	// the addresses are actually needed.
+	// DirectedChannel data to the call-back.
 	//
 	// NOTE: The callback contents MUST not be modified.
 	ForEachNodeCached(ctx context.Context, v lnwire.GossipVersion,
-		withAddrs bool,
 		cb func(ctx context.Context, node route.Vertex,
-			addrs []net.Addr,
 			chans map[uint64]*DirectedChannel) error,
 		reset func()) error
 
-	// ForEachNode iterates through all the stored vertices/nodes in the
-	// graph, executing the passed callback with each node encountered. If
-	// the callback returns an error, then the transaction is aborted and
-	// the iteration stops early.
-	ForEachNode(ctx context.Context, v lnwire.GossipVersion,
+	// ForEachNode iterates through all nodes in the graph across all
+	// gossip versions, yielding each unique node exactly once. The
+	// callback receives the best available Node (highest advertised
+	// version preferred, falling back to shell nodes).
+	ForEachNode(ctx context.Context,
 		cb func(*models.Node) error, reset func()) error
 
 	// ForEachNodeCacheable iterates through all the stored vertices/nodes
@@ -162,21 +156,18 @@ type Store interface { //nolint:interfacebloat
 	GraphSession(ctx context.Context,
 		cb func(graph NodeTraverser) error, reset func()) error
 
-	// ForEachChannel iterates through all the channel edges stored within
-	// the graph and invokes the passed callback for each edge. The callback
-	// takes two edges as since this is a directed graph, both the in/out
-	// edges are visited. If the callback returns an error, then the
-	// transaction is aborted and the iteration stops early.
-	//
-	// NOTE: If an edge can't be found, or wasn't advertised, then a nil
-	// pointer for that particular channel edge routing policy will be
-	// passed into the callback.
-	//
-	// TODO(elle): add a cross-version iteration API and make this iterate
-	// over all versions.
-	ForEachChannel(ctx context.Context, v lnwire.GossipVersion,
+	// ForEachChannel iterates through all channel edges stored within the
+	// graph across all gossip versions, yielding each unique channel
+	// exactly once. The callback receives the edge info and both
+	// directional policies. When a channel is present on more than one
+	// version, a version that carries policies outranks a bare one, and
+	// the higher version only breaks a tie between two versions of equal
+	// policy state. Nil pointers are passed for policies that haven't
+	// been advertised.
+	ForEachChannel(ctx context.Context,
 		cb func(*models.ChannelEdgeInfo, *models.ChannelEdgePolicy,
-			*models.ChannelEdgePolicy) error, reset func()) error
+			*models.ChannelEdgePolicy) error,
+		reset func()) error
 
 	// ForEachChannelCacheable iterates through all the channel edges stored
 	// within the graph and invokes the passed callback for each edge. The
@@ -321,6 +312,25 @@ type Store interface { //nolint:interfacebloat
 	// keys of each node.
 	FetchChannelEdgesByID(ctx context.Context, v lnwire.GossipVersion,
 		chanID uint64) (
+		*models.ChannelEdgeInfo, *models.ChannelEdgePolicy,
+		*models.ChannelEdgePolicy, error)
+
+	// FetchChannelEdgesByIDPreferred behaves like FetchChannelEdgesByID
+	// but is version-agnostic: if the channel exists under multiple gossip
+	// versions it returns the preferred record. Preferred means the highest
+	// version with policies, falling back to the highest bare version.
+	FetchChannelEdgesByIDPreferred(ctx context.Context,
+		chanID uint64) (
+		*models.ChannelEdgeInfo, *models.ChannelEdgePolicy,
+		*models.ChannelEdgePolicy, error)
+
+	// FetchChannelEdgesByOutpointPreferred behaves like
+	// FetchChannelEdgesByOutpoint but is version-agnostic: if the channel
+	// exists under multiple gossip versions it returns the preferred
+	// record. Preferred means the highest version with policies, falling
+	// back to the highest bare version.
+	FetchChannelEdgesByOutpointPreferred(ctx context.Context,
+		op *wire.OutPoint) (
 		*models.ChannelEdgeInfo, *models.ChannelEdgePolicy,
 		*models.ChannelEdgePolicy, error)
 

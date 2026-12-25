@@ -27,6 +27,8 @@ func newSQLBaseConfig(config *Config, prefix string) *sqlbase.Config {
 		TableNamePrefix:       prefix,
 		SQLiteCmdReplacements: sqliteCmdReplacements,
 		WithTxLevelLock:       config.WithGlobalLock,
+		WriteTxRepeatableRead: config.WriteTxRepeatableRead,
+		Quit:                  config.Quit,
 	}
 }
 
@@ -45,5 +47,15 @@ func NewMigrationBackend(ctx context.Context, config *Config, prefix string) (
 
 	return sqlbase.NewPostgresBackend(
 		ctx, newSQLBaseConfig(config, prefix),
+	)
+}
+
+// HasRootBucket reports whether the PostgreSQL KV table for prefix exists and
+// contains the given top-level bucket without creating schemas or tables.
+func HasRootBucket(ctx context.Context, config *Config, prefix string,
+	bucketKey []byte) (bool, error) {
+
+	return sqlbase.HasRootBucket(
+		ctx, newSQLBaseConfig(config, prefix), bucketKey,
 	)
 }

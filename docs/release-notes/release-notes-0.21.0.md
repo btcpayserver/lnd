@@ -122,6 +122,10 @@
   for peer-to-peer communication.
 
 ## Functional Enhancements
+* Added [pathfinding support](https://github.com/lightningnetwork/lnd/pull/10612)
+  for routing onion messages. The router can now find paths through the channel 
+  graph specifically filtered for nodes that advertise support for onion
+  messaging (feature bit 38/39).
 
 * [Added fast initial sync for `neutrino`-backed nodes via header
   import](https://github.com/lightningnetwork/lnd/pull/10552). On first startup,
@@ -226,6 +230,11 @@
   specify a list of inputs to use as transaction inputs via the new
   `inputs` field in `EstimateFeeRequest`.
 
+* [SignCoordinatorStreams](https://github.com/lightningnetwork/lnd/pull/8754)
+  allows a remote signer to connect to the lnd node, if the
+  `remotesigner.experimentalallowinboundconnection` cfg value has been set to
+  `true`.
+
 ## lncli Additions
 
 * The `estimatefee` command now supports the `--utxos` flag to specify explicit
@@ -248,9 +257,15 @@
   This applies to both funders and fundees, with the ability to override the
   value during channel opening or acceptance.
 
+
 * Rename [experimental endorsement signal](https://github.com/lightning/blips/blob/a833e7b49f224e1240b5d669e78fa950160f5a06/blip-0004.md)
   to [accountable](https://github.com/lightningnetwork/lnd/pull/10367) to match
   the latest [proposal](https://github.com/lightning/blips/pull/67).
+
+* [Added](https://github.com/lightningnetwork/lnd/pull/8754) support for a new
+  remote signer type `outbound`, which makes an outbound connection to the
+  watch-only node, instead of requiring on an inbound connection from the
+  watch-only node.
 
 ## RPC Updates
 
@@ -359,6 +374,13 @@
   queries, but all read queries will be served from the database until the cache
   is fully populated. This new behaviour can be opted out of via the new
   `--db.sync-graph-cache-load` option.
+
+* Autopilot's graph-wide channel scoring traversal [no longer requests node
+  addresses](https://github.com/lightningnetwork/lnd/pull/10796) from the
+  graph backend, since the scoring code does not consume them. This removes
+  an unnecessary address batch-load on the SQL backend, and lets the kvdb
+  backend serve the traversal from the in-memory graph cache when it is
+  loaded.
 
 * [Invoice pagination queries no longer use
   `OFFSET`](https://github.com/lightningnetwork/lnd/pull/10700). The five
@@ -596,15 +618,32 @@
 
 # Contributors (Alphabetical Order)
 
+* Abdulkbk
+* AbelLykens
+* ajaysehwal
+* Andras Banki-Horvath
 * bitromortac
 * Boris Nagaev
+* Calvin Zachman
+* Dario Anongba
 * Elle Mouton
+* elnosh
 * Erick Cestari
+* Euler-B
+* ffranr
+* George Tsagkarelis
 * Gijs van Dam
 * hieblmi
+* Liongrass
+* Matt Morehouse
 * Matthew Zipkin
 * Mohamed Awnallah
 * Nishant Bansal
+* Olaoluwa Osuntokun
+* Oliver Gugger
 * Pins
 * Suheb
+* ViktorT-11
+* Yash Bhutwala
+* Yong Yu
 * Ziggie

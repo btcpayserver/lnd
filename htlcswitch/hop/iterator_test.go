@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -98,12 +99,250 @@ func TestSphinxHopIteratorForwardingInstructions(t *testing.T) {
 		}
 
 		fwdInfo := pld.ForwardingInfo()
-		if fwdInfo != testCase.expectedFwdInfo {
+		if !reflect.DeepEqual(fwdInfo, testCase.expectedFwdInfo) {
 			t.Fatalf("#%v: wrong fwding info: expected %v, got %v",
 				i, spew.Sdump(testCase.expectedFwdInfo),
 				spew.Sdump(fwdInfo))
 		}
 	}
+}
+
+// TestDecodeHopIterator tests that DecodeHopIterator can successfully process
+// a real onion packet constructed by the sphinx library and return a valid hop
+// iterator with the correct forwarding information. It also tests various error
+// cases such as truncated packets and corrupted HMACs.
+func TestDecodeHopIterator(t *testing.T) {
+	t.Parallel()
+
+	// Generate a fresh private key for our onion processor (the
+	// "receiving" node).
+	receiverPrivKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	sphinxRouter := sphinx.NewRouter(
+		&sphinx.PrivKeyECDH{PrivKey: receiverPrivKey},
+		sphinx.NewNoOpReplayLog(),
+	)
+	require.NoError(t, sphinxRouter.Start())
+	defer sphinxRouter.Stop()
+
+	processor := NewOnionProcessor(sphinxRouter)
+
+	// Session key used by the "sender" to construct the onion.
+	sessionKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	// Build a TLV payload for the final hop with amount and CLTV.
+	var (
+		fwdAmt       uint64              = 500_000
+		outgoingCltv uint32              = 144
+		incomingCltv uint32              = 200
+		incomingAmt  lnwire.MilliSatoshi = 600_000
+		noBlinding   lnwire.BlindingPointRecord
+	)
+	var payloadBuf bytes.Buffer
+	tlvRecords := []tlv.Record{
+		record.NewAmtToFwdRecord(&fwdAmt),
+		record.NewLockTimeRecord(&outgoingCltv),
+	}
+	tlvStream, err := tlv.NewStream(tlvRecords...)
+	require.NoError(t, err)
+	require.NoError(t, tlvStream.Encode(&payloadBuf))
+
+	// Build a one-hop payment path to the receiver.
+	var path sphinx.PaymentPath
+	path[0] = sphinx.OnionHop{
+		NodePub: *receiverPrivKey.PubKey(),
+		HopPayload: sphinx.HopPayload{
+			Type:    sphinx.PayloadTLV,
+			Payload: payloadBuf.Bytes(),
+		},
+	}
+
+	// Create the onion packet.
+	rHash := [32]byte{0xaa, 0xbb, 0xcc}
+	onionPkt, err := sphinx.NewOnionPacket(
+		&path, sessionKey, rHash[:],
+		sphinx.DeterministicPacketFiller,
+	)
+	require.NoError(t, err)
+
+	// serializeOnion is a helper that encodes an onion packet to bytes.
+	serializeOnion := func(pkt *sphinx.OnionPacket) []byte {
+		var buf bytes.Buffer
+		require.NoError(t, pkt.Encode(&buf))
+		return buf.Bytes()
+	}
+
+	validOnionBytes := serializeOnion(onionPkt)
+
+	tests := []struct {
+		name         string
+		onionBytes   []byte
+		rHash        []byte
+		expectedFail lnwire.FailCode
+		checkPayload bool
+	}{
+		{
+			name:         "valid onion",
+			onionBytes:   validOnionBytes,
+			rHash:        rHash[:],
+			expectedFail: lnwire.CodeNone,
+			checkPayload: true,
+		},
+		{
+			name:         "truncated packet",
+			onionBytes:   validOnionBytes[:10],
+			rHash:        rHash[:],
+			expectedFail: lnwire.CodeInvalidOnionKey,
+		},
+		{
+			name:         "empty reader",
+			onionBytes:   []byte{},
+			rHash:        rHash[:],
+			expectedFail: lnwire.CodeInvalidOnionKey,
+		},
+		{
+			name: "corrupted HMAC",
+			onionBytes: func() []byte {
+				corrupted := make([]byte, len(validOnionBytes))
+				copy(corrupted, validOnionBytes)
+				// Flip a byte in the HMAC (last 32 bytes of
+				// the packet).
+				corrupted[len(corrupted)-1] ^= 0xff
+
+				return corrupted
+			}(),
+			rHash:        rHash[:],
+			expectedFail: lnwire.CodeInvalidOnionHmac,
+		},
+		{
+			name:         "wrong payment hash",
+			onionBytes:   validOnionBytes,
+			rHash:        bytes.Repeat([]byte{0xff}, 32),
+			expectedFail: lnwire.CodeInvalidOnionHmac,
+		},
+		{
+			name: "invalid version byte",
+			onionBytes: func() []byte {
+				corrupted := make([]byte, len(validOnionBytes))
+				copy(corrupted, validOnionBytes)
+				// Set an invalid version (first byte).
+				corrupted[0] = 0xff
+
+				return corrupted
+			}(),
+			rHash:        rHash[:],
+			expectedFail: lnwire.CodeInvalidOnionVersion,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			reader := bytes.NewReader(tc.onionBytes)
+			iterator, failCode := processor.DecodeHopIterator(
+				reader, tc.rHash, incomingCltv, incomingAmt,
+				noBlinding,
+			)
+
+			require.Equal(t, tc.expectedFail, failCode)
+
+			if !tc.checkPayload {
+				return
+			}
+
+			require.NotNil(t, iterator)
+
+			payload, role, err := iterator.HopPayload()
+			require.NoError(t, err)
+			require.Equal(t, RouteRoleCleartext, role)
+
+			fwdInfo := payload.ForwardingInfo()
+			require.Equal(
+				t, lnwire.MilliSatoshi(fwdAmt),
+				fwdInfo.AmountToForward,
+			)
+			require.Equal(
+				t, outgoingCltv, fwdInfo.OutgoingCLTV,
+			)
+		})
+	}
+}
+
+// TestDecodeHopIteratorsReplayRetainsIterator checks that batch replay
+// classification preserves the decoded payload for exact outcome recovery.
+func TestDecodeHopIteratorsReplayRetainsIterator(t *testing.T) {
+	t.Parallel()
+
+	receiverKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	router := sphinx.NewRouter(
+		&sphinx.PrivKeyECDH{PrivKey: receiverKey},
+		sphinx.NewMemoryReplayLog(),
+	)
+	require.NoError(t, router.Start())
+	t.Cleanup(func() {
+		router.Stop()
+	})
+	processor := NewOnionProcessor(router)
+
+	var payload bytes.Buffer
+	amt := uint64(500_000)
+	cltv := uint32(144)
+	stream, err := tlv.NewStream(
+		record.NewAmtToFwdRecord(&amt),
+		record.NewLockTimeRecord(&cltv),
+	)
+	require.NoError(t, err)
+	require.NoError(t, stream.Encode(&payload))
+
+	var path sphinx.PaymentPath
+	path[0] = sphinx.OnionHop{
+		NodePub: *receiverKey.PubKey(),
+		HopPayload: sphinx.HopPayload{
+			Type:    sphinx.PayloadTLV,
+			Payload: payload.Bytes(),
+		},
+	}
+	sessionKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	hash := [32]byte{1}
+	packet, err := sphinx.NewOnionPacket(
+		&path, sessionKey, hash[:], sphinx.DeterministicPacketFiller,
+	)
+	require.NoError(t, err)
+	var onion bytes.Buffer
+	require.NoError(t, packet.Encode(&onion))
+
+	decode := func(id byte) *DecodeHopIteratorResponse {
+		batchID := make([]byte, 16)
+		batchID[0] = id
+		responses, err := processor.DecodeHopIterators(
+			batchID, []DecodeHopIteratorRequest{{
+				OnionReader:    bytes.NewReader(onion.Bytes()),
+				RHash:          hash[:],
+				IncomingCltv:   200,
+				IncomingAmount: 600_000,
+			}}, false,
+		)
+		require.NoError(t, err)
+		require.Len(t, responses, 1)
+
+		return &responses[0]
+	}
+
+	iterator, code := decode(0).Result()
+	require.Equal(t, lnwire.CodeNone, code)
+	require.NotNil(t, iterator)
+
+	iterator, code = decode(1).Result()
+	require.Equal(t, lnwire.CodeInvalidOnionVersion, code)
+	require.NotNil(t, iterator)
+	decoded, _, err := iterator.HopPayload()
+	require.NoError(t, err)
+	require.True(t, decoded.ForwardingInfo().IsExit())
 }
 
 // TestForwardingAmountCalc tests calculation of forwarding amounts from the
@@ -142,7 +381,6 @@ func TestForwardingAmountCalc(t *testing.T) {
 	}
 
 	for _, testCase := range tests {
-		testCase := testCase
 
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
@@ -680,4 +918,48 @@ func TestBlindedRouteDummyHopPeeledLocally(t *testing.T) {
 	require.Equal(t, uint32(0), fwdInfo.OutgoingCLTV)
 	require.NotNil(t, fwdInfo.PathID)
 	require.Equal(t, secret, fwdInfo.PathID[:])
+}
+
+// TestFinalHopInvoiceEnvelope verifies that the payload of a blinded final hop
+// gives the invoice envelope of its encrypted data, from which the registry
+// rebuilds a BOLT 12 invoice.
+func TestFinalHopInvoiceEnvelope(t *testing.T) {
+	t.Parallel()
+
+	envelope := []byte{0xde, 0xad, 0xbe, 0xef}
+	data, err := record.EncodeBlindedRouteData(
+		record.NewFinalHopBlindedRouteData(
+			&record.PaymentConstraints{
+				MaxCltvExpiry:   1000,
+				HtlcMinimumMsat: 1,
+			}, make([]byte, 32), envelope,
+		),
+	)
+	require.NoError(t, err)
+
+	nodeKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	iterator := &sphinxHopIterator{
+		blindingKit: BlindingKit{
+			Processor:      &mockProcessor{},
+			IncomingAmount: 10000,
+			IncomingCltv:   500,
+			UpdateAddBlinding: tlv.SomeRecordT(
+				//nolint:ll
+				tlv.NewPrimitiveRecord[lnwire.BlindingPointTlvType](nodeKey.PubKey()),
+			),
+		},
+		router: sphinx.NewRouter(
+			&sphinx.PrivKeyECDH{PrivKey: nodeKey},
+			sphinx.NewMemoryReplayLog(),
+		),
+	}
+
+	payload, _, err := parseAndValidateRecipientData(
+		iterator, &Payload{encryptedData: data}, true,
+		RouteRoleCleartext,
+	)
+	require.NoError(t, err)
+	require.Equal(t, envelope, payload.InvoiceEnvelope())
 }

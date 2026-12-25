@@ -20,8 +20,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	flags "github.com/jessevdk/go-flags"
 	"github.com/lightninglabs/neutrino"
 	"github.com/lightningnetwork/lnd/autopilot"
@@ -470,7 +470,7 @@ type Config struct {
 	WalletUnlockPasswordFile string `long:"wallet-unlock-password-file" description:"The full path to a file (or pipe/device) that contains the password for unlocking the wallet; if set, no unlocking through RPC is possible and lnd will exit if no wallet exists or the password is incorrect; if wallet-unlock-allow-create is also set then lnd will ignore this flag if no wallet exists and allow a wallet to be created through RPC."`
 	WalletUnlockAllowCreate  bool   `long:"wallet-unlock-allow-create" description:"Don't fail with an error if wallet-unlock-password-file is set but no wallet exists yet."`
 
-	ResetWalletTransactions bool `long:"reset-wallet-transactions" description:"Removes all transaction history from the on-chain wallet on startup, forcing a full chain rescan starting at the wallet's birthday. Implements the same functionality as btcwallet's dropwtxmgr command. Should be set to false after successful execution to avoid rescanning on every restart of lnd."`
+	ResetWalletTransactions bool `long:"reset-wallet-transactions" description:"DEPRECATED. Legacy KVDB tx-history workaround. Clears unconfirmed txns and rewinds the on-chain wallet on startup for a full rescan starting at its birthday, preserving keys, labels, and confirmed tx metadata. Should be set to false after successful execution to avoid rescanning on every restart of lnd."`
 
 	CoinSelectionStrategy string `long:"coin-selection-strategy" description:"The strategy to use for selecting coins for wallet transactions." choice:"largest" choice:"random"`
 
@@ -573,7 +573,14 @@ type Config struct {
 
 	RPCMiddleware *lncfg.RPCMiddleware `group:"rpcmiddleware" namespace:"rpcmiddleware"`
 
+	// RemoteSigner defines how to connect to a remote signer node. If this
+	// is enabled, the node acts as a watch-only node in a remote signer
+	// setup.
 	RemoteSigner *lncfg.RemoteSigner `group:"remotesigner" namespace:"remotesigner"`
+
+	// WatchOnlyNode defines how to connect to a watch-only node. If this is
+	// enabled, the node acts as a remote signer in a remote signer setup.
+	WatchOnlyNode *lncfg.WatchOnlyNode `group:"watchonlynode" namespace:"watchonlynode"`
 
 	Sweeper *lncfg.Sweeper `group:"sweeper" namespace:"sweeper"`
 
@@ -685,6 +692,50 @@ func validateOnionMsgLimiter(name string, kbps, burstBytes uint64) error {
 	if burstBytes > uint64(math.MaxInt) {
 		return fmt.Errorf("%s burst-bytes=%v exceeds maximum %v",
 			name, burstBytes, math.MaxInt)
+	}
+
+	return nil
+}
+
+// validateOnionMsgConfig validates all onion message rate limiter options and
+// their mutual-exclusivity constraints.
+func validateOnionMsgConfig(opts *lncfg.ProtocolOptions) error {
+	if err := validateOnionMsgLimiter(
+		"protocol.onion-msg-peer",
+		opts.OnionMsgPeerKbps,
+		opts.OnionMsgPeerBurstBytes,
+	); err != nil {
+		return err
+	}
+	if err := validateOnionMsgLimiter(
+		"protocol.onion-msg-global",
+		opts.OnionMsgGlobalKbps,
+		opts.OnionMsgGlobalBurstBytes,
+	); err != nil {
+		return err
+	}
+	if err := validateOnionMsgLimiter(
+		"protocol.onion-msg-freebie",
+		opts.OnionMsgFreebieKbps,
+		opts.OnionMsgFreebieBurstBytes,
+	); err != nil {
+		return err
+	}
+
+	// The freebie bucket and relay-all are mutually exclusive: relay-all
+	// already admits strangers into the full per-peer onion message
+	// pipeline, so layering a narrower shared freebie bucket on top has
+	// no effect. validateOnionMsgLimiter above has already enforced the
+	// both-zero-or-both-positive invariant on the freebie pair, so it is
+	// sufficient to check a single field to detect "freebie enabled".
+	freebieEnabled := opts.OnionMsgFreebieKbps > 0 ||
+		opts.OnionMsgFreebieBurstBytes > 0
+	if opts.OnionMsgRelayAll && freebieEnabled {
+		return errors.New("protocol.onion-msg-relay-all and " +
+			"protocol.onion-msg-freebie-kbps are mutually " +
+			"exclusive: relay-all already admits strangers to " +
+			"the full per-peer pipeline, so layering a freebie " +
+			"bucket on top has no effect")
 	}
 
 	return nil
@@ -881,10 +932,9 @@ func DefaultConfig() Config {
 		FwdHistoryDeleteBatchSize: defaultFwdHistoryDeleteBatchSize,
 		CoinSelectionStrategy:     defaultCoinSelectionStrategy,
 		KeepFailedPaymentAttempts: defaultKeepFailedPaymentAttempts,
-		RemoteSigner: &lncfg.RemoteSigner{
-			Timeout: lncfg.DefaultRemoteSignerRPCTimeout,
-		},
-		Sweeper: lncfg.DefaultSweeperConfig(),
+		RemoteSigner:              lncfg.DefaultRemoteSignerCfg(),
+		WatchOnlyNode:             lncfg.DefaultWatchOnlyNodeCfg(),
+		Sweeper:                   lncfg.DefaultSweeperConfig(),
 		Htlcswitch: &lncfg.Htlcswitch{
 			MailboxDeliveryTimeout: htlcswitch.DefaultMailboxDeliveryTimeout,
 			QuiescenceTimeout:      lncfg.DefaultQuiescenceTimeout,
@@ -1199,19 +1249,14 @@ func ValidateConfig(cfg Config, interceptor signal.Interceptor, fileParser,
 	// limiter and leave the operator unprotected. Both zero is fine and
 	// explicitly means "disabled"; both positive is fine and enables
 	// the limiter.
-	if err := validateOnionMsgLimiter(
-		"protocol.onion-msg-peer",
-		cfg.ProtocolOptions.OnionMsgPeerKbps,
-		cfg.ProtocolOptions.OnionMsgPeerBurstBytes,
-	); err != nil {
+	if err := validateOnionMsgConfig(cfg.ProtocolOptions); err != nil {
 		return nil, mkErr("%s", err)
 	}
-	if err := validateOnionMsgLimiter(
-		"protocol.onion-msg-global",
-		cfg.ProtocolOptions.OnionMsgGlobalKbps,
-		cfg.ProtocolOptions.OnionMsgGlobalBurstBytes,
-	); err != nil {
-		return nil, mkErr("%s", err)
+
+	if cfg.ProtocolOptions.Bolt12OffersEnabled() {
+		if err := validateBolt12Offers(&cfg); err != nil {
+			return nil, mkErr("%s", err)
+		}
 	}
 
 	// Ensure that --maxchansize is properly handled when set by user.
@@ -1425,6 +1470,8 @@ func ValidateConfig(cfg Config, interceptor signal.Interceptor, fileParser,
 			sigNetChallenge, sigNetSeeds,
 		)
 		cfg.ActiveNetParams.Params = &chainParams
+		cfg.ActiveNetParams.SignetChallengeDigest = lncfg.
+			SignetChallengeDigest(sigNetChallenge)
 	}
 	if numNets > 1 {
 		str := "The mainnet, testnet, testnet4, regtest, simnet and " +
@@ -1951,16 +1998,26 @@ func ValidateConfig(cfg Config, interceptor signal.Interceptor, fileParser,
 		)
 	}
 
+	// Validate that the node isn't configured as both a remote signer and a
+	// watch-only node.
+	if cfg.RemoteSigner.Enable && cfg.WatchOnlyNode.IsSignerNode() {
+		return nil, fmt.Errorf("cannot be configured as both a " +
+			"watchonly node and a remote signer node " +
+			"simultaneously")
+	}
+
 	// Validate the subconfigs for workers, caches, and the tower client.
 	err = lncfg.Validate(
 		cfg.Workers,
 		cfg.Caches,
 		cfg.WtClient,
+		cfg.Watchtower,
 		cfg.DB,
 		cfg.Cluster,
 		cfg.HealthChecks,
 		cfg.RPCMiddleware,
 		cfg.RemoteSigner,
+		cfg.WatchOnlyNode,
 		cfg.Sweeper,
 		cfg.Htlcswitch,
 		cfg.Invoices,
@@ -2020,7 +2077,7 @@ func (c *Config) ImplementationConfig(
 			RestRegistrar:     rpcImpl,
 			ExternalValidator: rpcImpl,
 			DatabaseBuilder: NewDefaultDatabaseBuilder(
-				c, ltndLog,
+				c, ltndLog, interceptor.ShutdownChannel(),
 			),
 			WalletConfigBuilder: rpcImpl,
 			ChainControlBuilder: rpcImpl,
@@ -2029,10 +2086,12 @@ func (c *Config) ImplementationConfig(
 
 	defaultImpl := NewDefaultWalletImpl(c, ltndLog, interceptor, false)
 	return &ImplementationCfg{
-		GrpcRegistrar:       defaultImpl,
-		RestRegistrar:       defaultImpl,
-		ExternalValidator:   defaultImpl,
-		DatabaseBuilder:     NewDefaultDatabaseBuilder(c, ltndLog),
+		GrpcRegistrar:     defaultImpl,
+		RestRegistrar:     defaultImpl,
+		ExternalValidator: defaultImpl,
+		DatabaseBuilder: NewDefaultDatabaseBuilder(
+			c, ltndLog, interceptor.ShutdownChannel(),
+		),
 		WalletConfigBuilder: defaultImpl,
 		ChainControlBuilder: defaultImpl,
 	}
@@ -2603,4 +2662,33 @@ func logWarningsForDeprecation(cfg Config) {
 	for k := range deprecated {
 		ltndLog.Warnf("Config '%s' is deprecated, please remove it", k)
 	}
+}
+
+// validateBolt12Offers makes sure that the node can run BOLT 12 offers. The
+// offer store lives in native SQL. Checking at startup keeps a node from
+// failing later, on the first offer or the first payment.
+func validateBolt12Offers(cfg *Config) error {
+	if cfg.ProtocolOptions.NoOnionMessages() {
+		return errors.New("protocol.bolt12-offers needs onion messages")
+	}
+
+	if cfg.ProtocolOptions.NoRouteBlinding() {
+		return errors.New("protocol.bolt12-offers needs route blinding")
+	}
+
+	if cfg.DB == nil || !cfg.DB.UseNativeSQL {
+		return errors.New("protocol.bolt12-offers needs " +
+			"db.use-native-sql")
+	}
+
+	// The payment paths add routing.BlockPadding to the final CLTV delta
+	// in a uint16, so the BOLT 12 handler refuses a larger delta. The
+	// general config check sets only the lower bound.
+	maxDelta := uint32(math.MaxUint16 - routing.BlockPadding)
+	if cfg.Bitcoin.TimeLockDelta > maxDelta {
+		return fmt.Errorf("protocol.bolt12-offers needs "+
+			"bitcoin.timelockdelta of at most %d", maxDelta)
+	}
+
+	return nil
 }

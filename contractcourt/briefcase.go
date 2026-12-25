@@ -6,14 +6,15 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/lnwallet"
+	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/tlv"
 )
 
@@ -124,6 +125,13 @@ type ArbitratorLog interface {
 	// fully resolved, and the channel closure if finalized. This method
 	// will delete all on-disk state within the persistent log.
 	WipeHistory() error
+}
+
+// shortChanIDUpdater updates the resolver configuration captured by a
+// persistent arbitrator log after a channel receives its stable short channel
+// ID.
+type shortChanIDUpdater interface {
+	updateShortChanID(lnwire.ShortChannelID)
 }
 
 // ArbitratorState is an enum that details the current state of the
@@ -432,6 +440,13 @@ func newBoltArbitratorLog(db kvdb.Backend, cfg ChannelArbitratorConfig,
 // A compile time check to ensure boltArbitratorLog meets the ArbitratorLog
 // interface.
 var _ ArbitratorLog = (*boltArbitratorLog)(nil)
+
+func (b *boltArbitratorLog) updateShortChanID(
+	shortChanID lnwire.ShortChannelID,
+) {
+
+	b.cfg.ShortChanID = shortChanID
+}
 
 func fetchContractReadBucket(tx kvdb.RTx, scopeKey []byte) (kvdb.RBucket, error) {
 	scopeBucket := tx.ReadBucket(scopeKey)
@@ -1582,7 +1597,6 @@ func encodeTaprootAuxData(w io.Writer, c *ContractResolutions) error {
 
 	htlcBlobs := newAuxHtlcBlobs()
 	for _, htlc := range c.HtlcResolutions.IncomingHTLCs {
-		htlc := htlc
 
 		htlcSignDesc := htlc.SweepSignDesc
 		ctrlBlock := htlcSignDesc.ControlBlock
@@ -1619,7 +1633,6 @@ func encodeTaprootAuxData(w io.Writer, c *ContractResolutions) error {
 		})
 	}
 	for _, htlc := range c.HtlcResolutions.OutgoingHTLCs {
-		htlc := htlc
 
 		htlcSignDesc := htlc.SweepSignDesc
 		ctrlBlock := htlcSignDesc.ControlBlock

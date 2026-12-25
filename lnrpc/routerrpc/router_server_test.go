@@ -3,13 +3,15 @@ package routerrpc
 import (
 	"bytes"
 	"context"
+	"maps"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnwire"
 	paymentsdb "github.com/lightningnetwork/lnd/payments/db"
@@ -853,6 +855,7 @@ func TestProbePaymentRequestUsesUniqueHashPerLSP(t *testing.T) {
 
 	seenHashes := make(map[[32]byte]struct{})
 	probedDests := make(map[route.Vertex]struct{})
+	outgoingChanIDs := []uint64{123, 456}
 	expectedCltv := map[route.Vertex]int32{
 		bobVertex:  int32(bobHint.CLTVExpiryDelta),
 		eveVertex:  int32(eveHint.CLTVExpiryDelta),
@@ -875,6 +878,7 @@ func TestProbePaymentRequestUsesUniqueHashPerLSP(t *testing.T) {
 		probedDests[dest] = struct{}{}
 
 		require.Equal(t, expectedCltv[dest], req.FinalCltvDelta)
+		require.Equal(t, outgoingChanIDs, req.OutgoingChanIds)
 
 		return &RouteFeeResponse{
 			RoutingFeeMsat: int64(req.FinalCltvDelta),
@@ -887,7 +891,7 @@ func TestProbePaymentRequestUsesUniqueHashPerLSP(t *testing.T) {
 	// Act: estimate the route fee with a stubbed probe sender that records
 	// the generated per-LSP probe requests.
 	_, err = server.probePaymentRequestWithSender(
-		t.Context(), payReq, 1, sendProbe,
+		t.Context(), payReq, 1, outgoingChanIDs, sendProbe,
 	)
 
 	// Assert: all LSPs were probed, each probe had a unique payment hash,
@@ -898,4 +902,33 @@ func TestProbePaymentRequestUsesUniqueHashPerLSP(t *testing.T) {
 	require.Contains(t, probedDests, bobVertex)
 	require.Contains(t, probedDests, eveVertex)
 	require.Contains(t, probedDests, daveVertex)
+}
+
+// TestMacPermissionsCoverage checks that macPermissions has an entry for
+// exactly the RPCs of the Router service, as listed in its generated service
+// descriptor, and that each entry requires at least one permission. An RPC
+// without an entry is rejected outright by the macaroon interceptor, an entry
+// without an RPC is stale or misspelt, and an empty entry would accept any
+// valid macaroon.
+func TestMacPermissionsCoverage(t *testing.T) {
+	t.Parallel()
+
+	prefix := "/" + Router_ServiceDesc.ServiceName + "/"
+
+	var rpcs []string
+	for _, method := range Router_ServiceDesc.Methods {
+		rpcs = append(rpcs, prefix+method.MethodName)
+	}
+	for _, stream := range Router_ServiceDesc.Streams {
+		rpcs = append(rpcs, prefix+stream.StreamName)
+	}
+
+	require.ElementsMatch(
+		t, rpcs, slices.Collect(maps.Keys(macPermissions)),
+		"Router RPCs (A) and macPermissions entries (B) differ",
+	)
+
+	for method, ops := range macPermissions {
+		require.NotEmpty(t, ops, "%s requires no permissions", method)
+	}
 }

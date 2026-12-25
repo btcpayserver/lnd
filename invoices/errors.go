@@ -32,6 +32,12 @@ var (
 	// an invoice while the invoice is not in the open state.
 	ErrInvoiceCannotAccept = errors.New("cannot accept invoice")
 
+	// ErrInvoiceCannotSettle is returned when an attempt is made to move an
+	// ordinary invoice to the settled state directly, rather than by
+	// finalizing its htlcs. AMP retains its existing settlement path.
+	ErrInvoiceCannotSettle = errors.New("invoice can only be settled " +
+		"by finalizing its htlcs")
+
 	// ErrInvoicePreimageMismatch is returned when the preimage doesn't
 	// match the invoice hash.
 	ErrInvoicePreimageMismatch = errors.New("preimage does not match")
@@ -87,6 +93,20 @@ var (
 	ErrDuplicateInvoice = errors.New(
 		"invoice with payment hash already exists",
 	)
+
+	// ErrBolt12NoEnvelope is returned when a BOLT 12 invoice without an
+	// invoice envelope is added.
+	ErrBolt12NoEnvelope = errors.New("BOLT 12 invoice has no envelope")
+
+	// ErrBolt12BadEnvelope is returned when the invoice envelope of a
+	// BOLT 12 invoice does not decode.
+	ErrBolt12BadEnvelope = errors.New("BOLT 12 invoice envelope does " +
+		"not decode")
+
+	// ErrBolt12AMP is returned when an invoice is both a BOLT 12 and an
+	// AMP invoice.
+	ErrBolt12AMP = errors.New("a BOLT 12 invoice cannot be an AMP " +
+		"invoice")
 
 	// ErrDuplicatePayAddr is returned when an invoice with the target
 	// payment addr already exists.

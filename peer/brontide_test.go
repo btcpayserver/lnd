@@ -10,15 +10,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/actor"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/contractcourt"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	graphdb "github.com/lightningnetwork/lnd/graph/db"
@@ -26,11 +28,16 @@ import (
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/lnpeer"
 	"github.com/lightningnetwork/lnd/lntest/wait"
+	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwallet"
+	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/lightningnetwork/lnd/lnwallet/chancloser"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/msgmux"
+	"github.com/lightningnetwork/lnd/onionmessage"
+	"github.com/lightningnetwork/lnd/protofsm"
 	"github.com/lightningnetwork/lnd/routing/route"
+	"github.com/lightningnetwork/lnd/sqldb"
 	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/lightningnetwork/lnd/tor"
 	"github.com/stretchr/testify/mock"
@@ -142,9 +149,9 @@ func TestPeerChannelClosureShutdownResponseLinkRemoved(t *testing.T) {
 // TestPeerChannelClosureRejectsDirtyChannelWithoutLink rejects dirty channels
 // without a link.
 func TestPeerChannelClosureRejectsDirtyChannelWithoutLink(t *testing.T) {
-	addHtlc := func(a, b *channeldb.OpenChannel) {
+	addHtlc := func(a, b *chanstate.OpenChannel) {
 		aliceCommit := a.LocalCommitment
-		aliceCommit.Htlcs = []channeldb.HTLC{{
+		aliceCommit.Htlcs = []chanstate.HTLC{{
 			Amt:           1_000_000,
 			RefundTimeout: 1000,
 			OutputIndex:   2,
@@ -154,7 +161,7 @@ func TestPeerChannelClosureRejectsDirtyChannelWithoutLink(t *testing.T) {
 		a.RemoteCommitment = aliceCommit
 
 		bobCommit := b.LocalCommitment
-		bobCommit.Htlcs = []channeldb.HTLC{{
+		bobCommit.Htlcs = []chanstate.HTLC{{
 			Amt:           1_000_000,
 			RefundTimeout: 1000,
 			OutputIndex:   2,
@@ -522,7 +529,7 @@ func TestLinkFailureRetiresRestoredLegacyCloser(t *testing.T) {
 	const htlcAmt = btcutil.Amount(1_000_000)
 	htlcMsat := lnwire.NewMSatFromSatoshis(htlcAmt)
 
-	addHtlc := func(a, b *channeldb.OpenChannel) {
+	addHtlc := func(a, b *chanstate.OpenChannel) {
 		commitFee := lnwire.NewMSatFromSatoshis(
 			a.LocalCommitment.CommitFee,
 		)
@@ -531,7 +538,7 @@ func TestLinkFailureRetiresRestoredLegacyCloser(t *testing.T) {
 		aliceCommit.LocalBalance -= htlcMsat + commitFee
 		aliceCommit.LocalHtlcIndex = 1
 		aliceCommit.LocalLogIndex = 1
-		aliceCommit.Htlcs = []channeldb.HTLC{{
+		aliceCommit.Htlcs = []chanstate.HTLC{{
 			Amt:           htlcMsat,
 			RefundTimeout: 1000,
 			OutputIndex:   2,
@@ -544,7 +551,7 @@ func TestLinkFailureRetiresRestoredLegacyCloser(t *testing.T) {
 		bobCommit.RemoteBalance -= htlcMsat + commitFee
 		bobCommit.RemoteHtlcIndex = 1
 		bobCommit.RemoteLogIndex = 1
-		bobCommit.Htlcs = []channeldb.HTLC{{
+		bobCommit.Htlcs = []chanstate.HTLC{{
 			Amt:           htlcMsat,
 			RefundTimeout: 1000,
 			OutputIndex:   2,
@@ -793,6 +800,75 @@ func TestRetireChanCloserReleasesRbfResources(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// TestRbfCloserWithoutLink verifies that a dirty channel without a link does
+// not create a closer that cannot receive a flush event. A clean channel can
+// still initialize a closer for restart.
+func TestRbfCloserWithoutLink(t *testing.T) {
+	markDirty := func(a, b *chanstate.OpenChannel) {
+		channels := []*chanstate.OpenChannel{a, b}
+		for _, c := range channels {
+			htlc := chanstate.HTLC{
+				Amt:           1_000_000,
+				RefundTimeout: 1000,
+				OutputIndex:   2,
+			}
+			local := &c.LocalCommitment
+			local.Htlcs = []chanstate.HTLC{htlc}
+			remote := &c.RemoteCommitment
+			remote.Htlcs = []chanstate.HTLC{htlc}
+		}
+	}
+
+	for _, dirty := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dirty=%v", dirty), func(t *testing.T) {
+			update := noUpdate
+			if dirty {
+				update = markDirty
+			}
+
+			harness, err := createTestPeerWithChannel(t, update)
+			require.NoError(t, err)
+			p := harness.peer
+			channel := harness.channel
+			chanID := lnwire.NewChanIDFromOutPoint(
+				channel.ChannelPoint(),
+			)
+			require.Empty(t, harness.mockSwitch.links)
+			require.Equal(t, !dirty, channel.IsChannelClean())
+			useTestCloseRouter(t, p)
+
+			closer, err := p.initRbfChanCloser(channel)
+			if dirty {
+				require.ErrorContains(
+					t, err, "dirty channel without a link",
+				)
+				require.Nil(t, closer)
+				_, found := p.activeChanCloses.Load(chanID)
+				require.False(t, found)
+				err = routeMsg(t, p, msgmux.PeerMsg{
+					PeerPub: *p.IdentityKey(),
+					Message: lnwire.NewShutdown(
+						chanID,
+						genScript(t, p2wshAddress),
+					),
+				})
+				require.ErrorIs(
+					t, err, msgmux.ErrUnableToRouteMsg,
+				)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotNil(t, closer)
+			require.True(t, closer.IsRunning())
+			_, found := p.activeChanCloses.Load(chanID)
+			require.True(t, found)
+			p.deleteActiveChanCloser(chanID, channel.ChannelPoint())
+		})
+	}
+}
+
 // initTestRbfCloser constructs the production RBF closer with negotiated
 // features.
 func initTestRbfCloser(t *testing.T, p *Brontide,
@@ -801,7 +877,8 @@ func initTestRbfCloser(t *testing.T, p *Brontide,
 	rbfBits := lnwire.NewRawFeatureVector(lnwire.RbfCoopCloseOptional)
 	p.cfg.Features = lnwire.NewFeatureVector(rbfBits, lnwire.Features)
 	p.remoteFeatures = lnwire.NewFeatureVector(rbfBits, lnwire.Features)
-	require.True(t, p.rbfCoopCloseAllowed(channel.ChanType()))
+	chanID := lnwire.NewChanIDFromOutPoint(channel.ChannelPoint())
+	require.True(t, p.rbfCoopCloseAllowed(chanID, channel.ChanType()))
 
 	closer, err := p.initRbfChanCloser(channel)
 	require.NoError(t, err)
@@ -1474,8 +1551,6 @@ func TestChooseDeliveryScript(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
-
 		t.Run(test.name, func(t *testing.T) {
 			script, err := chooseDeliveryScript(
 				test.shutdownScript, test.userScript,
@@ -1505,7 +1580,7 @@ func TestCustomShutdownScript(t *testing.T) {
 	errMismatch := chancloser.ErrUpfrontShutdownScriptMismatch
 
 	// setShutdown is a function which sets the upfront shutdown address for
-	setShutdown := func(a, b *channeldb.OpenChannel) {
+	setShutdown := func(a, b *chanstate.OpenChannel) {
 		a.LocalShutdownScript = script
 		b.RemoteShutdownScript = script
 	}
@@ -1516,7 +1591,7 @@ func TestCustomShutdownScript(t *testing.T) {
 		// update is a function used to set values on the channel set up
 		// for the test. It is used to set values for upfront shutdown
 		// addresses.
-		update func(a, b *channeldb.OpenChannel)
+		update func(a, b *chanstate.OpenChannel)
 
 		// userCloseScript is the address specified by the user.
 		userCloseScript lnwire.DeliveryAddress
@@ -1558,8 +1633,6 @@ func TestCustomShutdownScript(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
-
 		t.Run(test.name, func(t *testing.T) {
 			// Open a channel.
 			harness, err := createTestPeerWithChannel(
@@ -1737,8 +1810,6 @@ func TestStaticRemoteDowngrade(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
-
 		t.Run(test.name, func(t *testing.T) {
 			params := createTestPeer(t)
 
@@ -1766,11 +1837,10 @@ func TestStaticRemoteDowngrade(t *testing.T) {
 
 // genScript creates a script paying out to the address provided, which must
 // be a valid address.
-func genScript(t *testing.T, address string) lnwire.DeliveryAddress {
+func genScript(t *testing.T, addr string) lnwire.DeliveryAddress {
 	// Generate an address which can be used for testing.
-	deliveryAddr, err := btcutil.DecodeAddress(
-		address,
-		&chaincfg.TestNet3Params,
+	deliveryAddr, err := address.DecodeAddress(
+		addr, &chaincfg.TestNet3Params,
 	)
 	require.NoError(t, err, "invalid delivery address")
 
@@ -1973,7 +2043,7 @@ func TestPeerPingLimitsAllowHonestCadence(t *testing.T) {
 
 			// Act: Advance a synthetic clock at the selected
 			// cadence, avoiding scheduler and wall-clock noise.
-			for i := 0; i < 5000; i++ {
+			for i := range 5000 {
 				elapsed := time.Duration(i) * test.cadence
 				now := start.Add(elapsed)
 
@@ -2006,7 +2076,7 @@ func TestPeerValidPingsReceivePongs(t *testing.T) {
 	// Act: Deliver exactly the admitted burst of valid Pings through the
 	// normal read path. Drain one wire response after each request to avoid
 	// mock backpressure while observing the protocol behavior.
-	for i := 0; i < pingFloodBurst; i++ {
+	for i := range pingFloodBurst {
 		var b bytes.Buffer
 		ping := lnwire.NewPing(1)
 		ping.PaddingBytes = []byte{byte(i)}
@@ -2177,7 +2247,7 @@ func TestPeerPingFloodDisconnects(t *testing.T) {
 	// Act: Send two oversized Pings. The first spends the sole token and
 	// reaches the router; the second finds no budget and disconnects before
 	// routing.
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		select {
 		case params.mockConn.readMessages <- b.Bytes():
 		case <-peer.cg.Done():
@@ -2240,7 +2310,7 @@ func TestPeerMaxPongBurstDisconnects(t *testing.T) {
 	// Act: Deliver and drain 20 maximum-size requests so the queue cannot
 	// back up, then send the 21st and wait for its insufficient weighted
 	// budget to disconnect.
-	for i := 0; i < admittedMaxPongs; i++ {
+	for range admittedMaxPongs {
 		select {
 		case params.mockConn.readMessages <- b.Bytes():
 		case <-peer.cg.Done():
@@ -2307,13 +2377,31 @@ func (m *mockQueueWriteConn) SetWriteDeadline(deadline time.Time) error {
 
 // WriteMessage lets each test control when a serialized message is accepted.
 func (m *mockQueueWriteConn) WriteMessage(msg []byte) error {
-	return m.Called(msg).Error(0)
+	// Testify retains arguments for later assertions. The caller can
+	// recycle the write buffer as soon as WriteMessage returns.
+	return m.Called(bytes.Clone(msg)).Error(0)
 }
 
 // Flush records the final wire flush and returns its configured outcome.
 func (m *mockQueueWriteConn) Flush() (int, error) {
 	args := m.Called()
 	return args.Int(0), args.Error(1)
+}
+
+// TestQueueWriteConnSnapshotsMessage verifies that later mock assertions
+// see the bytes sent even after the caller reuses its write buffer.
+func TestQueueWriteConnSnapshotsMessage(t *testing.T) {
+	t.Parallel()
+
+	conn := &mockQueueWriteConn{}
+	conn.On("WriteMessage", mock.Anything).Return(nil).Once()
+	msg := []byte{1, 2, 3}
+
+	require.NoError(t, conn.WriteMessage(msg))
+	clear(msg)
+
+	conn.AssertCalled(t, "WriteMessage", []byte{1, 2, 3})
+	conn.AssertExpectations(t)
 }
 
 // TestMsgQueueRejectsOverflowWithoutRetention verifies that prospective limit
@@ -2469,7 +2557,7 @@ func TestPeerSendMessageQueueBounds(t *testing.T) {
 			// Act: Queue the exact boundary through SendMessage.
 			// Its async path waits for queueHandler to
 			// receive its message without requiring a writer.
-			for i := 0; i < test.numAtLimit; i++ {
+			for range test.numAtLimit {
 				err := peer.SendMessage(false, newMsg())
 				require.NoError(t, err)
 			}
@@ -2589,7 +2677,7 @@ func TestPeerConcurrentSenders(t *testing.T) {
 	// Act: Launch all synchronous senders concurrently and collect each
 	// public result through a buffered channel that cannot serialize them.
 	results := make(chan error, numSenders)
-	for i := 0; i < numSenders; i++ {
+	for range numSenders {
 		go func() {
 			results <- peer.SendMessage(true, lnwire.NewPing(0))
 		}()
@@ -2597,7 +2685,7 @@ func TestPeerConcurrentSenders(t *testing.T) {
 
 	// Assert: Every sender receives its successful writer acknowledgment,
 	// all expected wire operations occur, and both handlers join cleanly.
-	for i := 0; i < numSenders; i++ {
+	for range numSenders {
 		err, recvErr := fn.RecvOrTimeout(results, timeout)
 		require.NoError(t, recvErr)
 		require.NoError(t, err)
@@ -3066,8 +3154,8 @@ func assertMsgSent(t *testing.T, conn *mockMessageConn,
 func TestAlwaysSendChannelUpdate(t *testing.T) {
 	require := require.New(t)
 
-	var channel *channeldb.OpenChannel
-	channelIntercept := func(a, b *channeldb.OpenChannel) {
+	var channel *chanstate.OpenChannel
+	channelIntercept := func(a, b *chanstate.OpenChannel) {
 		channel = a
 	}
 
@@ -3140,8 +3228,6 @@ func TestHandleNewPendingChannel(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		tc := tc
-
 		// Create a request for testing.
 		errChan := make(chan error, 1)
 		req := &newChannelMsg{
@@ -3225,8 +3311,6 @@ func TestHandleRemovePendingChannel(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		tc := tc
-
 		// Create a request for testing.
 		errChan := make(chan error, 1)
 		req := &newChannelMsg{
@@ -3289,8 +3373,8 @@ func TestStartupWriteMessageRace(t *testing.T) {
 	// createTestPeerWithChannel, so we can mark it borked below.
 	// We can't mark it borked within the callback, since the channel hasn't
 	// been saved to the DB yet when the callback executes.
-	var channel *channeldb.OpenChannel
-	getChannels := func(a, b *channeldb.OpenChannel) {
+	var channel *chanstate.OpenChannel
+	getChannels := func(a, b *chanstate.OpenChannel) {
 		channel = a
 	}
 
@@ -3490,7 +3574,7 @@ func TestCreateHtlcValidator(t *testing.T) {
 	}
 
 	// Create a mock channel with minimal required fields.
-	dbChan := &channeldb.OpenChannel{
+	dbChan := &chanstate.OpenChannel{
 		ShortChannelID: lnwire.NewShortChanIDFromInt(123),
 	}
 
@@ -3696,25 +3780,53 @@ func TestHasActiveChannels(t *testing.T) {
 	require.Equal(t, int32(0), peer.numActiveChans.Load())
 }
 
+// rbfGateAuxCloser is an aux closer stub that only answers the RBF close
+// support query.
+type rbfGateAuxCloser struct {
+	chancloser.AuxChanCloser
+
+	supported bool
+}
+
+func (r *rbfGateAuxCloser) SupportsRbfClose(lnwire.ChannelID,
+	route.Vertex) bool {
+
+	return r.supported
+}
+
 // TestRbfCoopCloseAllowed asserts that the per-channel RBF coop close
-// predicate excludes aux channels (channel types carrying a tapscript root)
-// even when both peers have negotiated the RBF coop close feature, while
-// permitting it for all other channel types.
+// predicate requires both peers to have negotiated the RBF coop close
+// feature, and for aux channels (channel types carrying a tapscript root)
+// additionally requires an aux closer that supports the RBF flow for the
+// channel.
 func TestRbfCoopCloseAllowed(t *testing.T) {
 	t.Parallel()
 
-	newPeer := func(local, remote *lnwire.RawFeatureVector) *Brontide {
+	newPeer := func(local, remote *lnwire.RawFeatureVector,
+		auxCloser fn.Option[chancloser.AuxChanCloser]) *Brontide {
+
 		return &Brontide{
 			cfg: Config{
 				Features: lnwire.NewFeatureVector(
 					local, lnwire.Features,
 				),
+				AuxChanCloser: auxCloser,
 			},
 			remoteFeatures: lnwire.NewFeatureVector(
 				remote, lnwire.Features,
 			),
 		}
 	}
+
+	var (
+		noAux    = fn.None[chancloser.AuxChanCloser]()
+		auxNoRbf = fn.Some[chancloser.AuxChanCloser](
+			&rbfGateAuxCloser{supported: false},
+		)
+		auxRbf = fn.Some[chancloser.AuxChanCloser](
+			&rbfGateAuxCloser{supported: true},
+		)
+	)
 
 	var (
 		noBits = lnwire.NewRawFeatureVector()
@@ -3725,55 +3837,79 @@ func TestRbfCoopCloseAllowed(t *testing.T) {
 			lnwire.RbfCoopCloseOptionalStaging,
 		)
 
-		overlayChan = channeldb.SimpleTaprootFeatureBit |
-			channeldb.TapscriptRootBit
+		overlayChan = chanstate.SimpleTaprootFeatureBit |
+			chanstate.TapscriptRootBit
 	)
 
 	tests := []struct {
 		name     string
 		peer     *Brontide
-		chanType channeldb.ChannelType
+		chanType chanstate.ChannelType
 		allowed  bool
 	}{
 		{
 			name:     "both signal, plain channel",
-			peer:     newPeer(rbfBit, rbfBit),
-			chanType: channeldb.SingleFunderTweaklessBit,
+			peer:     newPeer(rbfBit, rbfBit, noAux),
+			chanType: chanstate.SingleFunderTweaklessBit,
 			allowed:  true,
 		},
 		{
 			name:     "both signal staging, plain channel",
-			peer:     newPeer(stagingBit, stagingBit),
-			chanType: channeldb.SingleFunderTweaklessBit,
-			allowed:  true,
+			peer:     newPeer(stagingBit, stagingBit, noAux),
+			chanType: chanstate.SingleFunderTweaklessBit,
+			allowed:  false,
+		},
+		{
+			name:     "local staging, remote final, plain channel",
+			peer:     newPeer(stagingBit, rbfBit, noAux),
+			chanType: chanstate.SingleFunderTweaklessBit,
+			allowed:  false,
 		},
 		{
 			name:     "both signal, simple taproot channel",
-			peer:     newPeer(rbfBit, rbfBit),
-			chanType: channeldb.SimpleTaprootFeatureBit,
+			peer:     newPeer(rbfBit, rbfBit, noAux),
+			chanType: chanstate.SimpleTaprootFeatureBit,
 			allowed:  true,
 		},
 		{
-			name:     "both signal, aux (overlay) channel",
-			peer:     newPeer(rbfBit, rbfBit),
+			name:     "both signal, aux channel, no aux closer",
+			peer:     newPeer(rbfBit, rbfBit, noAux),
 			chanType: overlayChan,
 			allowed:  false,
 		},
 		{
-			name:     "both signal staging, aux (overlay) channel",
-			peer:     newPeer(stagingBit, stagingBit),
+			name:     "both signal, aux channel, closer w/o rbf",
+			peer:     newPeer(rbfBit, rbfBit, auxNoRbf),
 			chanType: overlayChan,
 			allowed:  false,
+		},
+		{
+			name:     "both signal, aux channel, aux closer w/ rbf",
+			peer:     newPeer(rbfBit, rbfBit, auxRbf),
+			chanType: overlayChan,
+			allowed:  true,
+		},
+		{
+			name:     "plain channel, aux closer w/o rbf",
+			peer:     newPeer(rbfBit, rbfBit, auxNoRbf),
+			chanType: chanstate.SimpleTaprootFeatureBit,
+			allowed:  true,
 		},
 		{
 			name:     "only local signals, plain channel",
-			peer:     newPeer(rbfBit, noBits),
-			chanType: channeldb.SingleFunderTweaklessBit,
+			peer:     newPeer(rbfBit, noBits, noAux),
+			chanType: chanstate.SingleFunderTweaklessBit,
 			allowed:  false,
 		},
 		{
-			name:     "neither signals, aux (overlay) channel",
-			peer:     newPeer(noBits, noBits),
+			name:     "only local signals, aux channel, rbf",
+			peer:     newPeer(rbfBit, noBits, auxRbf),
+			chanType: overlayChan,
+			allowed:  false,
+		},
+		{
+			name:     "neither signals, aux channel, rbf",
+			peer:     newPeer(noBits, noBits, auxRbf),
 			chanType: overlayChan,
 			allowed:  false,
 		},
@@ -3783,14 +3919,117 @@ func TestRbfCoopCloseAllowed(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
+			chanID := lnwire.NewChanIDFromOutPoint(wire.OutPoint{})
 			require.Equal(
 				t, test.allowed,
 				test.peer.rbfCoopCloseAllowed(
-					test.chanType,
+					chanID, test.chanType,
 				),
 			)
 		})
 	}
+}
+
+// TestRestartLegacyOverlayClose keeps the original close on chain when
+// both peers gain support for RBF cooperative close.
+func TestRestartLegacyOverlayClose(t *testing.T) {
+	t.Parallel()
+
+	harness, err := createTestPeerWithChannel(t, noUpdate)
+	require.NoError(t, err)
+
+	channel := harness.channel
+	state := channel.State()
+	state.ChanType |= chanstate.SimpleTaprootFeatureBit |
+		chanstate.TapscriptRootBit
+
+	script := genScript(t, p2wshAddress)
+	require.NoError(t, state.MarkShutdownSent(
+		channeldb.NewShutdownInfo(script, true),
+	))
+	closeTx := wire.NewMsgTx(2)
+	chanPoint := channel.ChannelPoint()
+	closeTx.AddTxIn(wire.NewTxIn(&chanPoint, nil, nil))
+	closeTx.AddTxOut(wire.NewTxOut(1000, script))
+	require.NoError(t, state.MarkCoopBroadcasted(closeTx, lntypes.Local))
+
+	cfg := harness.peer.cfg
+	bits := lnwire.NewRawFeatureVector(lnwire.RbfCoopCloseOptional)
+	cfg.Features = lnwire.NewFeatureVector(bits, lnwire.Features)
+	cfg.AuxChanCloser = fn.Some[chancloser.AuxChanCloser](
+		&rbfGateAuxCloser{supported: true},
+	)
+	peer := NewBrontide(cfg)
+	peer.remoteFeatures = cfg.Features
+
+	chanID := lnwire.NewChanIDFromOutPoint(chanPoint)
+	require.True(t, peer.rbfCoopCloseAllowed(chanID, state.ChanType))
+	shutdown, err := peer.restartCoopClose(channel)
+	require.NoError(t, err)
+	require.Nil(t, shutdown)
+
+	_, hasCloser := peer.activeChanCloses.Load(chanID)
+	require.False(t, hasCloser)
+	storedTx, err := state.BroadcastedCooperative()
+	require.NoError(t, err)
+	require.Equal(t, closeTx.TxHash(), storedTx.TxHash())
+}
+
+// TestReconnectSkipsUnsupportedOverlayClose checks that a peer can reconnect
+// and resume its other channels even if it can no longer resume an RBF close.
+func TestReconnectSkipsUnsupportedOverlayClose(t *testing.T) {
+	t.Parallel()
+
+	closing, err := createTestPeerWithChannel(t, noUpdate)
+	require.NoError(t, err)
+
+	closingState := closing.channel.State()
+	closingState.ChanType |= chanstate.TapscriptRootBit
+	shutdown := channeldb.NewShutdownInfo(genScript(t, p2wshAddress), true)
+	shutdown.Rbf.Val = true
+	require.NoError(t, closingState.MarkShutdownSent(shutdown))
+
+	pending, err := createTestPeerWithChannel(
+		t, func(alice, bob *chanstate.OpenChannel) {
+			alice.IsPending = true
+			bob.IsPending = true
+			alice.FundingOutpoint.Index++
+			bob.FundingOutpoint.Index++
+		},
+	)
+	require.NoError(t, err)
+	pendingState := pending.channel.State()
+
+	signer := input.NewMockSigner(
+		[]*btcec.PrivateKey{closing.privKey, pending.privKey}, nil,
+	)
+	sigPool := lnwallet.NewSigPool(1, signer)
+	require.NoError(t, sigPool.Start())
+	t.Cleanup(func() {
+		require.NoError(t, sigPool.Stop())
+	})
+
+	cfg := closing.peer.cfg
+	cfg.Signer = signer
+	cfg.SigPool = sigPool
+	cfg.ChannelGraph = graphdb.MakeTestGraph(t)
+	reconnected := NewBrontide(cfg)
+	reconnected.remoteFeatures = lnwire.EmptyFeatureVector()
+
+	msgs, err := reconnected.loadActiveChannels(
+		[]*chanstate.OpenChannel{closingState, pendingState},
+	)
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	wantSync, err := pendingState.ChanSyncMsg()
+	require.NoError(t, err)
+	require.Equal(t, wantSync, msgs[0])
+
+	closingID := lnwire.NewChanIDFromOutPoint(closingState.FundingOutpoint)
+	_, hasCloser := reconnected.activeChanCloses.Load(closingID)
+	require.False(t, hasCloser)
+	_, active := reconnected.activeChannels.Load(closingID)
+	require.False(t, active)
 }
 
 // TestObserveRbfCloseOrdering suppresses success after another path claims
@@ -4350,7 +4589,7 @@ func TestPendingChannelReestablishOnReconnect(t *testing.T) {
 	t.Parallel()
 
 	harness, err := createTestPeerWithChannel(
-		t, func(alice, bob *channeldb.OpenChannel) {
+		t, func(alice, bob *chanstate.OpenChannel) {
 			// SyncPending writes the caller's pending bit. The
 			// funding transaction is already set on the initiator,
 			// which is the "has broadcast" case above.
@@ -4435,4 +4674,1215 @@ func useTestCloseRouter(t *testing.T, p *Brontide) {
 	t.Cleanup(router.Stop)
 	p.msgRouter = fn.Some[msgmux.Router](router)
 	p.globalMsgRouter = true
+}
+
+// rbfIssueFeeEstimator records the fee rate of every offer the closer builds,
+// and keeps the local balance too small to sign one.
+type rbfIssueFeeEstimator struct {
+	fees chan chainfee.SatPerKWeight
+}
+
+func (f *rbfIssueFeeEstimator) EstimateFee(_ channeldb.ChannelType,
+	_, _ *wire.TxOut, _ []*wire.TxOut,
+	fee chainfee.SatPerKWeight) btcutil.Amount {
+
+	f.fees <- fee
+	return 1000
+}
+
+type rbfIssueObserver struct {
+	chancloser.ChanStateObserver
+}
+
+func (*rbfIssueObserver) FinalBalances() fn.Option[chancloser.ShutdownBalances] { //nolint:ll
+	return fn.None[chancloser.ShutdownBalances]()
+}
+
+func (*rbfIssueObserver) DisableIncomingAdds() error {
+	return nil
+}
+
+// startIssueRbfMachine starts an RBF closer in the given state and stores it
+// as the peer's closer for the channel.
+func startIssueRbfMachine(t *testing.T, p *Brontide, point wire.OutPoint,
+	initial chancloser.RbfState, fees *rbfIssueFeeEstimator,
+) *chancloser.RbfChanCloser {
+
+	t.Helper()
+	machine := protofsm.NewStateMachine(chancloser.RbfChanCloserCfg{
+		InitialState: initial,
+		Env: &chancloser.Environment{
+			ChainParams:    p.cfg.Wallet.Cfg.NetParams,
+			ChanPoint:      point,
+			ChanObserver:   &rbfIssueObserver{},
+			FeeEstimator:   fees,
+			DefaultFeeRate: 1,
+		},
+	})
+	machine.Start(t.Context())
+	t.Cleanup(machine.Stop)
+	p.activeChanCloses.Store(
+		lnwire.NewChanIDFromOutPoint(point), makeRbfCloser(&machine),
+	)
+
+	return &machine
+}
+
+// newIssueBump returns a CloseChannel fee bump request to 5000 sat/kw.
+func newIssueBump(ctx context.Context,
+	point *wire.OutPoint) *htlcswitch.ChanClose {
+
+	req := newTestCloseRequest(point, 10)
+	req.Ctx = ctx
+	req.CloseType = contractcourt.CloseRegular
+	req.TargetFeePerKw = 5000
+
+	return req
+}
+
+func newIssueTerms(t *testing.T) *chancloser.CloseChannelTerms {
+	return &chancloser.CloseChannelTerms{
+		ShutdownScripts: chancloser.ShutdownScripts{
+			LocalDeliveryScript:  genScript(t, p2wshAddress),
+			RemoteDeliveryScript: genScript(t, p2wshAddress),
+		},
+	}
+}
+
+func newIssueNegotiation(t *testing.T,
+	local chancloser.AsymmetricPeerState) *chancloser.ClosingNegotiation {
+
+	terms := newIssueTerms(t)
+
+	return &chancloser.ClosingNegotiation{
+		PeerState: lntypes.Dual[chancloser.AsymmetricPeerState]{
+			Local: local,
+			Remote: &chancloser.RemoteCloseStart{
+				CloseChannelTerms: terms,
+			},
+		},
+		CloseChannelTerms: terms,
+	}
+}
+
+func enableTestRbfClose(t *testing.T, p *Brontide, h *peerTestCtx) {
+	t.Helper()
+	rbfBits := lnwire.NewRawFeatureVector(lnwire.RbfCoopCloseOptional)
+	p.cfg.Features = lnwire.NewFeatureVector(rbfBits, lnwire.Features)
+	p.remoteFeatures = lnwire.NewFeatureVector(rbfBits, lnwire.Features)
+	chanID := lnwire.NewChanIDFromOutPoint(h.channel.ChannelPoint())
+	require.True(t, p.rbfCoopCloseAllowed(chanID, h.channel.ChanType()))
+}
+
+func requireCloseReqTaken(t *testing.T, p *Brontide, req *htlcswitch.ChanClose,
+	msg string) {
+
+	t.Helper()
+	taken := make(chan struct{})
+	go func() {
+		p.HandleLocalCloseChanReqs(req)
+		close(taken)
+	}()
+	select {
+	case <-taken:
+	case <-time.After(timeout):
+		t.Fatalf("%s: the channel manager did not take a second "+
+			"close request within %v", msg, timeout)
+	}
+}
+
+func requireFeeOffered(t *testing.T, fees *rbfIssueFeeEstimator,
+	want chainfee.SatPerKWeight) {
+
+	t.Helper()
+	var seen []chainfee.SatPerKWeight
+	deadline := time.After(timeout)
+	for {
+		select {
+		case fee := <-fees.fees:
+			if fee == want {
+				return
+			}
+			seen = append(seen, fee)
+
+		case <-deadline:
+			t.Fatalf("no offer at the requested %v within %v; "+
+				"offers built: %v", want, timeout, seen)
+		}
+	}
+}
+
+// TestRbfBumpDuringRestoredShutdown verifies that a fee bump arriving while a
+// close is in ShutdownPending is buffered and evaluated once shutdown finishes.
+func TestRbfBumpDuringRestoredShutdown(t *testing.T) {
+	t.Parallel()
+
+	h, err := createTestPeerWithChannel(t, noUpdate)
+	require.NoError(t, err)
+	p := h.peer
+	point := h.channel.ChannelPoint()
+	fees := &rbfIssueFeeEstimator{
+		fees: make(chan chainfee.SatPerKWeight, 4),
+	}
+	scripts := newIssueTerms(t).ShutdownScripts
+	machine := startIssueRbfMachine(
+		t, p, point, &chancloser.ShutdownPending{
+			ShutdownScripts: scripts,
+			IdealFeeRate:    fn.Some(chainfee.SatPerVByte(1)),
+		}, fees,
+	)
+
+	req := newIssueBump(t.Context(), &point)
+	require.NoError(t, p.startRbfChanCloser(newRPCShutdownInit(req), point))
+
+	// The peer's Shutdown arrives and the channel flushes with zero local
+	// balance, so the buffered bump should produce ErrStateCantPayForFee.
+	machine.SendEvent(t.Context(), &chancloser.ShutdownReceived{
+		ShutdownScript: genScript(t, p2wshAddress),
+	})
+	machine.SendEvent(t.Context(), &chancloser.ChannelFlushed{
+		ShutdownBalances: chancloser.ShutdownBalances{
+			RemoteBalance: 10_000_000,
+		},
+	})
+
+	requireFeeOffered(t, fees, req.TargetFeePerKw)
+
+	select {
+	case err := <-req.ErrChan(t.Context()):
+		require.ErrorContains(t, err, "cannot pay for fee")
+	case <-time.After(timeout):
+		t.Fatal("caller did not receive unpayable-fee error")
+	}
+}
+
+// TestRbfBumpWaitKeepsChannelManagerFree verifies that a fee bump while Local
+// is in LocalOfferSent never blocks the peer's channelManager goroutine.
+func TestRbfBumpWaitKeepsChannelManagerFree(t *testing.T) {
+	t.Parallel()
+
+	h, err := createTestPeerWithChannel(t, noUpdate)
+	require.NoError(t, err)
+	p := h.peer
+	point := h.channel.ChannelPoint()
+	enableTestRbfClose(t, p, h)
+	fees := &rbfIssueFeeEstimator{
+		fees: make(chan chainfee.SatPerKWeight, 4),
+	}
+	startIssueRbfMachine(t, p, point, newIssueNegotiation(t,
+		&chancloser.LocalOfferSent{CloseChannelTerms: newIssueTerms(t)},
+	), fees)
+	t.Cleanup(func() { p.Disconnect(context.Canceled) })
+
+	p.HandleLocalCloseChanReqs(newIssueBump(t.Context(), &point))
+	requireCloseReqTaken(
+		t, p, newIssueBump(t.Context(), &point), "bump waiting",
+	)
+}
+
+// TestRbfBumpWaitEndsOnCallerCancel verifies that cancelling a bump caller's
+// context releases its registration and leaves channelManager responsive.
+func TestRbfBumpWaitEndsOnCallerCancel(t *testing.T) {
+	t.Parallel()
+
+	h, err := createTestPeerWithChannel(t, noUpdate)
+	require.NoError(t, err)
+	p := h.peer
+	point := h.channel.ChannelPoint()
+	chanID := lnwire.NewChanIDFromOutPoint(point)
+	enableTestRbfClose(t, p, h)
+	fees := &rbfIssueFeeEstimator{
+		fees: make(chan chainfee.SatPerKWeight, 4),
+	}
+	startIssueRbfMachine(t, p, point, newIssueNegotiation(t,
+		&chancloser.LocalOfferSent{CloseChannelTerms: newIssueTerms(t)},
+	), fees)
+	t.Cleanup(func() { p.Disconnect(context.Canceled) })
+
+	ctx, cancel := context.WithCancel(t.Context())
+	p.HandleLocalCloseChanReqs(newIssueBump(ctx, &point))
+	err = wait.Predicate(func() bool {
+		return p.activeCloseReqs.peek(chanID) != nil
+	}, timeout)
+	require.NoError(t, err)
+	cancel()
+	err = wait.Predicate(func() bool {
+		return p.activeCloseReqs.peek(chanID) == nil
+	}, timeout)
+	require.NoError(t, err)
+
+	requireCloseReqTaken(
+		t, p, newIssueBump(t.Context(), &point), "caller cancelled",
+	)
+}
+
+// TestRbfBumpWithoutClosePending verifies that fee bumps proceed immediately
+// when Local is in CloseErr or LocalCloseStart.
+func TestRbfBumpWithoutClosePending(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"CloseErr", "LocalCloseStart"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h, err := createTestPeerWithChannel(t, noUpdate)
+			require.NoError(t, err)
+			p := h.peer
+			point := h.channel.ChannelPoint()
+			fees := &rbfIssueFeeEstimator{
+				fees: make(chan chainfee.SatPerKWeight, 4),
+			}
+			terms := newIssueTerms(t)
+			var local chancloser.AsymmetricPeerState = &chancloser.LocalCloseStart{ //nolint:ll
+				CloseChannelTerms: terms,
+			}
+			if name == "CloseErr" {
+				local = &chancloser.CloseErr{
+					CloseChannelTerms: terms,
+					Party:             lntypes.Local,
+					ErrState: chancloser.NewErrStateCantPayForFee( //nolint:ll
+						0, 1000,
+					),
+				}
+			}
+			startIssueRbfMachine(
+				t, p, point, newIssueNegotiation(t, local), fees, //nolint:ll
+			)
+			t.Cleanup(func() { p.Disconnect(context.Canceled) })
+
+			req := newIssueBump(t.Context(), &point)
+			require.NoError(t, p.startRbfChanCloser(
+				newRPCShutdownInit(req), point,
+			))
+			requireFeeOffered(t, fees, req.TargetFeePerKw)
+		})
+	}
+}
+
+// TestRbfCloseFinWipesChannelAndLink verifies that CloseFin tears down the
+// closer, activeChannels entry, and switch link for both locally initiated and
+// remote-initiated RBF cooperative closes.
+func TestRbfCloseFinWipesChannelAndLink(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name           string
+		localInitiated bool
+		withLink       bool
+	}{
+		{
+			name:           "local_initiated",
+			localInitiated: true,
+			withLink:       true,
+		},
+		{
+			name:           "remote_initiated",
+			localInitiated: false,
+			withLink:       true,
+		},
+		{
+			name:           "restored_no_link",
+			localInitiated: false,
+			withLink:       false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			harness, err := createTestPeerWithChannel(t, noUpdate)
+			require.NoError(t, err)
+			alicePeer := harness.peer
+			bobChan := harness.channel
+			chanPoint := bobChan.ChannelPoint()
+			chanID := lnwire.NewChanIDFromOutPoint(chanPoint)
+
+			removedLinks := make(chan lnwire.ChannelID, 1)
+			harness.mockSwitch.removedLinks = removedLinks
+			if tc.withLink {
+				harness.mockSwitch.links = append(
+					harness.mockSwitch.links,
+					newMockUpdateHandler(chanID),
+				)
+			}
+			useTestCloseRouter(t, alicePeer)
+			rbfCloser := initTestRbfCloser(t, alicePeer, bobChan)
+			t.Cleanup(func() {
+				alicePeer.Disconnect(context.Canceled)
+			})
+
+			var closeReq *htlcswitch.ChanClose
+			if tc.localInitiated {
+				closeReq = newTestCloseRequest(&chanPoint, 5)
+				alicePeer.activeCloseReqs.add(chanID, closeReq)
+				stateSub := rbfCloser.RegisterStateEvents()
+				alicePeer.cg.WgAdd(1)
+				go func() {
+					defer alicePeer.cg.WgDone()
+					alicePeer.observeRbfCloseUpdates(
+						rbfCloser, closeReq, stateSub,
+					)
+				}()
+			}
+			closingTx := wire.NewMsgTx(2)
+			rbfCloser.SendEvent(t.Context(), &chancloser.SpendEvent{
+				Tx: closingTx,
+			})
+			// The closer, channel, and switch link must all be
+			// removed.
+			err = wait.Predicate(func() bool {
+				_, closerFound := alicePeer.activeChanCloses.Load( //nolint:ll
+					chanID,
+				)
+				_, chanFound := alicePeer.activeChannels.Load( //nolint:ll
+					chanID,
+				)
+
+				return !closerFound && !chanFound &&
+					!rbfCloser.IsRunning()
+			}, timeout)
+			require.NoError(t, err)
+			if tc.withLink {
+				select {
+				case removedID := <-removedLinks:
+					require.Equal(t, chanID, removedID)
+				case <-time.After(timeout):
+					t.Fatal("switch link not removed")
+				}
+			}
+			if tc.localInitiated {
+				select {
+				case update := <-closeReq.Updates:
+					cu, ok := update.(*ChannelCloseUpdate)
+					require.True(t, ok, "got %T", update)
+					require.True(t, cu.Success)
+					var gotHash chainhash.Hash
+					copy(gotHash[:], cu.ClosingTxid)
+					require.Equal(
+						t, closingTx.TxHash(), gotHash,
+					)
+				case <-time.After(timeout):
+					t.Fatal("missing close confirmation")
+				}
+			}
+		})
+	}
+}
+
+// TestRbfCloseErrDoesNotLeakOnRetry verifies that an unpayable fee bump exits
+// its observer on CloseErr without later emitting a late cancellation that
+// re-notifies a subsequent retry caller.
+func TestRbfCloseErrDoesNotLeakOnRetry(t *testing.T) {
+	t.Parallel()
+
+	h, err := createTestPeerWithChannel(t, noUpdate)
+	require.NoError(t, err)
+	p := h.peer
+	point := h.channel.ChannelPoint()
+	fees := &rbfIssueFeeEstimator{
+		fees: make(chan chainfee.SatPerKWeight, 4),
+	}
+	terms := newIssueTerms(t)
+	terms.LocalBalance = 0
+	startIssueRbfMachine(t, p, point, newIssueNegotiation(t,
+		&chancloser.LocalCloseStart{CloseChannelTerms: terms},
+	), fees)
+	t.Cleanup(func() { p.Disconnect(context.Canceled) })
+
+	// First bump fails with CloseErr and resolves caller 1.
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	req1 := newIssueBump(ctx1, &point)
+	require.NoError(t, p.startRbfChanCloser(
+		newRPCShutdownInit(req1), point,
+	))
+	requireFeeOffered(t, fees, req1.TargetFeePerKw)
+	select {
+	case err := <-req1.ErrChan(t.Context()):
+		require.ErrorContains(t, err, "cannot pay for fee")
+	case <-time.After(timeout):
+		t.Fatal("caller 1 did not receive unpayable-fee error")
+	}
+
+	// Register caller 2 and cancel caller 1; caller 2 must not receive
+	// caller 1's stale CloseErr.
+	chanID := lnwire.NewChanIDFromOutPoint(point)
+	req2 := newIssueBump(t.Context(), &point)
+	p.activeCloseReqs.add(chanID, req2)
+	machineAny, ok := p.activeChanCloses.Load(chanID)
+	require.True(t, ok)
+	machineAny.WhenRight(func(m *chancloser.RbfChanCloser) {
+		sub := m.RegisterStateEvents()
+		p.cg.WgAdd(1)
+		go func() {
+			defer p.cg.WgDone()
+			p.observeRbfCloseUpdates(m, req2, sub)
+		}()
+	})
+	cancel1()
+	select {
+	case err := <-req2.ErrChan(t.Context()):
+		t.Fatalf("caller 2 got stale err: %v", err)
+	case <-time.After(shortTimeout):
+	}
+}
+
+// TestRbfReportErrorAnswersCallersAndRetiresCloser verifies that when the RBF
+// FSM errors out, ReportError aborts waiting RPC callers with the FSM error,
+// retires the stopped closer when no active channel remains, and replaces it
+// cleanly when an active channel is present.
+func TestRbfReportErrorAnswersCallersAndRetiresCloser(t *testing.T) {
+	t.Parallel()
+
+	t.Run("active_channel_replaces_and_answers", func(t *testing.T) {
+		t.Parallel()
+
+		h, err := createTestPeerWithChannel(t, noUpdate)
+		require.NoError(t, err)
+		p := h.peer
+		point := h.channel.ChannelPoint()
+		chanID := lnwire.NewChanIDFromOutPoint(point)
+		useTestCloseRouter(t, p)
+
+		oldCloser := initTestRbfCloser(t, p, h.channel)
+		t.Cleanup(func() { p.Disconnect(context.Canceled) })
+
+		req := newTestCloseRequest(&point, 5)
+		p.activeCloseReqs.add(chanID, req)
+		stateSub := oldCloser.RegisterStateEvents()
+		p.cg.WgAdd(1)
+		go func() {
+			defer p.cg.WgDone()
+			p.observeRbfCloseUpdates(oldCloser, req, stateSub)
+		}()
+
+		fsmErr := errors.New("test fsm transition error")
+		go newChanErrorReporter(chanID, p).ReportError(fsmErr)
+		select {
+		case out := <-p.outgoingQueue:
+			_, ok := out.msg.(*lnwire.Error)
+			require.True(t, ok, "expected lnwire.Error")
+		case <-time.After(timeout):
+			t.Fatal("expected error message on outgoingQueue")
+		}
+		oldCloser.Stop()
+
+		select {
+		case gotErr := <-req.ErrChan(t.Context()):
+			require.ErrorIs(t, gotErr, fsmErr)
+		case <-time.After(timeout):
+			t.Fatal("waiting caller was not answered")
+		}
+
+		// A fresh live replacement closer should be installed.
+		err = wait.Predicate(func() bool {
+			cur, found := p.activeChanCloses.Load(chanID)
+			if !found {
+				return false
+			}
+			var replaced *chancloser.RbfChanCloser
+			cur.WhenRight(func(c *chancloser.RbfChanCloser) { //nolint:ll
+				replaced = c
+			})
+
+			return replaced != nil && replaced != oldCloser &&
+				replaced.IsRunning()
+		}, timeout)
+		require.NoError(t, err)
+	})
+
+	t.Run("missing_channel_retires_closer", func(t *testing.T) {
+		t.Parallel()
+
+		h, err := createTestPeerWithChannel(t, noUpdate)
+		require.NoError(t, err)
+		p := h.peer
+		point := h.channel.ChannelPoint()
+		chanID := lnwire.NewChanIDFromOutPoint(point)
+		useTestCloseRouter(t, p)
+
+		oldCloser := initTestRbfCloser(t, p, h.channel)
+		t.Cleanup(func() { p.Disconnect(context.Canceled) })
+
+		p.activeChannels.Delete(chanID)
+		req := newTestCloseRequest(&point, 5)
+		p.activeCloseReqs.add(chanID, req)
+
+		fsmErr := errors.New("test fsm transition error")
+		go newChanErrorReporter(chanID, p).ReportError(fsmErr)
+		select {
+		case out := <-p.outgoingQueue:
+			_, ok := out.msg.(*lnwire.Error)
+			require.True(t, ok, "expected lnwire.Error")
+		case <-time.After(timeout):
+			t.Fatal("expected error message on outgoingQueue")
+		}
+
+		select {
+		case gotErr := <-req.ErrChan(t.Context()):
+			require.ErrorIs(t, gotErr, fsmErr)
+		case <-time.After(timeout):
+			t.Fatal("waiting caller was not answered")
+		}
+		_, found := p.activeChanCloses.Load(chanID)
+		require.False(t, found)
+		err = wait.Predicate(func() bool {
+			return !oldCloser.IsRunning()
+		}, timeout)
+		require.NoError(t, err)
+	})
+}
+
+// TestRbfIsSameLiveCloserRejectsReplacedOrStopped verifies the identity and
+// liveness guard used before binding an RPC caller to an RBF closer.
+func TestRbfIsSameLiveCloserRejectsReplacedOrStopped(t *testing.T) {
+	t.Parallel()
+
+	h, err := createTestPeerWithChannel(t, noUpdate)
+	require.NoError(t, err)
+	p := h.peer
+	point := h.channel.ChannelPoint()
+	chanID := lnwire.NewChanIDFromOutPoint(point)
+	fees := &rbfIssueFeeEstimator{
+		fees: make(chan chainfee.SatPerKWeight, 4),
+	}
+	t.Cleanup(func() { p.Disconnect(context.Canceled) })
+
+	first := startIssueRbfMachine(
+		t, p, point, &chancloser.ChannelActive{}, fees,
+	)
+	require.True(t, p.isSameLiveRbfCloser(chanID, first))
+
+	// Stopping the same closer must fail the liveness check even while it
+	// remains in activeChanCloses.
+	first.Stop()
+	require.False(t, p.isSameLiveRbfCloser(chanID, first))
+
+	// Replacing the map entry with a fresh closer must reject the old one.
+	second := startIssueRbfMachine(
+		t, p, point, &chancloser.ChannelActive{}, fees,
+	)
+	require.False(t, p.isSameLiveRbfCloser(chanID, first))
+	require.True(t, p.isSameLiveRbfCloser(chanID, second))
+}
+
+// TestBrontideRecordOnionDrop verifies that recordOnionDrop
+// bumps exactly the counter that matches the supplied
+// sentinel error and leaves every other per-reason counter
+// pinned at zero.
+func TestBrontideRecordOnionDrop(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		err   error
+		check func(s OnionMessageStats) bool
+	}{
+		{
+			name: "no-channel",
+			err:  ErrNoChannel,
+			check: func(s OnionMessageStats) bool {
+				return s.DroppedNoChannel == 1 &&
+					s.DroppedPeer == 0 &&
+					s.DroppedFreebie == 0 &&
+					s.DroppedGlobal == 0
+			},
+		},
+		{
+			name: "per-peer",
+			err:  onionmessage.ErrPeerRateLimit,
+			check: func(s OnionMessageStats) bool {
+				return s.DroppedPeer == 1 &&
+					s.DroppedNoChannel == 0 &&
+					s.DroppedFreebie == 0 &&
+					s.DroppedGlobal == 0
+			},
+		},
+		{
+			name: "freebie",
+			err:  onionmessage.ErrFreebieRateLimit,
+			check: func(s OnionMessageStats) bool {
+				return s.DroppedFreebie == 1 &&
+					s.DroppedNoChannel == 0 &&
+					s.DroppedPeer == 0 &&
+					s.DroppedGlobal == 0
+			},
+		},
+		{
+			name: "global",
+			err:  onionmessage.ErrGlobalRateLimit,
+			check: func(s OnionMessageStats) bool {
+				return s.DroppedGlobal == 1 &&
+					s.DroppedNoChannel == 0 &&
+					s.DroppedPeer == 0 &&
+					s.DroppedFreebie == 0
+			},
+		},
+		{
+			name: "unknown",
+			err:  errors.New("unrelated error"),
+			check: func(s OnionMessageStats) bool {
+				return s.DroppedNoChannel == 0 &&
+					s.DroppedPeer == 0 &&
+					s.DroppedFreebie == 0 &&
+					s.DroppedGlobal == 0
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			p := &Brontide{}
+			p.recordOnionDrop(tc.err)
+
+			snap := p.OnionStats()
+			require.True(t, tc.check(snap),
+				"unexpected stats: %+v", snap)
+
+			// Byte counters remain untouched by drops.
+			require.Equal(t, uint64(0), snap.BytesRecv)
+			require.Equal(t, uint64(0), snap.BytesSent)
+		})
+	}
+}
+
+// TestBrontideOnionStatsSnapshot confirms that OnionStats
+// returns the current atomic values for every field. We bump
+// each counter a distinct number of times and verify the
+// snapshot reflects all six values at once.
+func TestBrontideOnionStatsSnapshot(t *testing.T) {
+	t.Parallel()
+
+	p := &Brontide{}
+
+	p.onionBytesRecv.Add(1000)
+	p.onionBytesSent.Add(2000)
+	p.onionDroppedPeer.Add(3)
+	p.onionDroppedFreebie.Add(4)
+	p.onionDroppedGlobal.Add(5)
+	p.onionDroppedNoChan.Add(6)
+
+	snap := p.OnionStats()
+
+	require.Equal(t, uint64(1000), snap.BytesRecv)
+	require.Equal(t, uint64(2000), snap.BytesSent)
+	require.Equal(t, uint64(3), snap.DroppedPeer)
+	require.Equal(t, uint64(4), snap.DroppedFreebie)
+	require.Equal(t, uint64(5), snap.DroppedGlobal)
+	require.Equal(t, uint64(6), snap.DroppedNoChannel)
+
+	// A subsequent bump should not affect the prior snapshot
+	// (value-type return), but a fresh snapshot should pick it
+	// up.
+	p.onionBytesRecv.Add(500)
+	require.Equal(t, uint64(1000), snap.BytesRecv)
+	require.Equal(t, uint64(1500), p.OnionStats().BytesRecv)
+}
+
+// stubOnionActorRef is a minimal test double for onionmessage.OnionPeerActorRef
+// that records every Tell delivery so readHandler tests can assert whether an
+// inbound onion message reached the actor.
+type stubOnionActorRef struct {
+	received chan *onionmessage.Request
+}
+
+// Tell records the request on the buffered channel.
+func (s *stubOnionActorRef) Tell(_ context.Context,
+	msg *onionmessage.Request) {
+
+	s.received <- msg
+}
+
+// TryTell records the request without blocking.
+func (s *stubOnionActorRef) TryTell(_ context.Context,
+	msg *onionmessage.Request) error {
+
+	s.received <- msg
+
+	return nil
+}
+
+// ID returns a fixed identifier for the test double.
+func (s *stubOnionActorRef) ID() string {
+	return "stub-onion-actor"
+}
+
+// Ask is unused by readHandler and satisfies actor.ActorRef.
+func (s *stubOnionActorRef) Ask(_ context.Context,
+	_ *onionmessage.Request) actor.Future[*onionmessage.Response] {
+
+	return nil
+}
+
+// TryAsk is unused by readHandler and satisfies actor.ActorRef.
+func (s *stubOnionActorRef) TryAsk(_ context.Context,
+	_ *onionmessage.Request) actor.Future[*onionmessage.Response] {
+
+	return nil
+}
+
+// mockTimeoutErr implements net.Error with Timeout() == true so tests can
+// exercise writeHandler's timeout-retry path.
+type mockTimeoutErr struct{}
+
+func (mockTimeoutErr) Error() string   { return "write timeout" }
+func (mockTimeoutErr) Timeout() bool   { return true }
+func (mockTimeoutErr) Temporary() bool { return true }
+
+// newTestOnionMessage constructs a wire-valid OnionMessage of predictable size.
+func newTestOnionMessage(t *testing.T, blobLen int) *lnwire.OnionMessage {
+	privKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+
+	return lnwire.NewOnionMessage(privKey.PubKey(), make([]byte, blobLen))
+}
+
+// TestBrontideOnionBytesSent verifies that outbound onion message bytes are
+// accounted in writeHandler only once writeMessage succeeds, survive a write
+// timeout retry (where outMsg.msg is cleared to nil), ignore non-onion
+// messages, and are not incremented when a write fails.
+func TestBrontideOnionBytesSent(t *testing.T) {
+	t.Parallel()
+
+	t.Run("success retry and non-onion", func(t *testing.T) {
+		t.Parallel()
+
+		params := createTestPeer(t)
+		peer := params.peer
+		peer.queueLimits = defaultQueueLimits()
+
+		conn := &mockQueueWriteConn{mockMessageConn: params.mockConn}
+		// 1st message: normal onion message succeeds on first flush.
+		// 2nd message: non-onion ping succeeds on first flush.
+		// 3rd message: onion message hits one write timeout on Flush,
+		// then succeeds on the retry flush (with outMsg.msg == nil, so
+		// WriteMessage is only called once for it).
+		conn.On("WriteMessage", mock.Anything).Return(nil).Times(3)
+		conn.On("SetWriteDeadline", mock.Anything).Return(nil).Times(4)
+		conn.On("Flush").Return(0, nil).Times(2)
+		conn.On("Flush").Return(0, mockTimeoutErr{}).Once()
+		conn.On("Flush").Return(0, nil).Once()
+
+		peer.cfg.Conn = conn
+		peer.cg.WgAdd(2)
+		go peer.queueHandler()
+		go peer.writeHandler()
+		t.Cleanup(func() {
+			peer.cg.Quit()
+			peer.cg.WgWait()
+		})
+
+		msg1 := newTestOnionMessage(t, 64)
+		require.NoError(t, peer.SendMessage(true, msg1))
+		require.Equal(
+			t, uint64(msg1.WireSize()), peer.OnionStats().BytesSent,
+		)
+
+		// A non-onion message must not change onion BytesSent.
+		require.NoError(t, peer.SendMessage(true, lnwire.NewPing(4)))
+		require.Equal(
+			t, uint64(msg1.WireSize()), peer.OnionStats().BytesSent,
+		)
+
+		// An onion message that retries after a write timeout must be
+		// counted exactly once after the retry flush succeeds.
+		msg2 := newTestOnionMessage(t, 128)
+		require.NoError(t, peer.SendMessage(true, msg2))
+		require.Equal(
+			t, uint64(msg1.WireSize()+msg2.WireSize()),
+			peer.OnionStats().BytesSent,
+		)
+
+		conn.AssertExpectations(t)
+	})
+
+	t.Run("write failure does not increment", func(t *testing.T) {
+		t.Parallel()
+
+		params := createTestPeer(t)
+		peer := params.peer
+		peer.queueLimits = defaultQueueLimits()
+
+		writeErr := errors.New("broken pipe")
+		conn := &mockQueueWriteConn{mockMessageConn: params.mockConn}
+		conn.On("WriteMessage", mock.Anything).Return(nil).Once()
+		conn.On("SetWriteDeadline", mock.Anything).Return(nil).Once()
+		conn.On("Flush").Return(0, writeErr).Once()
+
+		peer.cfg.Conn = conn
+		peer.cg.WgAdd(2)
+		go peer.queueHandler()
+		go peer.writeHandler()
+		t.Cleanup(func() {
+			peer.cg.Quit()
+			peer.cg.WgWait()
+		})
+
+		msg := newTestOnionMessage(t, 64)
+		err := peer.SendMessage(true, msg)
+		require.ErrorIs(t, err, writeErr)
+		require.Equal(t, uint64(0), peer.OnionStats().BytesSent)
+
+		conn.AssertExpectations(t)
+	})
+}
+
+// TestBrontideOnionBytesRecv verifies inbound onion message accounting in
+// readHandler: unsolicited messages when onionActorRef is None neither inflate
+// BytesRecv nor burn limiter tokens/drop counters; admitted messages with an
+// actor bump BytesRecv; rejected messages bump the drop counter and leave
+// BytesRecv untouched.
+func TestBrontideOnionBytesRecv(t *testing.T) {
+	t.Parallel()
+
+	encodeOnion := func(t *testing.T, msg *lnwire.OnionMessage) []byte {
+		var buf bytes.Buffer
+		_, err := lnwire.WriteMessage(&buf, msg, 0)
+		require.NoError(t, err)
+
+		return buf.Bytes()
+	}
+
+	t.Run("no actor drops without limiter or stats", func(t *testing.T) {
+		t.Parallel()
+
+		params := createTestPeer(t)
+		peer := params.peer
+		peer.remoteFeatures = lnwire.EmptyFeatureVector()
+		peer.onionActorRef = fn.None[onionmessage.OnionPeerActorRef]()
+
+		limiter := acceptAll()
+		peer.cfg.OnionLimiter = limiter
+		peer.cfg.OnionRelayAll = true
+
+		router := &mockMsgRouter{}
+		router.On("RouteMsg", mock.Anything).Return(
+			msgmux.ErrUnableToRouteMsg,
+		).Once()
+		peer.msgRouter = fn.Some[msgmux.Router](router)
+		peer.globalMsgRouter = true
+
+		peer.cg.WgAdd(1)
+		go peer.readHandler()
+
+		msg := newTestOnionMessage(t, 80)
+		params.mockConn.readMessages <- encodeOnion(t, msg)
+		close(params.mockConn.readMessages)
+		peer.cg.WgWait()
+
+		snap := peer.OnionStats()
+		require.Equal(t, uint64(0), snap.BytesRecv)
+		require.Equal(t, uint64(0), snap.DroppedNoChannel)
+		require.Equal(t, uint64(0), snap.DroppedPeer)
+		require.Equal(t, uint64(0), snap.DroppedFreebie)
+		require.Equal(t, uint64(0), snap.DroppedGlobal)
+		require.Equal(t, uint64(0), limiter.calls.Load())
+		require.Equal(t, uint64(0), limiter.freebieCalls.Load())
+		router.AssertExpectations(t)
+	})
+
+	t.Run("actor present admitted and rejected", func(t *testing.T) {
+		t.Parallel()
+
+		params := createTestPeer(t)
+		peer := params.peer
+		peer.remoteFeatures = lnwire.EmptyFeatureVector()
+
+		actorSys := actor.NewActorSystem()
+		t.Cleanup(func() {
+			_ = actorSys.Shutdown()
+		})
+		peer.cfg.ActorSystem = actorSys
+
+		stubRef := &stubOnionActorRef{
+			received: make(chan *onionmessage.Request, 2),
+		}
+		peer.onionActorRef = fn.Some[onionmessage.OnionPeerActorRef](
+			stubRef,
+		)
+
+		limiter := acceptAll()
+		peer.cfg.OnionLimiter = limiter
+		peer.cfg.OnionRelayAll = false
+		peer.cfg.OnionFreebieEnabled = false
+
+		router := &mockMsgRouter{}
+		router.On("RouteMsg", mock.Anything).Return(
+			msgmux.ErrUnableToRouteMsg,
+		).Times(2)
+		peer.msgRouter = fn.Some[msgmux.Router](router)
+		peer.globalMsgRouter = true
+
+		peer.cg.WgAdd(1)
+		go peer.readHandler()
+
+		// First message arrives with no active channel -> rejected.
+		rejectedMsg := newTestOnionMessage(t, 48)
+		params.mockConn.readMessages <- encodeOnion(t, rejectedMsg)
+
+		// Wait until the rejection counter reflects the drop before
+		// marking a channel active.
+		require.Eventually(t, func() bool {
+			return peer.OnionStats().DroppedNoChannel == 1
+		}, timeout, 10*time.Millisecond)
+		require.Equal(t, uint64(0), peer.OnionStats().BytesRecv)
+
+		// Second message arrives after the peer has an active channel
+		// -> admitted and delivered to the actor.
+		peer.numActiveChans.Store(1)
+		admittedMsg := newTestOnionMessage(t, 96)
+		params.mockConn.readMessages <- encodeOnion(t, admittedMsg)
+
+		_, err := fn.RecvOrTimeout(stubRef.received, timeout)
+		require.NoError(t, err)
+
+		close(params.mockConn.readMessages)
+		peer.cg.WgWait()
+
+		snap := peer.OnionStats()
+		require.Equal(t, uint64(admittedMsg.WireSize()), snap.BytesRecv)
+		require.Equal(t, uint64(1), snap.DroppedNoChannel)
+		require.Equal(t, uint64(1), limiter.calls.Load())
+		router.AssertExpectations(t)
+	})
+}
+
+// mockFailingFeeEstimator wraps a chainfee.Estimator and fails
+// EstimateFeePerKW with a configured error.
+type mockFailingFeeEstimator struct {
+	chainfee.Estimator
+
+	err error
+}
+
+// EstimateFeePerKW returns the configured error.
+func (m *mockFailingFeeEstimator) EstimateFeePerKW(
+	_ uint32) (chainfee.SatPerKWeight, error) {
+
+	return 0, m.err
+}
+
+// TestHandleCloseMsgDBErrorSuppression verifies that handleCloseMsg suppresses
+// wire errors and disconnects when fetchActiveChanCloser hits a local DB
+// error, and sends a generic wire error without leaking internal details for
+// non-DB errors.
+func TestHandleCloseMsgDBErrorSuppression(t *testing.T) {
+	t.Parallel()
+
+	dbErr := fmt.Errorf("%w: %w", sqldb.ErrRetriesExceeded,
+		sqldb.MapSQLError(errors.New("ERROR: could not serialize "+
+			"access due to read/write dependencies among "+
+			"transactions (SQLSTATE 40001)")))
+
+	t.Run("db_error_disconnects_without_wire_error", func(t *testing.T) {
+		t.Parallel()
+
+		h, err := createTestPeerWithChannel(t, noUpdate)
+		require.NoError(t, err)
+		p := h.peer
+		t.Cleanup(func() { p.Disconnect(context.Canceled) })
+
+		p.cfg.FeeEstimator = &mockFailingFeeEstimator{
+			Estimator: p.cfg.FeeEstimator,
+			err:       dbErr,
+		}
+
+		chanID := lnwire.NewChanIDFromOutPoint(h.channel.ChannelPoint())
+		p.handleCloseMsg(&closeMsg{
+			cid: chanID,
+			msg: &lnwire.Shutdown{ChannelID: chanID},
+		})
+
+		// Peer must disconnect on a local DB failure.
+		select {
+		case <-p.QuitSignal():
+		case <-time.After(timeout):
+			t.Fatal("expected peer to disconnect on DB error")
+		}
+
+		// No lnwire.Error may be queued for the peer.
+		select {
+		case out := <-p.outgoingQueue:
+			t.Fatalf("unexpected wire message sent on DB error: %T",
+				out.msg)
+		default:
+		}
+	})
+
+	t.Run("non_db_error_sends_generic_wire_error", func(t *testing.T) {
+		t.Parallel()
+
+		h, err := createTestPeerWithChannel(t, noUpdate)
+		require.NoError(t, err)
+		p := h.peer
+		t.Cleanup(func() { p.Disconnect(context.Canceled) })
+
+		p.cfg.FeeEstimator = &mockFailingFeeEstimator{
+			Estimator: p.cfg.FeeEstimator,
+			err:       errors.New("secret fee estimator detail"),
+		}
+
+		chanID := lnwire.NewChanIDFromOutPoint(h.channel.ChannelPoint())
+		go p.handleCloseMsg(&closeMsg{
+			cid: chanID,
+			msg: &lnwire.Shutdown{ChannelID: chanID},
+		})
+
+		select {
+		case out := <-p.outgoingQueue:
+			wireErr, ok := out.msg.(*lnwire.Error)
+			require.True(t, ok, "expected lnwire.Error")
+			require.Equal(
+				t,
+				lnwire.ErrorData(
+					"close failed due to internal error",
+				),
+				wireErr.Data,
+			)
+		case <-time.After(timeout):
+			t.Fatal("expected lnwire.Error on outgoingQueue")
+		}
+
+		select {
+		case <-p.QuitSignal():
+			t.Fatal("did not expect peer disconnect on non-DB err")
+		default:
+		}
+	})
+}
+
+// TestRbfReportErrorDBErrorSuppression verifies that RBF coop close
+// ReportError suppresses wire errors and disconnects on local DB errors, while
+// avoiding raw internal error text leaks on non-DB errors.
+func TestRbfReportErrorDBErrorSuppression(t *testing.T) {
+	t.Parallel()
+
+	dbErr := fmt.Errorf("%w: %w", sqldb.ErrRetriesExceeded,
+		sqldb.MapSQLError(errors.New("ERROR: could not serialize "+
+			"access due to read/write dependencies among "+
+			"transactions (SQLSTATE 40001)")))
+
+	t.Run("db_error_disconnects_without_wire_error", func(t *testing.T) {
+		t.Parallel()
+
+		h, err := createTestPeerWithChannel(t, noUpdate)
+		require.NoError(t, err)
+		p := h.peer
+		point := h.channel.ChannelPoint()
+		chanID := lnwire.NewChanIDFromOutPoint(point)
+		useTestCloseRouter(t, p)
+
+		oldCloser := initTestRbfCloser(t, p, h.channel)
+		t.Cleanup(func() { p.Disconnect(context.Canceled) })
+
+		req := newTestCloseRequest(&point, 5)
+		p.activeCloseReqs.add(chanID, req)
+
+		newChanErrorReporter(chanID, p).ReportError(dbErr)
+
+		// Waiting RPC caller must still receive the underlying error.
+		select {
+		case gotErr := <-req.ErrChan(t.Context()):
+			require.ErrorIs(t, gotErr, dbErr)
+		case <-time.After(timeout):
+			t.Fatal("waiting caller was not answered")
+		}
+
+		// Peer must disconnect and retire the closer without putting
+		// an lnwire.Error on the wire.
+		select {
+		case <-p.QuitSignal():
+		case <-time.After(timeout):
+			t.Fatal("expected peer disconnect on DB error")
+		}
+
+		select {
+		case out := <-p.outgoingQueue:
+			t.Fatalf("unexpected wire message sent on DB error: %T",
+				out.msg)
+		default:
+		}
+
+		_, found := p.activeChanCloses.Load(chanID)
+		require.False(t, found)
+
+		err = wait.Predicate(func() bool {
+			return !oldCloser.IsRunning()
+		}, timeout)
+		require.NoError(t, err)
+	})
+
+	t.Run("non_db_error_does_not_leak_raw_error", func(t *testing.T) {
+		t.Parallel()
+
+		h, err := createTestPeerWithChannel(t, noUpdate)
+		require.NoError(t, err)
+		p := h.peer
+		point := h.channel.ChannelPoint()
+		chanID := lnwire.NewChanIDFromOutPoint(point)
+		useTestCloseRouter(t, p)
+
+		oldCloser := initTestRbfCloser(t, p, h.channel)
+		t.Cleanup(func() { p.Disconnect(context.Canceled) })
+
+		req := newTestCloseRequest(&point, 5)
+		p.activeCloseReqs.add(chanID, req)
+
+		fsmErr := errors.New("raw internal state detail")
+		go newChanErrorReporter(chanID, p).ReportError(fsmErr)
+
+		select {
+		case out := <-p.outgoingQueue:
+			wireErr, ok := out.msg.(*lnwire.Error)
+			require.True(t, ok, "expected lnwire.Error")
+			require.Equal(
+				t,
+				lnwire.ErrorData(
+					"close failed due to internal error",
+				),
+				wireErr.Data,
+			)
+		case <-time.After(timeout):
+			t.Fatal("expected error message on outgoingQueue")
+		}
+		oldCloser.Stop()
+
+		select {
+		case gotErr := <-req.ErrChan(t.Context()):
+			require.ErrorIs(t, gotErr, fsmErr)
+		case <-time.After(timeout):
+			t.Fatal("waiting caller was not answered")
+		}
+	})
+
+	t.Run("invalid_state_transition_protocol_msg", func(t *testing.T) {
+		t.Parallel()
+
+		h, err := createTestPeerWithChannel(t, noUpdate)
+		require.NoError(t, err)
+		p := h.peer
+		point := h.channel.ChannelPoint()
+		chanID := lnwire.NewChanIDFromOutPoint(point)
+		useTestCloseRouter(t, p)
+
+		oldCloser := initTestRbfCloser(t, p, h.channel)
+		t.Cleanup(func() { p.Disconnect(context.Canceled) })
+
+		go newChanErrorReporter(chanID, p).ReportError(
+			chancloser.ErrInvalidStateTransition,
+		)
+
+		select {
+		case out := <-p.outgoingQueue:
+			wireErr, ok := out.msg.(*lnwire.Error)
+			require.True(t, ok, "expected lnwire.Error")
+			require.Equal(
+				t,
+				lnwire.ErrorData("unexpected protocol message"),
+				wireErr.Data,
+			)
+		case <-time.After(timeout):
+			t.Fatal("expected error message on outgoingQueue")
+		}
+		oldCloser.Stop()
+	})
 }

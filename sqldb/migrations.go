@@ -136,12 +136,31 @@ var (
 			Version:       18,
 			SchemaVersion: 15,
 		},
+		{
+			Name:          "000016_graph_preferred_lookups",
+			Version:       19,
+			SchemaVersion: 16,
+		},
+		{
+			Name:          "000017_offers",
+			Version:       20,
+			SchemaVersion: 17,
+		},
+		{
+			Name:          "000018_bolt12_invoices",
+			Version:       21,
+			SchemaVersion: 18,
+		},
 	}, migrationAdditions...)
 
 	// ErrMigrationMismatch is returned when a migrated record does not
 	// match the original record.
 	ErrMigrationMismatch = fmt.Errorf("migrated record does not match " +
 		"original record")
+
+	// ErrMigrationDowngrade is returned when a database version or schema
+	// version is newer than the latest migration known to the binary.
+	ErrMigrationDowngrade = errors.New("database downgrade detected")
 )
 
 // MigrationConfig is a configuration struct that describes SQL migrations. Each
@@ -401,6 +420,50 @@ func (t *replacerFile) Close() error {
 	return nil
 }
 
+// checkMigrationDowngrade fails fast when either the migration tracker version
+// or the underlying schema version exceeds the latest migration known to this
+// binary. The dirty flag of the schema version is only used to make the error
+// more helpful, as a dirty newer schema version means a migration of a newer
+// binary failed.
+func checkMigrationDowngrade(currentVersion, schemaVersion int, dirty bool,
+	migrations []MigrationConfig) error {
+
+	var latestVersion, latestSchemaVersion int
+	if len(migrations) > 0 {
+		latestVersion = migrations[len(migrations)-1].Version
+		for _, migration := range migrations {
+			if migration.SchemaVersion > latestSchemaVersion {
+				latestSchemaVersion = migration.SchemaVersion
+			}
+		}
+	}
+
+	if currentVersion > latestVersion {
+		return fmt.Errorf("%w: database migration version %d is "+
+			"newer than latest known version %d; the database "+
+			"was migrated by a newer lnd version, run that "+
+			"version or newer instead", ErrMigrationDowngrade,
+			currentVersion, latestVersion)
+	}
+
+	if schemaVersion > latestSchemaVersion {
+		hint := "the database was migrated by a newer lnd " +
+			"version, run that version or newer instead"
+		if dirty {
+			hint = "the schema is dirty because a migration of " +
+				"a newer lnd version failed, manual " +
+				"intervention is required"
+		}
+
+		return fmt.Errorf("%w: database schema version %d is newer "+
+			"than latest known schema version %d; %s",
+			ErrMigrationDowngrade, schemaVersion,
+			latestSchemaVersion, hint)
+	}
+
+	return nil
+}
+
 // ApplyMigrations applies the provided migrations to the database in sequence.
 // It ensures migrations are executed in the correct order, applying both custom
 // migration functions and SQL migrations as needed.
@@ -408,7 +471,7 @@ func ApplyMigrations(ctx context.Context, db *BaseDB,
 	migrator MigrationExecutor, migrations []MigrationConfig) error {
 
 	// Ensure that the migrations are sorted by version.
-	for i := 0; i < len(migrations); i++ {
+	for i := range migrations {
 		if migrations[i].Version != i+1 {
 			return fmt.Errorf("migration version %d is out of "+
 				"order. Expected %d", migrations[i].Version,
@@ -420,7 +483,12 @@ func ApplyMigrations(ctx context.Context, db *BaseDB,
 		return db.WithTx(tx)
 	})
 
-	currentVersion := 0
+	schemaVersion, dirty, err := migrator.GetSchemaVersion()
+	if err != nil {
+		return err
+	}
+
+	var currentVersion int
 	version, err := db.GetDatabaseVersion(ctx)
 	if !errors.Is(err, sql.ErrNoRows) {
 		if err != nil {
@@ -437,14 +505,19 @@ func ApplyMigrations(ctx context.Context, db *BaseDB,
 		// NOTE: This is safe because the first in-code migration was
 		// introduced in version 7. This is only possible if the user
 		// has a schema version <= 4.
-		var dirty bool
-		currentVersion, dirty, err = migrator.GetSchemaVersion()
-		if err != nil {
-			return err
-		}
+		currentVersion = schemaVersion
 
 		log.Infof("No database version found, using schema version %d "+
 			"(dirty=%v) as base version", currentVersion, dirty)
+	}
+
+	// Refuse opening a database whose migration tracker or schema version
+	// was written by a newer binary so downgrades cannot silently corrupt
+	// lookup tables or skip migrations on future upgrades.
+	if err := checkMigrationDowngrade(
+		currentVersion, schemaVersion, dirty, migrations,
+	); err != nil {
+		return err
 	}
 
 	// Due to an a migration issue in v0.19.0-rc1 we may be at version 2 and
@@ -452,22 +525,15 @@ func ApplyMigrations(ctx context.Context, db *BaseDB,
 	// case, we need to reset the dirty flag to be able to apply the fixed
 	// migration.
 	// NOTE: this could be removed as soon as we drop v0.19.0-beta.
-	if version == 2 {
-		schemaVersion, dirty, err := migrator.GetSchemaVersion()
+	if version == 2 && schemaVersion == 3 && dirty {
+		log.Warnf("Schema version %d is dirty. This is likely a "+
+			"consequence of a failed migration in v0.19.0-rc1. "+
+			"Attempting to recover by resetting the dirty flag",
+			schemaVersion)
+
+		err = migrator.SetSchemaVersion(4, false)
 		if err != nil {
 			return err
-		}
-
-		if schemaVersion == 3 && dirty {
-			log.Warnf("Schema version %d is dirty. This is "+
-				"likely a consequence of a failed migration "+
-				"in v0.19.0-rc1. Attempting to recover by "+
-				"resetting the dirty flag", schemaVersion)
-
-			err = migrator.SetSchemaVersion(4, false)
-			if err != nil {
-				return err
-			}
 		}
 	}
 

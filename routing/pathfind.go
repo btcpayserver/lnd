@@ -10,7 +10,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/feature"
 	"github.com/lightningnetwork/lnd/fn/v2"
@@ -50,11 +50,46 @@ const (
 	fakeHopHintCapacity = btcutil.Amount(10 * btcutil.SatoshiPerBitcoin)
 )
 
-// pathFinder defines the interface of a path finding algorithm.
+// RouteOrigin determines where routes can originate from. The backward
+// Dijkstra terminates when it reaches any origin vertex. This is the
+// source-end counterpart to AdditionalEdge, which extends the graph at the
+// destination end. Standard lnd uses singleOrigin (one source node). A
+// multi-backend payment service can provide a multi-source implementation
+// that terminates at any of its gateway nodes.
+//
+// NOTE: Only include vertices the caller can actually dispatch payments
+// from.
+type RouteOrigin interface {
+	// IsOrigin reports whether the given vertex is a valid route
+	// starting point.
+	//
+	// NOTE: Implementations should be O(1). findPath calls IsOrigin
+	// once per heap pop and once per edge relaxation, so any per-call
+	// cost directly contributes to path-finding latency.
+	IsOrigin(v route.Vertex) bool
+}
+
+// singleOrigin is the default RouteOrigin: a single source vertex.
+type singleOrigin struct {
+	source route.Vertex
+}
+
+// IsOrigin reports whether v is the source vertex.
+func (s *singleOrigin) IsOrigin(v route.Vertex) bool {
+	return v == s.source
+}
+
+// pathFinder defines the interface of a path finding algorithm. The
+// first return value is the source vertex of the computed path. This
+// is typically the node's own key, but it may be an arbitrary source
+// or, for multi-origin callers, whichever origin provides the
+// cheapest path.
 type pathFinder = func(g *graphParams, r *RestrictParams,
-	cfg *PathFindingConfig, self, source, target route.Vertex,
-	amt lnwire.MilliSatoshi, timePref float64, finalHtlcExpiry int32) (
-	[]*unifiedEdge, float64, error)
+	cfg *PathFindingConfig, self route.Vertex,
+	origin RouteOrigin, target route.Vertex,
+	amt lnwire.MilliSatoshi, timePref float64,
+	finalHtlcExpiry int32) (
+	route.Vertex, []*unifiedEdge, float64, error)
 
 var (
 	// DefaultEstimator is the default estimator used for computing
@@ -77,6 +112,15 @@ var (
 	// reasonable territory and that a payment shouldn't need more than 10
 	// attempts.
 	DefaultAttemptCostPPM = int64(1000)
+
+	// errBlindedPaymentMix is returned when a route is found that contains
+	// hops belonging to more than one blinded path of the payment's
+	// blinded path set. Such a route isn't coherent: the encrypted data
+	// only makes sense for a single blinded path, and stitching together
+	// pieces of different paths can also index past the hops of the
+	// path that was chosen to source the encrypted data.
+	errBlindedPaymentMix = errors.New("route mixes multiple " +
+		"blinded paths")
 
 	// DefaultMinRouteProbability is the default minimum probability for routes
 	// returned from findPath.
@@ -195,7 +239,22 @@ func newRoute(sourceVertex route.Vertex,
 		// by extracting the corresponding blinded payment from the
 		// edge.
 		isBlindedEdge := pathEdges[i].blindedPayment != nil
-		if isBlindedEdge && blindedPayment == nil {
+		if isBlindedEdge {
+			// All blinded edges in the route must belong to the
+			// same blinded payment. The path finding graph doesn't
+			// distinguish between the blinded paths of the
+			// payment's path set, so a
+			// route that stitches together edges from two different
+			// paths can be selected. We reject such a route here,
+			// since
+			// the encrypted data of one path cannot be used for the
+			// hops of another.
+			if blindedPayment != nil &&
+				pathEdges[i].blindedPayment != blindedPayment {
+
+				return nil, errBlindedPaymentMix
+			}
+
 			blindedPayment = pathEdges[i].blindedPayment
 		}
 
@@ -363,6 +422,21 @@ func newRoute(sourceVertex route.Vertex,
 			// route.
 			if !inBlindedRoute {
 				continue
+			}
+
+			// This should never happen, because the blind portion
+			// of the route cannot be longer than the hops of the
+			// blinded path itself. It can if a route mixes edges
+			// from multiple blinded paths, which the route
+			// construction above rejects. We still guard the index
+			// here so that an unexpected route fails the
+			// payment attempt instead of panicking the daemon.
+			if dataIndex >= len(blindedPath.BlindedHops) {
+				return nil, fmt.Errorf(
+					"route has more hops (%v) than the "+
+						"blinded path",
+					dataIndex,
+				)
 			}
 
 			payload := blindedPath.BlindedHops[dataIndex].CipherText
@@ -601,9 +675,9 @@ func getOutgoingBalance(node route.Vertex, outgoingChans map[uint64]struct{},
 // path and accurately check the amount to forward at every node against the
 // available bandwidth.
 func findPath(g *graphParams, r *RestrictParams, cfg *PathFindingConfig,
-	self, source, target route.Vertex, amt lnwire.MilliSatoshi,
-	timePref float64, finalHtlcExpiry int32) ([]*unifiedEdge, float64,
-	error) {
+	self route.Vertex, origin RouteOrigin, target route.Vertex,
+	amt lnwire.MilliSatoshi, timePref float64,
+	finalHtlcExpiry int32) (route.Vertex, []*unifiedEdge, float64, error) {
 
 	// Pathfinding can be a significant portion of the total payment
 	// latency, especially on low-powered devices. Log several metrics to
@@ -626,7 +700,7 @@ func findPath(g *graphParams, r *RestrictParams, cfg *PathFindingConfig,
 			context.TODO(), target,
 		)
 		if err != nil {
-			return nil, 0, err
+			return route.Vertex{}, nil, 0, err
 		}
 	}
 
@@ -635,14 +709,14 @@ func findPath(g *graphParams, r *RestrictParams, cfg *PathFindingConfig,
 	err := feature.ValidateRequired(features)
 	if err != nil {
 		log.Warnf("Pathfinding destination node features: %v", err)
-		return nil, 0, errUnknownRequiredFeature
+		return route.Vertex{}, nil, 0, errUnknownRequiredFeature
 	}
 
 	// Ensure that all transitive dependencies are set.
 	err = feature.ValidateDeps(features)
 	if err != nil {
 		log.Warnf("Pathfinding destination node features: %v", err)
-		return nil, 0, errMissingDependentFeature
+		return route.Vertex{}, nil, 0, errMissingDependentFeature
 	}
 
 	// Now that we know the feature vector is well-formed, we'll proceed in
@@ -652,7 +726,7 @@ func findPath(g *graphParams, r *RestrictParams, cfg *PathFindingConfig,
 	if r.PaymentAddr.IsSome() &&
 		!features.HasFeature(lnwire.PaymentAddrOptional) {
 
-		return nil, 0, errNoPaymentAddr
+		return route.Vertex{}, nil, 0, errNoPaymentAddr
 	}
 
 	// Set up outgoing channel map for quicker access.
@@ -664,30 +738,31 @@ func findPath(g *graphParams, r *RestrictParams, cfg *PathFindingConfig,
 		}
 	}
 
-	// If we are routing from ourselves, check that we have enough local
-	// balance available.
-	if source == self {
+	// If we are routing from ourselves, check that we have enough
+	// local balance available.
+	if origin.IsOrigin(self) {
 		max, total, err := getOutgoingBalance(
 			self, outgoingChanMap, g.bandwidthHints, g.graph,
 		)
 		if err != nil {
-			return nil, 0, err
+			return route.Vertex{}, nil, 0, err
 		}
 
 		// If the total outgoing balance isn't sufficient, it will be
 		// impossible to complete the payment.
 		if total < amt {
-			log.Warnf("Not enough outbound balance to send "+
-				"htlc of amount: %v, only have local "+
-				"balance: %v", amt, total)
+			log.Warnf("Not enough outbound balance to "+
+				"send htlc of amount: %v, only have "+
+				"local balance: %v", amt, total)
 
-			return nil, 0, errInsufficientBalance
+			return route.Vertex{}, nil, 0,
+				errInsufficientBalance
 		}
 
-		// If there is only not enough capacity on a single route, it
-		// may still be possible to complete the payment by splitting.
+		// If there is not enough capacity on a single route, it may
+		// still be possible to complete the payment by splitting.
 		if max < amt {
-			return nil, 0, errNoPathFound
+			return route.Vertex{}, nil, 0, errNoPathFound
 		}
 	}
 
@@ -729,7 +804,7 @@ func findPath(g *graphParams, r *RestrictParams, cfg *PathFindingConfig,
 	// and depends on whether the destination is blinded or not.
 	lastHopPayloadSize, err := lastHopPayloadSize(r, finalHtlcExpiry, amt)
 	if err != nil {
-		return nil, 0, err
+		return route.Vertex{}, nil, 0, err
 	}
 
 	// We can't always assume that the end destination is publicly
@@ -763,8 +838,8 @@ func findPath(g *graphParams, r *RestrictParams, cfg *PathFindingConfig,
 
 	// Validate time preference value.
 	if math.Abs(timePref) > 1 {
-		return nil, 0, fmt.Errorf("time preference %v out of range "+
-			"[-1, 1]", timePref)
+		return route.Vertex{}, nil, 0, fmt.Errorf("time preference %v "+
+			"out of range [-1, 1]", timePref)
 	}
 
 	// Scale to avoid the extremes -1 and 1 which run into infinity issues.
@@ -857,7 +932,11 @@ func findPath(g *graphParams, r *RestrictParams, cfg *PathFindingConfig,
 			outboundFee   int64
 		)
 
-		if fromVertex != source {
+		// The route origin is fee-exempt and doesn't add a
+		// payload hop.
+		fromIsOrigin := origin.IsOrigin(fromVertex)
+
+		if !fromIsOrigin {
 			outboundFee = int64(
 				edge.policy.ComputeFee(amountToSend),
 			)
@@ -956,7 +1035,7 @@ func findPath(g *graphParams, r *RestrictParams, cfg *PathFindingConfig,
 		// little inaccuracy here because we are over estimating by
 		// 1 hop.
 		var payloadSize uint64
-		if fromVertex != source {
+		if !fromIsOrigin {
 			// In case the unifiedEdge does not have a payload size
 			// function supplied we request a graceful shutdown
 			// because this should never happen.
@@ -1051,7 +1130,11 @@ func findPath(g *graphParams, r *RestrictParams, cfg *PathFindingConfig,
 		return fromFeatures, nil
 	}
 
-	routeToSelf := source == target
+	// Allow circular routes when the target is itself an origin.
+	// This lets path finding explore past the target on first visit
+	// rather than terminating immediately, enabling self-payments
+	// (e.g., rebalancing).
+	allowCircular := origin.IsOrigin(target)
 	for {
 		nodesVisited++
 
@@ -1061,12 +1144,12 @@ func findPath(g *graphParams, r *RestrictParams, cfg *PathFindingConfig,
 		// Create unified policies for all incoming connections. Don't
 		// use inbound fees for the exit hop.
 		u := newNodeEdgeUnifier(
-			self, pivot, !isExitHop, outgoingChanMap,
+			self, pivot, origin, !isExitHop, outgoingChanMap,
 		)
 
 		err := u.addGraphPolicies(g.graph)
 		if err != nil {
-			return nil, 0, err
+			return route.Vertex{}, nil, 0, err
 		}
 
 		// We add hop hints that were supplied externally.
@@ -1101,10 +1184,10 @@ func findPath(g *graphParams, r *RestrictParams, cfg *PathFindingConfig,
 		for fromNode, edgeUnifier := range u.edgeUnifiers {
 			// The target node is not recorded in the distance map.
 			// Therefore we need to have this check to prevent
-			// creating a cycle. Only when we intend to route to
-			// self, we allow this cycle to form. In that case we'll
-			// also break out of the search loop below.
-			if !routeToSelf && fromNode == target {
+			// creating a cycle. When circular routes are
+			// permitted, we allow this cycle to form so
+			// Dijkstra can find the cheapest loop.
+			if !allowCircular && fromNode == target {
 				continue
 			}
 
@@ -1127,7 +1210,7 @@ func findPath(g *graphParams, r *RestrictParams, cfg *PathFindingConfig,
 			// Get feature vector for fromNode.
 			fromFeatures, err := getGraphFeatures(fromNode)
 			if err != nil {
-				return nil, 0, err
+				return route.Vertex{}, nil, 0, err
 			}
 
 			// If there are no valid features, skip this node.
@@ -1148,12 +1231,19 @@ func findPath(g *graphParams, r *RestrictParams, cfg *PathFindingConfig,
 		// from the heap.
 		partialPath = heap.Pop(&nodeHeap).(*nodeWithDist)
 
-		// If we've reached our source (or we don't have any incoming
-		// edges), then we're done here and can exit the graph
-		// traversal early.
-		if partialPath.node == source {
+		// If we've reached a valid origin (or we don't have any
+		// incoming edges), then we're done here and can exit the
+		// graph traversal early.
+		if origin.IsOrigin(partialPath.node) {
 			break
 		}
+	}
+
+	// The path finding loop exits either when it reaches a valid origin or
+	// when the heap empties. In the latter case, no path exists.
+	source := partialPath.node
+	if !origin.IsOrigin(source) {
+		return route.Vertex{}, nil, 0, errNoPathFound
 	}
 
 	// Use the distance map to unravel the forward path from source to
@@ -1166,7 +1256,7 @@ func findPath(g *graphParams, r *RestrictParams, cfg *PathFindingConfig,
 		if !ok {
 			// If the node doesn't have a next hop it means we
 			// didn't find a path.
-			return nil, 0, errNoPathFound
+			return route.Vertex{}, nil, 0, errNoPathFound
 		}
 
 		// Add the next hop to the list of path edges.
@@ -1200,7 +1290,7 @@ func findPath(g *graphParams, r *RestrictParams, cfg *PathFindingConfig,
 		distance[source].probability, len(pathEdges),
 		distance[source].netAmountReceived-amt)
 
-	return pathEdges, distance[source].probability, nil
+	return source, pathEdges, distance[source].probability, nil
 }
 
 // blindedPathRestrictions are a set of constraints to adhere to when
@@ -1226,6 +1316,12 @@ type blindedPathRestrictions struct {
 	// via scid (short channel id) starting from a channel which points to
 	// the receiver node.
 	incomingChainedChannels []uint64
+
+	// requiredFeature is the feature bit that each hop on the blinded
+	// path must advertise. For payment paths this is
+	// RouteBlindingOptional (bit 25). For onion message paths this is
+	// OnionMessagesOptional (bit 39).
+	requiredFeature lnwire.FeatureBit
 }
 
 // blindedHop holds the information about a hop we have selected for a blinded
@@ -1240,7 +1336,7 @@ type blindedHop struct {
 // of blinded paths to the target node given the set of restrictions. This
 // function will select and return any candidate path. A candidate path is a
 // path to the target node with a size determined by the given hop number
-// constraints where all the nodes on the path signal the route blinding feature
+// constraints where all the nodes on the path signal the required feature bit
 // _and_ the introduction node for the path has more than one public channel.
 // Any filtering of paths based on payment value or success probabilities is
 // left to the caller.
@@ -1263,12 +1359,12 @@ func findBlindedPaths(g Graph, target route.Vertex,
 			vertex: target,
 		}}
 
-		// supportsRouteBlinding is a list of nodes that we can assume
-		// support route blinding without needing to rely on the feature
-		// bits announced in their node announcement. Since we are
-		// finding a path to the target node, we can assume it supports
-		// route blinding.
-		supportsRouteBlinding = map[route.Vertex]bool{
+		// supportsFeature is a list of nodes that we can assume
+		// support the required feature without needing to rely on the
+		// feature bits announced in their node announcement. Since we
+		// are finding a path to the target node, we can assume it
+		// supports the required feature.
+		supportsFeature = map[route.Vertex]bool{
 			target: true,
 		}
 
@@ -1344,13 +1440,13 @@ func findBlindedPaths(g Graph, target route.Vertex,
 				"specified for the incoming blinded path")
 		}
 
-		supportsRouteBlinding[nextTarget] = true
+		supportsFeature[nextTarget] = true
 	}
 
-	// A helper closure which checks if the node in question has advertised
-	// that it supports route blinding.
-	nodeSupportsRouteBlinding := func(node route.Vertex) (bool, error) {
-		if supportsRouteBlinding[node] {
+	// A helper closure which checks if the node in question has
+	// advertised that it supports the required feature.
+	nodeSupportsFeature := func(node route.Vertex) (bool, error) {
+		if supportsFeature[node] {
 			return true, nil
 		}
 
@@ -1359,7 +1455,9 @@ func findBlindedPaths(g Graph, target route.Vertex,
 			return false, err
 		}
 
-		return features.HasFeature(lnwire.RouteBlindingOptional), nil
+		return features.HasFeature(
+			restrictions.requiredFeature,
+		), nil
 	}
 
 	// This function will have some recursion. We will spin out from the
@@ -1372,7 +1470,7 @@ func findBlindedPaths(g Graph, target route.Vertex,
 	// that if we have a fixed list of incoming chained channels, then this
 	// fixed list must be appended to any of the returned paths.
 	paths, _, err := processNodeForBlindedPath(
-		g, nextTarget, nodeSupportsRouteBlinding, visited, restrictions,
+		g, nextTarget, nodeSupportsFeature, visited, restrictions,
 	)
 	if err != nil {
 		return nil, err
@@ -1419,7 +1517,7 @@ func findBlindedPaths(g Graph, target route.Vertex,
 // in a depth first manner searching for a set of blinded paths to the given
 // node.
 func processNodeForBlindedPath(g Graph, node route.Vertex,
-	supportsRouteBlinding func(vertex route.Vertex) (bool, error),
+	supportsFeature func(vertex route.Vertex) (bool, error),
 	alreadyVisited map[route.Vertex]bool,
 	restrictions *blindedPathRestrictions) ([][]blindedHop, bool, error) {
 
@@ -1441,7 +1539,7 @@ func processNodeForBlindedPath(g Graph, node route.Vertex,
 		return nil, false, nil
 	}
 
-	supports, err := supportsRouteBlinding(node)
+	supports, err := supportsFeature(node)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1476,7 +1574,7 @@ func processNodeForBlindedPath(g Graph, node route.Vertex,
 			// Process each channel peer to gather any paths that
 			// lead to the peer.
 			nextPaths, hasMoreChans, err := processNodeForBlindedPath( //nolint:ll
-				g, channel.OtherNode, supportsRouteBlinding,
+				g, channel.OtherNode, supportsFeature,
 				visited, restrictions,
 			)
 			if err != nil {

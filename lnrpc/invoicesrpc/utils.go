@@ -5,41 +5,90 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/lightningnetwork/lnd/invoices"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/zpay32"
+	"google.golang.org/protobuf/proto"
 )
+
+// ParseAuxDataOrKeepRaw gives the aux data parser a chance to format the custom
+// data in the invoice HTLCs. The formatting is informational only, so a parse
+// failure (for example caused by a malformed custom record that a payer
+// attached to an HTLC) is logged and the invoice is left with its raw custom
+// data instead of failing the calling RPC.
+//
+// The parser's contract doesn't guarantee what state it leaves the message in
+// when it returns an error. Parse a private clone so a partial mutation cannot
+// change custom-record maps shared with the registry or another subscriber.
+func ParseAuxDataOrKeepRaw(parse func(proto.Message) error,
+	invoice *lnrpc.Invoice) *lnrpc.Invoice {
+
+	formatted := proto.CloneOf(invoice)
+
+	err := parse(formatted)
+	if err == nil {
+		return formatted
+	}
+
+	log.Warnf("Unable to parse custom data of invoice (add_index=%d, "+
+		"payment_hash=%x), returning raw custom data: %v",
+		invoice.AddIndex, invoice.RHash, err)
+
+	return invoice
+}
 
 // decodePayReq decodes the invoice payment request if present. This is needed,
 // because not all information is stored in dedicated invoice fields. If there
 // is no payment request present, a dummy request will be returned. This can
-// happen with just-in-time inserted keysend invoices.
+// happen with just-in-time inserted keysend invoices. A BOLT 12 invoice also
+// gets the dummy request, because zpay32 cannot decode its lni1 string.
+//
+// A payment request that no longer decodes also gets the dummy request, built
+// from the stored payment hash. An invoice created by an earlier version can
+// carry a description that the current decoder rejects. The invoice must stay
+// readable so that it can be listed and looked up.
 func decodePayReq(invoice *invoices.Invoice,
 	activeNetParams *chaincfg.Params) (*zpay32.Invoice, error) {
 
 	paymentRequest := string(invoice.PaymentRequest)
-	if paymentRequest == "" {
-		preimage := invoice.Terms.PaymentPreimage
-		if preimage == nil {
-			return &zpay32.Invoice{}, nil
-		}
-		hash := [32]byte(preimage.Hash())
-		return &zpay32.Invoice{
-			PaymentHash: &hash,
-		}, nil
+	if paymentRequest == "" || invoice.IsBolt12 {
+		return dummyPayReq(invoice), nil
 	}
 
 	var err error
-	decoded, err := zpay32.Decode(paymentRequest, activeNetParams)
+	decoded, err := zpay32.DecodeStoredInvoice(
+		paymentRequest, activeNetParams,
+	)
 	if err != nil {
-		return nil, fmt.Errorf("unable to decode payment "+
-			"request: %v", err)
+		log.Debugf("Stored payment request for invoice with add "+
+			"index %d does not decode, returning stored "+
+			"fields only: %v", invoice.AddIndex, err)
+
+		return dummyPayReq(invoice), nil
 	}
+
 	return decoded, nil
+}
+
+// dummyPayReq returns a payment request that carries only the payment hash
+// derivable from the invoice, for invoices that have no decodable request.
+// The hash is available only when the preimage is known, as an invoice
+// without one does not carry its payment hash on its own fields.
+func dummyPayReq(invoice *invoices.Invoice) *zpay32.Invoice {
+	preimage := invoice.Terms.PaymentPreimage
+	if preimage == nil {
+		return &zpay32.Invoice{}
+	}
+	hash := [32]byte(preimage.Hash())
+
+	return &zpay32.Invoice{
+		PaymentHash: &hash,
+	}
 }
 
 // CreateRPCInvoice creates an *lnrpc.Invoice from the *invoices.Invoice.
@@ -79,6 +128,12 @@ func CreateRPCInvoice(invoice *invoices.Invoice,
 	satAmtPaid := invoice.AmtPaid.ToSatoshis()
 
 	isSettled := invoice.State == invoices.ContractSettled
+	isAMP := invoice.IsAMP()
+
+	// State records the release decision, unlike a known preimage, which
+	// ordinary invoices can have before payment. Preserve legacy settled
+	// headers even when their original HTLC records are unavailable.
+	preimageReleased := !isAMP && invoice.State.PreimageReleased()
 
 	var state lnrpc.Invoice_InvoiceState
 	switch invoice.State {
@@ -93,6 +148,9 @@ func CreateRPCInvoice(invoice *invoices.Invoice,
 
 	case invoices.ContractAccepted:
 		state = lnrpc.Invoice_ACCEPTED
+
+	case invoices.ContractPendingSettle:
+		state = lnrpc.Invoice_PENDING_SETTLE
 
 	default:
 		return nil, fmt.Errorf("unknown invoice state %v",
@@ -109,8 +167,21 @@ func CreateRPCInvoice(invoice *invoices.Invoice,
 			state = lnrpc.InvoiceHTLCState_SETTLED
 		case invoices.HtlcStateCanceled:
 			state = lnrpc.InvoiceHTLCState_CANCELED
+		case invoices.HtlcStateFailed:
+			state = lnrpc.InvoiceHTLCState_FAILED
+		case invoices.HtlcStatePendingSettle:
+			state = lnrpc.InvoiceHTLCState_PENDING_SETTLE
 		default:
 			return nil, fmt.Errorf("unknown state %v", htlc.State)
+		}
+
+		// A canceled parent can still carry release history after every
+		// released child failed. Keep this separate from the predicate
+		// used for active claims and paid-value accounting.
+		if !isAMP && (htlc.State.PreimageReleased() ||
+			htlc.State == invoices.HtlcStateFailed) {
+
+			preimageReleased = true
 		}
 
 		rpcHtlc := lnrpc.InvoiceHTLC{
@@ -154,8 +225,13 @@ func CreateRPCInvoice(invoice *invoices.Invoice,
 			}
 		}
 
-		// Only report resolved times if htlc is resolved.
-		if htlc.State != invoices.HtlcStateAccepted {
+		// Preimage release records a timestamp internally, but a
+		// pending HTLC has no final resolution time to expose to RPC
+		// callers.
+		if htlc.State == invoices.HtlcStateSettled ||
+			htlc.State == invoices.HtlcStateCanceled ||
+			htlc.State == invoices.HtlcStateFailed {
+
 			rpcHtlc.ResolveTime = htlc.ResolveTime.Unix()
 		}
 
@@ -194,9 +270,15 @@ func CreateRPCInvoice(invoice *invoices.Invoice,
 		Features:    CreateRPCFeatures(invoice.Terms.Features),
 		IsKeysend:   invoice.IsKeysend(),
 		PaymentAddr: invoice.Terms.PaymentAddr[:],
-		IsAmp:       invoice.IsAMP(),
+		IsAmp:       isAMP,
 		IsBlinded:   invoice.IsBlinded(),
 	}
+
+	if invoice.IsBolt12 {
+		rpcInvoice.Bolt12Detail = marshalBolt12Detail(invoice)
+	}
+
+	rpcInvoice.PreimageReleased = preimageReleased
 
 	rpcInvoice.AmpInvoiceState = make(map[string]*lnrpc.AMPInvoiceState)
 	for setID, ampState := range invoice.AMPState {
@@ -235,6 +317,55 @@ func CreateRPCInvoice(invoice *invoices.Invoice,
 	}
 
 	return rpcInvoice, nil
+}
+
+// CreateRPCInvoiceWithStatus converts an invoice for RPC clients. When
+// usePendingSettle is false, it reports pending settlement as accepted and
+// failed HTLCs as canceled for clients that only know the legacy enums.
+func CreateRPCInvoiceWithStatus(invoice *invoices.Invoice,
+	activeNetParams *chaincfg.Params,
+	usePendingSettle bool) (*lnrpc.Invoice, error) {
+
+	rpcInvoice, err := CreateRPCInvoice(invoice, activeNetParams)
+	if err != nil {
+		return nil, err
+	}
+	if usePendingSettle {
+		return rpcInvoice, nil
+	}
+
+	// Adjust the response enums after conversion so accounting, finality
+	// and release history still depend on the stored states.
+	if rpcInvoice.State == lnrpc.Invoice_PENDING_SETTLE {
+		rpcInvoice.State = lnrpc.Invoice_ACCEPTED
+	}
+	for _, htlc := range rpcInvoice.Htlcs {
+		switch htlc.State {
+		case lnrpc.InvoiceHTLCState_PENDING_SETTLE:
+			htlc.State = lnrpc.InvoiceHTLCState_ACCEPTED
+		case lnrpc.InvoiceHTLCState_FAILED:
+			htlc.State = lnrpc.InvoiceHTLCState_CANCELED
+		}
+	}
+
+	return rpcInvoice, nil
+}
+
+// marshalBolt12Detail maps the offer hash, payer id and quantity of a BOLT 12
+// invoice to its RPC detail.
+func marshalBolt12Detail(invoice *invoices.Invoice) *lnrpc.OfferInvoiceDetail {
+	// A proto string must be valid UTF-8, and the codec does not check
+	// the payer note.
+	payerNote := strings.ToValidUTF8(
+		string(invoice.InvreqPayerNote), "\uFFFD",
+	)
+
+	return &lnrpc.OfferInvoiceDetail{
+		OfferHash:     invoice.OfferHash,
+		InvreqPayerId: invoice.InvreqPayerID,
+		Quantity:      invoice.InvreqQuantity,
+		PayerNote:     payerNote,
+	}
 }
 
 // CreateRPCFeatures maps a feature vector into a list of lnrpc.Features.

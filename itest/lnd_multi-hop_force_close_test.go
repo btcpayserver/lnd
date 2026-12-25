@@ -3,7 +3,7 @@ package itest
 import (
 	"fmt"
 
-	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/lightningnetwork/lnd/lncfg"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/invoicesrpc"
@@ -981,6 +981,13 @@ func runMultiHopReceiverPreimageClaim(ht *lntest.HarnessTest,
 	// 2. anchor output, tho it won't be swept due to it being
 	//    uneconomical.
 	ht.AssertNumPendingSweeps(bob, 2)
+
+	// Bob learns about Carol's force close through a historical rescan
+	// at startup, so his to_local sweep may be registered after his
+	// sweeper has already handled the startup block. The sweeper only
+	// publishes such an input when a new block arrives, so we mine an
+	// empty one now that the input is registered.
+	ht.MineEmptyBlocks(1)
 
 	flakeTxNotifierNeutrino(ht)
 
@@ -2093,6 +2100,13 @@ func runLocalClaimIncomingHTLC(ht *lntest.HarnessTest,
 	// - the anchor output from channel Bob=>Carol.
 	ht.AssertNumPendingSweeps(bob, 3)
 
+	// Bob learns about Carol's force close through a historical rescan
+	// at startup, so his commit sweep may be registered after his sweeper
+	// has already handled the startup block. The sweeper only publishes
+	// such an input when a new block arrives, so we mine an empty one now
+	// that the input is registered.
+	ht.MineEmptyBlocks(1)
+
 	flakeTxNotifierNeutrino(ht)
 
 	// Assert txns can be found in the mempool.
@@ -2776,6 +2790,13 @@ func runLocalPreimageClaim(ht *lntest.HarnessTest,
 	// - the commit output sweep from the channel with Carol, no timelock.
 	ht.AssertNumPendingSweeps(bob, 3)
 
+	// Bob learns about Carol's force close through a historical rescan
+	// at startup, so his commit sweep may be registered after his sweeper
+	// has already handled the startup block. The sweeper only publishes
+	// such an input when a new block arrives, so we mine an empty one now
+	// that the input is registered.
+	ht.MineEmptyBlocks(1)
+
 	flakeTxNotifierNeutrino(ht)
 
 	// We mine one block to confirm,
@@ -3342,7 +3363,7 @@ func runHtlcAggregation(ht *lntest.HarnessTest,
 	)
 
 	// Add Carol invoices.
-	for i := 0; i < numInvoices; i++ {
+	for range numInvoices {
 		preimage := ht.RandomPreimage()
 		payHash := preimage.Hash()
 
@@ -3364,7 +3385,7 @@ func runHtlcAggregation(ht *lntest.HarnessTest,
 
 	// We'll give Alice's invoices a longer CLTV expiry, to ensure the
 	// channel Bob<->Carol will be closed first.
-	for i := 0; i < numInvoices; i++ {
+	for range numInvoices {
 		preimage := ht.RandomPreimage()
 		payHash := preimage.Hash()
 

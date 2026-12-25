@@ -32,8 +32,19 @@ func StartSqliteTestBackend(path, name, table string) (walletdb.DB, error) {
 	sqlbase.Init(testMaxConnections)
 	return sqlite.NewSqliteBackend(
 		context.Background(), &sqlite.Config{
-			Timeout:     time.Second * 30,
-			BusyTimeout: time.Second * 5,
+			Timeout:       time.Second * 30,
+			BusyTimeout:   time.Second * 5,
+			PragmaOptions: []string{"synchronous=off"},
 		}, path, name, table,
+	)
+}
+
+// HasSqliteRootBucket reports whether the SQLite KV table for prefix contains
+// the given top-level bucket without creating files or tables.
+func HasSqliteRootBucket(ctx context.Context, cfg *sqlite.Config, dbPath,
+	fileName, prefix string, bucketKey []byte) (bool, error) {
+
+	return sqlite.HasRootBucket(
+		ctx, cfg, dbPath, fileName, prefix, bucketKey,
 	)
 }

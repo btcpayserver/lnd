@@ -3,10 +3,11 @@ package itest
 import (
 	"bytes"
 
+	btcaddr "github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/signrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/walletrpc"
@@ -63,7 +64,7 @@ func testSubmitPackage(ht *lntest.HarnessTest) {
 	// address/pkScript it controls, which we can later spend via the
 	// SignOutputRaw RPC.
 	p2wkhKey := func() (*signrpc.KeyDescriptor, *btcec.PublicKey,
-		btcutil.Address, []byte) {
+		btcaddr.Address, []byte) {
 
 		keyDesc := alice.RPC.DeriveNextKey(&walletrpc.KeyReq{
 			KeyFamily: p2wkhKeyFamily,
@@ -72,8 +73,8 @@ func testSubmitPackage(ht *lntest.HarnessTest) {
 		pubKey, err := btcec.ParsePubKey(keyDesc.RawKeyBytes)
 		require.NoError(ht, err)
 
-		addr, err := btcutil.NewAddressWitnessPubKeyHash(
-			btcutil.Hash160(pubKey.SerializeCompressed()),
+		addr, err := btcaddr.NewAddressWitnessPubKeyHash(
+			btcaddr.Hash160(pubKey.SerializeCompressed()),
 			harnessNetParams,
 		)
 		require.NoError(ht, err)
@@ -156,7 +157,7 @@ func testSubmitPackage(ht *lntest.HarnessTest) {
 	childOut := alice.RPC.NewAddress(&lnrpc.NewAddressRequest{
 		Type: AddrTypeWitnessPubkeyHash,
 	})
-	childOutAddr, err := btcutil.DecodeAddress(
+	childOutAddr, err := btcaddr.DecodeAddress(
 		childOut.Address, harnessNetParams,
 	)
 	require.NoError(ht, err)

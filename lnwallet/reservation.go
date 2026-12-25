@@ -8,10 +8,12 @@ import (
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr/musig2"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/keychain"
@@ -248,7 +250,7 @@ type ChannelReservation struct {
 	ourContribution   *ChannelContribution
 	theirContribution *ChannelContribution
 
-	partialState *channeldb.OpenChannel
+	partialState *chanstate.OpenChannel
 	nodeAddr     net.Addr
 
 	// The ID of this reservation, used to uniquely track the reservation
@@ -447,6 +449,14 @@ func NewChannelReservation(capacity, localFundingAmt btcutil.Amount,
 			return nil, errors.New("missing absolute expiration " +
 				"for script enforced lease commitment type")
 		}
+		// Script-enforced lease expiries are block heights; reject
+		// timestamp-range locktimes so channel reservations match
+		// UtxoSweeper's height-only maturity gate and int32 deadline
+		// arithmetic.
+		if thawHeight >= txscript.LockTimeThreshold {
+			return nil, fmt.Errorf("lease expiry %d is not a "+
+				"block height", thawHeight)
+		}
 		chanType |= channeldb.LeaseExpirationBit
 	} else if thawHeight > 0 {
 		chanType |= channeldb.FrozenBit
@@ -494,7 +504,7 @@ func NewChannelReservation(capacity, localFundingAmt btcutil.Amount,
 			FundingAmount: theirBalance.ToSatoshis(),
 			ChannelConfig: &channeldb.ChannelConfig{},
 		},
-		partialState: &channeldb.OpenChannel{
+		partialState: &chanstate.OpenChannel{
 			ChanType:     chanType,
 			ChainHash:    *chainHash,
 			IsPending:    true,
@@ -646,6 +656,67 @@ func (r *ChannelReservation) validateReserveBounds() bool {
 	return minChanReserve >= maxDustLimit
 }
 
+// validateInitialBalances fails a channel that could never be used: one where
+// neither side's initial commitment output clears the reserve that side is
+// required to maintain. In that case neither party can add an HTLC without
+// dipping below its reserve, so the channel is dead on arrival.
+//
+// Two checks are made, and both are needed:
+//
+// 1. The BOLT#02 requirement, which the receiver of open_channel MUST apply:
+// both to_local and to_remote are less than or equal to
+// channel_reserve_satoshis, the single value the initiator named in
+// open_channel. That value is the reserve the initiator requires of us.
+//
+// 2. A usability check, comparing each output against the reserve its own
+// side must maintain: to_local against the reserve the initiator named for
+// us, and to_remote against the reserve we named for them in accept_channel.
+// That is what decides whether either side can actually spend, since the two
+// reserves are independent and may differ in either direction.
+//
+// Neither check implies the other. When our accept_channel reserve is the
+// lower of the two, check 1 can reject a channel the initiator could still
+// use, and the spec requires that; when our reserve is the higher, check 1
+// accepts a channel where neither side can spend, which check 2 catches. The
+// second check is therefore a local policy that is in places stricter than
+// the letter of the spec, and it is deliberately additive rather than a
+// reinterpretation of the first.
+//
+// This function should be called with the lock held.
+func (r *ChannelReservation) validateInitialBalances() error {
+	commitment := r.partialState.LocalCommitment
+	ourInitialBalance := commitment.LocalBalance.ToSatoshis()
+	theirInitialBalance := commitment.RemoteBalance.ToSatoshis()
+
+	// The reserve in our contribution is the one the initiator set in
+	// open_channel: the reserve the initiator requires OF US, which is the
+	// single value BOLT#02 compares both initial outputs against. The one
+	// in their contribution is the reserve WE named for them in
+	// accept_channel.
+	reserveInitiatorRequiresOfUs := r.ourContribution.ChanReserve
+	reserveWeRequireOfThem := r.theirContribution.ChanReserve
+
+	// Check 1: the spec's own comparison, both outputs against the
+	// initiator's reserve of us. This is a MUST, so it stays even though
+	// it can turn away a channel the initiator could still use.
+	failsSpecMUST := ourInitialBalance <= reserveInitiatorRequiresOfUs &&
+		theirInitialBalance <= reserveInitiatorRequiresOfUs
+
+	// Check 2: each output against the reserve its own side must maintain,
+	// which is exactly the condition under which neither side can spend.
+	failsUsability := ourInitialBalance <= reserveInitiatorRequiresOfUs &&
+		theirInitialBalance <= reserveWeRequireOfThem
+
+	if failsSpecMUST || failsUsability {
+		return ErrBalancesBelowReserve(
+			ourInitialBalance, theirInitialBalance,
+			reserveInitiatorRequiresOfUs, reserveWeRequireOfThem,
+		)
+	}
+
+	return nil
+}
+
 // OurContribution returns the wallet's fully populated contribution to the
 // pending payment channel. See 'ChannelContribution' for further details
 // regarding the contents of a contribution.
@@ -777,11 +848,11 @@ func (r *ChannelReservation) OurSignatures() ([]*input.Script,
 // confirmations. Once the method unblocks, a LightningChannel instance is
 // returned, marking the channel available for updates.
 func (r *ChannelReservation) CompleteReservation(fundingInputScripts []*input.Script,
-	commitmentSig input.Signature) (*channeldb.OpenChannel, error) {
+	commitmentSig input.Signature) (*chanstate.OpenChannel, error) {
 
 	// TODO(roasbeef): add flag for watch or not?
 	errChan := make(chan error, 1)
-	completeChan := make(chan *channeldb.OpenChannel, 1)
+	completeChan := make(chan *chanstate.OpenChannel, 1)
 
 	r.wallet.msgChan <- &addCounterPartySigsMsg{
 		pendingFundingID:         r.reservationID,
@@ -805,11 +876,11 @@ func (r *ChannelReservation) CompleteReservation(fundingInputScripts []*input.Sc
 // will be populated.
 func (r *ChannelReservation) CompleteReservationSingle(
 	fundingPoint *wire.OutPoint, commitSig input.Signature,
-	auxFundingDesc fn.Option[AuxFundingDesc]) (*channeldb.OpenChannel,
+	auxFundingDesc fn.Option[AuxFundingDesc]) (*chanstate.OpenChannel,
 	error) {
 
 	errChan := make(chan error, 1)
-	completeChan := make(chan *channeldb.OpenChannel, 1)
+	completeChan := make(chan *chanstate.OpenChannel, 1)
 
 	r.wallet.msgChan <- &addSingleFunderSigsMsg{
 		pendingFundingID:   r.reservationID,
@@ -903,7 +974,7 @@ func (r *ChannelReservation) Cancel() error {
 }
 
 // ChanState the current open channel state.
-func (r *ChannelReservation) ChanState() *channeldb.OpenChannel {
+func (r *ChannelReservation) ChanState() *chanstate.OpenChannel {
 	r.RLock()
 	defer r.RUnlock()
 
@@ -1007,6 +1078,13 @@ func VerifyConstraints(bounds *channeldb.ChannelStateBounds,
 		)
 	}
 
+	// The advertised HTLC maximum cannot exceed the channel capacity. A
+	// minimum above that capacity would make every channel update invalid.
+	capacityMsat := lnwire.NewMSatFromSatoshis(channelCapacity)
+	if bounds.MinHTLC > capacityMsat {
+		return ErrMinHtlcTooLarge(bounds.MinHTLC, capacityMsat)
+	}
+
 	// Fail if maxHtlcs is above the maximum allowed number of 483.  This
 	// number is specified in BOLT-02.
 	if bounds.MaxAcceptedHtlcs > uint16(input.MaxHTLCNumber/2) {
@@ -1030,6 +1108,12 @@ func VerifyConstraints(bounds *channeldb.ChannelStateBounds,
 		return ErrMaxValueInFlightTooSmall(
 			bounds.MaxPendingAmount, minNumHtlc*bounds.MinHTLC,
 		)
+	}
+
+	// A zero maximum cannot produce a valid channel update. Check it before
+	// the multiplier below so a zero remote minimum does not mask it.
+	if bounds.MaxPendingAmount == 0 {
+		return ErrMaxValueInFlightTooSmall(0, 1)
 	}
 
 	return nil

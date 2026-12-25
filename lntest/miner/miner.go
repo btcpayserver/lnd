@@ -7,12 +7,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcjson"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/integration/rpctest"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/lntest/wait"
 	"github.com/stretchr/testify/require"
@@ -589,19 +590,35 @@ func (h *HarnessMiner) AssertOutpointInMempool(op wire.OutPoint) *wire.MsgTx {
 // GetNumTxsFromMempool polls until finding the desired number of transactions
 // in the miner's mempool and returns the full transactions to the caller.
 func (h *HarnessMiner) GetNumTxsFromMempool(n int) []*wire.MsgTx {
-	txids := h.AssertNumTxsInMempool(n)
-
 	var txes []*wire.MsgTx
-	for _, txid := range txids {
-		tx := h.GetRawTransaction(txid)
-		txes = append(txes, tx.MsgTx())
-	}
+
+	err := wait.NoError(func() error {
+		txids := h.AssertNumTxsInMempool(n)
+
+		txes = nil
+		for _, txid := range txids {
+			// The mempool can change between listing its txids
+			// and fetching a transaction. For example, sweep
+			// tests may RBF-replace a tx while we iterate over
+			// the snapshot. Retry with a fresh snapshot when
+			// that happens.
+			tx, err := h.backend.GetRawTransaction(&txid)
+			if err != nil {
+				return err
+			}
+
+			txes = append(txes, tx.MsgTx())
+		}
+
+		return nil
+	}, wait.MinerMempoolTimeout)
+	require.NoError(h, err, "get txs from mempool")
 
 	return txes
 }
 
 // NewMinerAddress creates a new address for the miner and asserts.
-func (h *HarnessMiner) NewMinerAddress() btcutil.Address {
+func (h *HarnessMiner) NewMinerAddress() address.Address {
 	addr, err := h.backend.NewAddress()
 	require.NoError(h, err, "failed to create new miner address")
 	return addr

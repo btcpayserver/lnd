@@ -9,9 +9,9 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/channeldb"
@@ -1251,9 +1251,12 @@ func (u *UtxoNursery) waitForPreschoolConf(kid *kidOutput,
 	}
 }
 
-// RemoveChannel channel erases all entries from the channel bucket for the
-// provided channel point.
+// RemoveChannel erases all entries from the channel bucket for the provided
+// channel point.
 func (u *UtxoNursery) RemoveChannel(op *wire.OutPoint) error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
 	return u.cfg.Store.RemoveChannel(op)
 }
 

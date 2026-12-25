@@ -7,11 +7,12 @@ import (
 	"reflect"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/address/v2/bech32"
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/btcutil/bech32"
-	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/stretchr/testify/require"
 )
@@ -316,9 +317,8 @@ func TestParseFieldDataLength(t *testing.T) {
 	}
 }
 
-// TestParse32Bytes checks that the payment hash is properly parsed.
-// If the data does not have a length of 52 bytes, we skip over parsing the
-// field and do not return an error.
+// TestParse32Bytes checks that the payment hash is properly parsed, and that
+// data without a length of 52 groups is rejected.
 func TestParse32Bytes(t *testing.T) {
 	t.Parallel()
 
@@ -330,14 +330,12 @@ func TestParse32Bytes(t *testing.T) {
 		result *[32]byte
 	}{
 		{
-			data:   []byte{},
-			valid:  true,
-			result: nil, // skip unknown length, not 52 bytes
+			data:  []byte{},
+			valid: false, // not 52 groups
 		},
 		{
-			data:   []byte{0x0, 0x0, 0x0, 0x0, 0x0, 0x0},
-			valid:  true,
-			result: nil, // skip unknown length, not 52 bytes
+			data:  []byte{0x0, 0x0, 0x0, 0x0, 0x0, 0x0},
+			valid: false, // not 52 groups
 		},
 		{
 			data:   testPaymentHashData,
@@ -345,9 +343,8 @@ func TestParse32Bytes(t *testing.T) {
 			result: &testPaymentHash,
 		},
 		{
-			data:   append(testPaymentHashData, 0x0),
-			valid:  true,
-			result: nil, // skip unknown length, not 52 bytes
+			data:  append(testPaymentHashData, 0x0),
+			valid: false, // not 52 groups
 		},
 	}
 
@@ -370,6 +367,8 @@ func TestParse32Bytes(t *testing.T) {
 func TestParseDescription(t *testing.T) {
 	t.Parallel()
 
+	const invalidUTF8Message = "description is not valid UTF-8"
+
 	testNonUTF8StrData, _ := bech32.ConvertBits(
 		[]byte(testNonUTF8Str), 8, 5, true,
 	)
@@ -381,12 +380,12 @@ func TestParseDescription(t *testing.T) {
 		data        []byte
 		valid       bool
 		result      *string
-		expectedErr error
+		expectedErr string
 	}{
 		{
 			data:        testNonUTF8StrData,
 			valid:       false,
-			expectedErr: ErrInvalidUTF8Description,
+			expectedErr: invalidUTF8Message,
 			result:      nil,
 		},
 		{
@@ -406,25 +405,42 @@ func TestParseDescription(t *testing.T) {
 		},
 	}
 
+	for _, tc := range invoiceDescriptionTextCases() {
+		data, err := bech32.ConvertBits([]byte(tc.text), 8, 5, true)
+		require.NoError(t, err)
+
+		// Received descriptions only need to be valid UTF-8.
+		text := tc.text
+		valid := utf8.ValidString(tc.text)
+		testCase := struct {
+			data        []byte
+			valid       bool
+			result      *string
+			expectedErr string
+		}{data: data, valid: valid, result: &text}
+		if !valid {
+			testCase.expectedErr = invalidUTF8Message
+			testCase.result = nil
+		}
+
+		tests = append(tests, testCase)
+	}
+
 	for i, test := range tests {
-		description, err := parseDescription(test.data)
-		if (err == nil) != test.valid {
-			t.Errorf("description decoding test %d failed: %v", i, err)
-			return
+		description, err := parseDescription(
+			test.data, lnwire.ValidateBoltText,
+		)
+		if test.valid {
+			require.NoError(t, err, "case %d", i)
+		} else {
+			require.ErrorContains(t, err, test.expectedErr)
 		}
-		require.ErrorIs(t, err, test.expectedErr)
-		if test.valid && !reflect.DeepEqual(description, test.result) {
-			t.Fatalf("test %d failed decoding description: "+
-				"expected \"%s\", got \"%s\"",
-				i, *test.result, *description)
-			return
-		}
+		require.Equal(t, test.result, description, "case %d", i)
 	}
 }
 
-// TestParseDestination checks that the destination is properly parsed.
-// If the data does not have a length of 53 bytes, we skip over parsing the
-// field and do not return an error.
+// TestParseDestination checks that the destination is properly parsed, and
+// that data without a length of 53 groups is rejected.
 func TestParseDestination(t *testing.T) {
 	t.Parallel()
 
@@ -436,14 +452,12 @@ func TestParseDestination(t *testing.T) {
 		result *btcec.PublicKey
 	}{
 		{
-			data:   []byte{},
-			valid:  true,
-			result: nil, // skip unknown length, not 53 bytes
+			data:  []byte{},
+			valid: false, // not 53 groups
 		},
 		{
-			data:   []byte{0x0, 0x0, 0x0, 0x0, 0x0, 0x0},
-			valid:  true,
-			result: nil, // skip unknown length, not 53 bytes
+			data:  []byte{0x0, 0x0, 0x0, 0x0, 0x0, 0x0},
+			valid: false, // not 53 groups
 		},
 		{
 			data:   testPubKeyData,
@@ -451,9 +465,8 @@ func TestParseDestination(t *testing.T) {
 			result: testPubKey,
 		},
 		{
-			data:   append(testPubKeyData, 0x0),
-			valid:  true,
-			result: nil, // skip unknown length, not 53 bytes
+			data:  append(testPubKeyData, 0x0),
+			valid: false, // not 53 groups
 		},
 	}
 
@@ -627,7 +640,7 @@ func TestParseFallbackAddr(t *testing.T) {
 		data   []byte
 		net    *chaincfg.Params
 		valid  bool
-		result btcutil.Address
+		result address.Address
 	}{
 		{
 			data:  []byte{},
@@ -808,6 +821,14 @@ func TestParseTaggedFields(t *testing.T) {
 		&distinctPaymentHashes, fieldTypeP, secondPaymentHash,
 	))
 
+	var distinctPaymentAddrs bytes.Buffer
+	require.NoError(t, writeBytes32(
+		&distinctPaymentAddrs, fieldTypeS, testPaymentHash,
+	))
+	require.NoError(t, writeBytes32(
+		&distinctPaymentAddrs, fieldTypeS, secondPaymentHash,
+	))
+
 	tests := []struct {
 		name    string
 		data    []byte
@@ -837,7 +858,7 @@ func TestParseTaggedFields(t *testing.T) {
 		{
 			name:    "malformed then valid payment hash",
 			data:    malformedThenValid.Bytes(),
-			wantErr: ErrDuplicatePaymentHash,
+			wantErr: ErrInvalidFixedFieldLength,
 		},
 		{
 			name:    "identical payment hashes",
@@ -848,6 +869,11 @@ func TestParseTaggedFields(t *testing.T) {
 			name:    "distinct payment hashes",
 			data:    distinctPaymentHashes.Bytes(),
 			wantErr: ErrDuplicatePaymentHash,
+		},
+		{
+			name:    "distinct payment addresses",
+			data:    distinctPaymentAddrs.Bytes(),
+			wantErr: ErrDuplicatePaymentAddr,
 		},
 		{
 			name:    "only type specified",
@@ -876,14 +902,13 @@ func TestParseTaggedFields(t *testing.T) {
 		},
 	}
 	for _, tc := range tests {
-		tc := tc // pin
 		t.Run(tc.name, func(t *testing.T) {
 			var invoice Invoice
-			gotErr := parseTaggedFields(&invoice, tc.data, netParams)
-			if tc.wantErr != gotErr {
-				t.Fatalf("Unexpected error. want=%v got=%v",
-					tc.wantErr, gotErr)
-			}
+			gotErr := parseTaggedFields(
+				&invoice, tc.data, netParams,
+				lnwire.ValidateBoltText,
+			)
+			require.ErrorIs(t, gotErr, tc.wantErr)
 		})
 	}
 }

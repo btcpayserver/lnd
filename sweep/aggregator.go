@@ -3,8 +3,8 @@ package sweep
 import (
 	"sort"
 
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/lntypes"
@@ -57,12 +57,21 @@ type clusterGroup map[int32][]SweeperInput
 
 // ClusterInputs creates a list of input sets from pending inputs.
 // 1. filter out inputs whose budget cannot cover min relay fee.
-// 2. filter a list of exclusive inputs.
+// 2. filter a list of inputs that must be swept separately.
 // 3. group the inputs into clusters based on their deadline height.
 // 4. sort the inputs in each cluster by their budget.
 // 5. optionally split a cluster if it exceeds the max input limit.
 // 6. create input sets from each of the clusters.
-// 7. create input sets for each of the exclusive inputs.
+// 7. create an input set for each input that must be swept separately.
+//
+// Inputs stay strictly partitioned by exact policy deadline rather than being
+// batched across deadlines: BudgetInputSet validates a uniform deadline per
+// set, NewLinearFeeFunction prices sets with confTarget <= 1 immediately at
+// maxFeeRate (which would overcharge later-deadline claims if mixed into an
+// urgent batch), and StartingFeeRate persists on surviving inputs across failed
+// or replaced attempts. This intentionally trades off potential multi-block
+// thin-wallet lockup when all confirmed wallet UTXOs are already committed to
+// unconfirmed sweeps.
 func (b *BudgetAggregator) ClusterInputs(inputs InputsMap) []InputSet {
 	// Filter out inputs that have a budget below min relay fee.
 	filteredInputs := b.filterInputs(inputs)
@@ -70,11 +79,13 @@ func (b *BudgetAggregator) ClusterInputs(inputs InputsMap) []InputSet {
 	// Create clusters to group inputs based on their deadline height.
 	clusters := make(clusterGroup, len(filteredInputs))
 
-	// exclusiveInputs is a set of inputs that are not to be included in
-	// any cluster. These inputs can only be swept independently as there's
-	// no guarantee which input will be confirmed first, which means
-	// grouping exclusive inputs may jeopardize non-exclusive inputs.
-	exclusiveInputs := make(map[wire.OutPoint]clusterGroup)
+	// separateInputs is a set of inputs that are not to be included in any
+	// cluster. An input is swept separately either because it belongs to an
+	// exclusive group, or because its own policy disables input batching.
+	// Exclusive inputs can only be swept independently as there's no
+	// guarantee which input will be confirmed first, which means grouping
+	// exclusive inputs may jeopardize non-exclusive inputs.
+	separateInputs := make(map[wire.OutPoint]clusterGroup)
 
 	// Iterate all the inputs and group them based on their specified
 	// deadline heights.
@@ -83,10 +94,13 @@ func (b *BudgetAggregator) ClusterInputs(inputs InputsMap) []InputSet {
 		// height if it's not set.
 		height := input.DeadlineHeight
 
-		// Put exclusive inputs in their own set.
-		if input.params.ExclusiveGroup != nil {
-			log.Tracef("Input %v is exclusive", input.OutPoint())
-			exclusiveInputs[input.OutPoint()] = clusterGroup{
+		// Put exclusive and non-batchable inputs in their own sets.
+		if input.params.ExclusiveGroup != nil ||
+			input.params.NoInputBatch {
+
+			log.Tracef("Input %v is swept separately",
+				input.OutPoint())
+			separateInputs[input.OutPoint()] = clusterGroup{
 				height: []SweeperInput{*input},
 			}
 
@@ -121,15 +135,71 @@ func (b *BudgetAggregator) ClusterInputs(inputs InputsMap) []InputSet {
 		}
 	}
 
-	// Create input sets from the exclusive inputs.
-	for _, cluster := range exclusiveInputs {
+	// Create input sets from inputs that must be swept separately.
+	for _, cluster := range separateInputs {
 		for height, input := range cluster {
 			sets := b.createInputSets(input, height)
 			inputSets = append(inputSets, sets...)
 		}
 	}
 
+	// Order healthy sets ahead of isolated outgoing Stage 1 timeouts so
+	// disputed timeout claims cannot starve healthy sweeps of scarce
+	// wallet UTXOs. Within each tier, order by nearest deadline, immediate
+	// flag, and descending budget.
+	sort.SliceStable(inputSets, func(i, j int) bool {
+		leftIsolated := isIsolatedOutgoingTimeout(inputSets[i])
+		rightIsolated := isIsolatedOutgoingTimeout(inputSets[j])
+		if leftIsolated != rightIsolated {
+			return !leftIsolated
+		}
+
+		leftDeadline := inputSets[i].DeadlineHeight()
+		rightDeadline := inputSets[j].DeadlineHeight()
+		if leftDeadline != rightDeadline {
+			return leftDeadline < rightDeadline
+		}
+
+		leftImmediate := inputSets[i].Immediate()
+		rightImmediate := inputSets[j].Immediate()
+		if leftImmediate != rightImmediate {
+			return leftImmediate
+		}
+
+		return inputSets[i].Budget() > inputSets[j].Budget()
+	})
+
 	return inputSets
+}
+
+// isOutgoingTimeout reports whether inp uses a Stage 1 outgoing HTLC timeout
+// witness type whose spend competes directly with the counterparty preimage.
+func isOutgoingTimeout(inp input.Input) bool {
+	wt, ok := inp.WitnessType().(input.StandardWitnessType)
+	if !ok {
+		return false
+	}
+
+	switch wt {
+	case input.HtlcOfferedTimeoutSecondLevelInputConfirmed,
+		input.TaprootHtlcLocalOfferedTimeout,
+		input.HtlcOfferedRemoteTimeout,
+		input.TaprootHtlcOfferedRemoteTimeout,
+		input.TaprootHtlcOfferedRemoteTimeoutFinal:
+
+		return true
+	default:
+		return false
+	}
+}
+
+// isIsolatedOutgoingTimeout reports whether set is a singleton non-batchable
+// Stage 1 outgoing HTLC timeout isolated after a foreign mempool conflict.
+func isIsolatedOutgoingTimeout(set InputSet) bool {
+	bs, ok := set.(*BudgetInputSet)
+
+	return ok && len(bs.inputs) == 1 && bs.inputs[0].params.NoInputBatch &&
+		isOutgoingTimeout(bs.inputs[0].Input)
 }
 
 // createInputSet takes a set of inputs which share the same deadline height
@@ -232,12 +302,46 @@ func (b *BudgetAggregator) filterInputs(inputs InputsMap) InputsMap {
 		// https://github.com/lightning/bolts/blob/master/03-transactions.md#appendix-a-expected-weights
 		wu := lntypes.VByte(input.InputSize).ToWU() + witnessSize
 
+		// If an aux sweeper is set, it may contribute an extra budget
+		// to any input set this input becomes part of. The input's own
+		// budget may be tiny (e.g. for custom channel outputs whose
+		// value is mostly carried off-chain), so without accounting
+		// for the extra budget here we'd filter such inputs out
+		// permanently, even though their input set could comfortably
+		// pay its fees.
+		//
+		// The AuxSweeper interface requires the contribution to be
+		// non-negative and additive across inputs, so a singleton
+		// call returns this input's share and per-input credits sum
+		// to the set-level total used at set construction. On a
+		// lookup error we fall back to zero extra budget rather than
+		// dropping the input, so a transient aux failure doesn't
+		// recreate the silently-stranded mode this guard is meant to
+		// avoid.
+		extraBudget, err := fn.MapOptionZ(
+			b.auxSweeper,
+			func(aux AuxSweeper) fn.Result[btcutil.Amount] {
+				return aux.ExtraBudgetForInputs(
+					[]input.Input{pi.Input},
+				)
+			},
+		).Unpack()
+		if err != nil {
+			log.Errorf("Unable to fetch extra budget for "+
+				"input=%v, falling back to own budget: %v",
+				op, err)
+
+			extraBudget = 0
+		}
+
+		budget := pi.params.Budget + extraBudget
+
 		// Skip inputs that has too little budget.
 		minFee := minFeeRate.FeeForWeight(wu)
-		if pi.params.Budget < minFee {
+		if budget < minFee {
 			log.Warnf("Skipped input=%v: has budget=%v, but the "+
 				"min fee requires %v (feerate=%v), size=%v", op,
-				pi.params.Budget, minFee,
+				budget, minFee,
 				minFeeRate.FeePerVByte(), wu.ToVB())
 
 			continue
@@ -248,10 +352,10 @@ func (b *BudgetAggregator) filterInputs(inputs InputsMap) InputsMap {
 			chainfee.SatPerKWeight(0),
 		)
 		startingFee := startingFeeRate.FeeForWeight(wu)
-		if pi.params.Budget < startingFee {
+		if budget < startingFee {
 			log.Errorf("Skipped input=%v: has budget=%v, but the "+
 				"starting fee requires %v (feerate=%v), "+
-				"size=%v", op, pi.params.Budget, startingFee,
+				"size=%v", op, budget, startingFee,
 				startingFeeRate.FeePerVByte(), wu.ToVB())
 
 			continue

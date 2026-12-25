@@ -9,12 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/kvdb/etcd"
@@ -220,6 +221,30 @@ func (h *HarnessTest) Context() context.Context {
 	return h.runCtx
 }
 
+// NativeSQLEnabled returns true when the nodes run on a SQL database backend
+// with native SQL tables.
+func (h *HarnessTest) NativeSQLEnabled() bool {
+	if !h.manager.nativeSQL {
+		return false
+	}
+
+	return h.manager.dbBackend == node.BackendSqlite ||
+		h.manager.dbBackend == node.BackendPostgres
+}
+
+// SetNativeSQLWallet configures whether nodes launched by the harness enable
+// opt-in native SQL wallet storage on SQLite or PostgreSQL backends.
+func (h *HarnessTest) SetNativeSQLWallet(enabled bool) {
+	h.manager.nativeSQLWallet = enabled
+}
+
+// SetPostgresTxIsolation configures the transaction isolation level that
+// nodes launched by the harness use on the postgres backend. An empty value
+// keeps lnd's default.
+func (h *HarnessTest) SetPostgresTxIsolation(level string) {
+	h.manager.postgresTxIsolation = level
+}
+
 // setupWatchOnlyNode initializes a node with the watch-only accounts of an
 // associated remote signing instance.
 func (h *HarnessTest) setupWatchOnlyNode(name string,
@@ -243,7 +268,7 @@ func (h *HarnessTest) setupWatchOnlyNode(name string,
 		name)
 
 	// Create a new watch-only node with remote signer configuration.
-	return h.NewNodeRemoteSigner(
+	return h.NewNodeWatchOnly(
 		name, remoteSignerArgs, password,
 		&lnrpc.WatchOnly{
 			MasterKeyBirthdayTimestamp: 0,
@@ -535,7 +560,7 @@ func (h *HarnessTest) NewNodeWithCoins(name string,
 		totalAmount = fundAmount * numOutputs
 	)
 
-	for i := 0; i < numOutputs; i++ {
+	for range numOutputs {
 		h.createAndSendOutput(
 			node, fundAmount,
 			lnrpc.AddressType_WITNESS_PUBKEY_HASH,
@@ -768,15 +793,35 @@ func (h *HarnessTest) NewNodeWithSeedEtcd(name string, etcdCfg *etcd.Config,
 	return h.newNodeWithSeed(name, extraArgs, req, statelessInit)
 }
 
-// NewNodeRemoteSigner creates a new remote signer node and asserts its
+// NewNodeWatchOnly creates a new watch-only node and asserts its
 // creation.
-func (h *HarnessTest) NewNodeRemoteSigner(name string, extraArgs []string,
+func (h *HarnessTest) NewNodeWatchOnly(name string, extraArgs []string,
 	password []byte, watchOnly *lnrpc.WatchOnly) *node.HarnessNode {
 
-	hn, err := h.manager.newNode(h.T, name, extraArgs, password, true)
+	hn := h.CreateNewNode(name, extraArgs, password, true)
+
+	h.StartWatchOnly(hn, name, password, watchOnly)
+
+	return hn
+}
+
+// CreateNewNode creates a new node and asserts its creation. The function will
+// only create the node and will not start it.
+func (h *HarnessTest) CreateNewNode(name string, extraArgs []string,
+	password []byte, noAuth bool) *node.HarnessNode {
+
+	hn, err := h.manager.newNode(h.T, name, extraArgs, password, noAuth)
 	require.NoErrorf(h, err, "unable to create new node for %s", name)
 
-	err = hn.StartWithNoAuth(h.runCtx)
+	return hn
+}
+
+// StartWatchOnly starts the passed node in watch-only mode. The function will
+// assert that the node is started and that the initialization is successful.
+func (h *HarnessTest) StartWatchOnly(hn *node.HarnessNode, name string,
+	password []byte, watchOnly *lnrpc.WatchOnly) {
+
+	err := hn.StartWithNoAuth(h.runCtx)
 	require.NoError(h, err, "failed to start node %s", name)
 
 	// With the seed created, construct the init request to the node,
@@ -790,8 +835,6 @@ func (h *HarnessTest) NewNodeRemoteSigner(name string, extraArgs []string,
 	// will also initialize the macaroon-authenticated LightningClient.
 	_, err = h.manager.initWalletAndNode(hn, initReq)
 	require.NoErrorf(h, err, "failed to init node %s", name)
-
-	return hn
 }
 
 // KillNode kills the node and waits for the node process to stop.
@@ -971,6 +1014,13 @@ type OpenChannelParams struct {
 	// activates the default configured fee rate.
 	UseFeeRate bool
 
+	// RemoteChanReserveSat is the channel reserve, in satoshis, that the
+	// initiator requires the remote peer to maintain. It is the value that
+	// rides in open_channel as channel_reserve_satoshis, and so the value
+	// BOLT-02 compares both initial commitment outputs against. Zero leaves
+	// the node's own default in place.
+	RemoteChanReserveSat uint64
+
 	// FundMax is a boolean indicating whether the channel should be funded
 	// with the maximum possible amount from the wallet.
 	FundMax bool
@@ -1022,28 +1072,29 @@ func (h *HarnessTest) prepareOpenChannel(srcNode, destNode *node.HarnessNode,
 
 	// Prepare the request.
 	return &lnrpc.OpenChannelRequest{
-		NodePubkey:         destNode.PubKey[:],
-		LocalFundingAmount: int64(p.Amt),
-		PushSat:            int64(p.PushAmt),
-		Private:            p.Private,
-		TargetConf:         confTarget,
-		MinConfs:           minConfs,
-		SpendUnconfirmed:   p.SpendUnconfirmed,
-		MinHtlcMsat:        int64(p.MinHtlc),
-		RemoteMaxHtlcs:     uint32(p.RemoteMaxHtlcs),
-		FundingShim:        p.FundingShim,
-		SatPerVbyte:        uint64(p.SatPerVByte),
-		CommitmentType:     p.CommitmentType,
-		ZeroConf:           p.ZeroConf,
-		ScidAlias:          p.ScidAlias,
-		BaseFee:            p.BaseFee,
-		FeeRate:            p.FeeRate,
-		UseBaseFee:         p.UseBaseFee,
-		UseFeeRate:         p.UseFeeRate,
-		FundMax:            p.FundMax,
-		Memo:               p.Memo,
-		Outpoints:          p.Outpoints,
-		CloseAddress:       p.CloseAddress,
+		NodePubkey:           destNode.PubKey[:],
+		LocalFundingAmount:   int64(p.Amt),
+		PushSat:              int64(p.PushAmt),
+		Private:              p.Private,
+		TargetConf:           confTarget,
+		MinConfs:             minConfs,
+		SpendUnconfirmed:     p.SpendUnconfirmed,
+		MinHtlcMsat:          int64(p.MinHtlc),
+		RemoteMaxHtlcs:       uint32(p.RemoteMaxHtlcs),
+		FundingShim:          p.FundingShim,
+		SatPerVbyte:          uint64(p.SatPerVByte),
+		RemoteChanReserveSat: p.RemoteChanReserveSat,
+		CommitmentType:       p.CommitmentType,
+		ZeroConf:             p.ZeroConf,
+		ScidAlias:            p.ScidAlias,
+		BaseFee:              p.BaseFee,
+		FeeRate:              p.FeeRate,
+		UseBaseFee:           p.UseBaseFee,
+		UseFeeRate:           p.UseFeeRate,
+		FundMax:              p.FundMax,
+		Memo:                 p.Memo,
+		Outpoints:            p.Outpoints,
+		CloseAddress:         p.CloseAddress,
 	}
 }
 
@@ -1560,7 +1611,7 @@ func (h *HarnessTest) FundNumCoins(hn *node.HarnessNode, num int) {
 	const fundAmount = 1 * btcutil.SatoshiPerBitcoin
 
 	// Send out the outputs from the miner.
-	for i := 0; i < num; i++ {
+	for range num {
 		h.createAndSendOutput(
 			hn, fundAmount, lnrpc.AddressType_WITNESS_PUBKEY_HASH,
 		)
@@ -1736,7 +1787,7 @@ func (h *HarnessTest) OpenChannelPsbt(srcNode, destNode *node.HarnessNode,
 
 	// Make sure the channel funding address has the correct type for the
 	// given commitment type.
-	fundingAddr, err := btcutil.DecodeAddress(
+	fundingAddr, err := address.DecodeAddress(
 		upd.PsbtFund.FundingAddress, miner.HarnessNetParams,
 	)
 	require.NoError(h, err)
@@ -1745,11 +1796,11 @@ func (h *HarnessTest) OpenChannelPsbt(srcNode, destNode *node.HarnessNode,
 	case lnrpc.CommitmentType_SIMPLE_TAPROOT,
 		lnrpc.CommitmentType_SIMPLE_TAPROOT_FINAL:
 
-		require.IsType(h, &btcutil.AddressTaproot{}, fundingAddr)
+		require.IsType(h, &address.AddressTaproot{}, fundingAddr)
 
 	default:
 		require.IsType(
-			h, &btcutil.AddressWitnessScriptHash{}, fundingAddr,
+			h, &address.AddressWitnessScriptHash{}, fundingAddr,
 		)
 	}
 
@@ -1773,8 +1824,9 @@ func (h *HarnessTest) CleanupForceClose(hn *node.HarnessNode) {
 	// of blocks to mine. This may end up mining more blocks than needed.
 	h.MineEmptyBlocks(node.DefaultCSV - 1)
 
-	// Assert there is one pending sweep.
-	h.AssertNumPendingSweeps(hn, 1)
+	// Assert there is at least one pending sweep. Anchor channels can also
+	// have an uneconomical anchor sweep request.
+	h.AssertAtLeastNumPendingSweeps(hn, 1)
 
 	// The node should now sweep the funds, clean up by mining the sweeping
 	// tx.

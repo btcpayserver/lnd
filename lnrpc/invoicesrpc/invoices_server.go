@@ -72,6 +72,26 @@ var (
 			Entity: "invoices",
 			Action: "write",
 		}},
+		"/invoicesrpc.Invoices/CreateOffer": {{
+			Entity: "invoices",
+			Action: "write",
+		}},
+		"/invoicesrpc.Invoices/DecodeOffer": {{
+			Entity: "invoices",
+			Action: "read",
+		}},
+		"/invoicesrpc.Invoices/ListOffers": {{
+			Entity: "invoices",
+			Action: "read",
+		}},
+		"/invoicesrpc.Invoices/DisableOffer": {{
+			Entity: "invoices",
+			Action: "write",
+		}},
+		"/invoicesrpc.Invoices/EnableOffer": {{
+			Entity: "invoices",
+			Action: "write",
+		}},
 	}
 
 	// DefaultInvoicesMacFilename is the default name of the invoices
@@ -255,11 +275,25 @@ func (s *Server) SubscribeSingleInvoice(req *SubscribeSingleInvoiceRequest,
 
 	log.Debugf("Created new single invoice(pay_hash=%v) subscription", hash)
 
+	// The first update gives a new subscriber its current state, even if
+	// the invoice is already pending settlement when the stream opens.
+	var sentUpdate bool
 	for {
 		select {
 		case newInvoice := <-invoiceClient.Updates:
-			rpcInvoice, err := CreateRPCInvoice(
+			// Legacy clients already following the invoice can
+			// wait for the terminal outcome. A pending event
+			// would add an ACCEPTED update to their stream.
+			legacyPending := !s.cfg.UseStatusPendingSettle &&
+				newInvoice.State ==
+					invoices.ContractPendingSettle
+			if sentUpdate && legacyPending {
+				continue
+			}
+
+			rpcInvoice, err := CreateRPCInvoiceWithStatus(
 				newInvoice, s.cfg.ChainParams,
+				s.cfg.UseStatusPendingSettle,
 			)
 			if err != nil {
 				return err
@@ -267,15 +301,14 @@ func (s *Server) SubscribeSingleInvoice(req *SubscribeSingleInvoiceRequest,
 
 			// Give the aux data parser a chance to format the
 			// custom data in the invoice HTLCs.
-			err = s.cfg.ParseAuxData(rpcInvoice)
-			if err != nil {
-				return fmt.Errorf("error parsing custom data: "+
-					"%w", err)
-			}
+			rpcInvoice = ParseAuxDataOrKeepRaw(
+				s.cfg.ParseAuxData, rpcInvoice,
+			)
 
 			if err := updateStream.Send(rpcInvoice); err != nil {
 				return err
 			}
+			sentUpdate = true
 
 			// If we have reached a terminal state, close the
 			// stream with no error.
@@ -398,7 +431,10 @@ func (s *Server) AddHoldInvoice(ctx context.Context,
 func (s *Server) LookupInvoiceV2(ctx context.Context,
 	req *LookupInvoiceMsg) (*lnrpc.Invoice, error) {
 
-	var invoiceRef invoices.InvoiceRef
+	var (
+		invoiceRef invoices.InvoiceRef
+		knownHash  lntypes.Hash
+	)
 
 	// First, we'll attempt to parse out the invoice ref from the proto
 	// oneof.  If none of the three currently supported types was
@@ -414,6 +450,7 @@ func (s *Server) LookupInvoiceV2(ctx context.Context,
 		}
 
 		invoiceRef = invoices.InvoiceRefByHash(payHash)
+		knownHash = payHash
 
 	case req.GetPaymentAddr() != nil &&
 		req.LookupModifier == LookupModifier_HTLC_SET_BLANK:
@@ -460,17 +497,22 @@ func (s *Server) LookupInvoiceV2(ctx context.Context,
 		return nil, err
 	}
 
-	rpcInvoice, err := CreateRPCInvoice(&invoice, s.cfg.ChainParams)
+	rpcInvoice, err := CreateRPCInvoiceWithStatus(
+		&invoice, s.cfg.ChainParams, s.cfg.UseStatusPendingSettle,
+	)
 	if err != nil {
 		return nil, err
 	}
 
+	// A stored payment request that no longer decodes leaves the
+	// payment hash empty. Fill it from the request when it is known.
+	if len(rpcInvoice.RHash) == 0 && knownHash != (lntypes.Hash{}) {
+		rpcInvoice.RHash = knownHash[:]
+	}
+
 	// Give the aux data parser a chance to format the custom data in the
 	// invoice HTLCs.
-	err = s.cfg.ParseAuxData(rpcInvoice)
-	if err != nil {
-		return nil, fmt.Errorf("error parsing custom data: %w", err)
-	}
+	rpcInvoice = ParseAuxDataOrKeepRaw(s.cfg.ParseAuxData, rpcInvoice)
 
 	return rpcInvoice, nil
 }
@@ -482,7 +524,9 @@ func (s *Server) LookupInvoiceV2(ctx context.Context,
 func (s *Server) HtlcModifier(
 	modifierServer Invoices_HtlcModifierServer) error {
 
-	modifier := newHtlcModifier(s.cfg.ChainParams, modifierServer)
+	modifier := newHtlcModifier(
+		s.cfg.ChainParams, s.cfg.UseStatusPendingSettle, modifierServer,
+	)
 	reset, modifierQuit, err := s.cfg.HtlcModifier.RegisterInterceptor(
 		modifier.onIntercept,
 	)

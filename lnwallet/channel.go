@@ -8,23 +8,26 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr/musig2"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/btcutil/txsort"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/btcutil/v2/txsort"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/mempool"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btclog/v2"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/input"
@@ -45,6 +48,23 @@ var (
 	// ErrNoWindow is returned when revocation window is exhausted.
 	ErrNoWindow = fmt.Errorf("unable to sign new commitment, the current" +
 		" revocation window is exhausted")
+
+	// ErrUnknownHtlcSigHashType is returned when a commitment_signed
+	// states an HTLC sighash type we do not know.
+	ErrUnknownHtlcSigHashType = errors.New("commitment_signed states " +
+		"an unknown htlc sighash type")
+
+	// ErrHtlcSigHashTypeNotNegotiated is returned when a commitment_signed
+	// states SigHashDefault for the second-level HTLC transactions of a
+	// channel that did not negotiate it.
+	ErrHtlcSigHashTypeNotNegotiated = errors.New("commitment_signed " +
+		"states an htlc sighash type that was not negotiated")
+
+	// ErrHtlcSigHashTypeReverted is returned when a commitment_signed
+	// goes back to the legacy HTLC sighash type after our latest
+	// commitment used SigHashDefault.
+	ErrHtlcSigHashTypeReverted = errors.New("commitment_signed reverts " +
+		"the htlc sighash type")
 
 	// ErrMaxWeightCost is returned when the cost/weight (see segwit)
 	// exceeds the widely used maximum allowed policy weight limit. In this
@@ -321,7 +341,7 @@ func locateOutputIndex(p *paymentDescriptor, tx *wire.MsgTx,
 // the current state to disk, and also to locate the paymentDescriptor
 // corresponding to HTLC outputs in the commitment transaction.
 func (c *commitment) populateHtlcIndexes(chanType channeldb.ChannelType,
-	cltvs []uint32) error {
+	cltvs []uint32, sigHashDefault bool) error {
 
 	// First, we'll set up some state to allow us to locate the output
 	// index of the all the HTLCs within the commitment transaction. We
@@ -337,6 +357,7 @@ func (c *commitment) populateHtlcIndexes(chanType channeldb.ChannelType,
 		isDust := HtlcIsDust(
 			chanType, incoming, c.whoseCommit, c.feePerKw,
 			htlc.Amount.ToSatoshis(), c.dustLimit,
+			sigHashDefault,
 		)
 
 		var err error
@@ -489,6 +510,195 @@ func (c *commitment) toDiskCommit(
 	return commit
 }
 
+// IsChanSigHashDefault returns whether SigHashDefault for second-level HTLC
+// transactions is negotiated for this channel. This is the answer for future
+// state only: it follows the aux signer's live feature negotiation (see
+// RefreshHtlcSigHashType). A decision about a commitment that already exists
+// must read the sighash recorded for that commitment instead, see
+// commitSigHashType. The mode of the commitment that is being signed or
+// verified is not this value either, see nextSigHashDefault and
+// receivedSigHashDefault.
+func (lc *LightningChannel) IsChanSigHashDefault() bool {
+	return lc.nextHtlcSigHashType() == txscript.SigHashDefault
+}
+
+// nextHtlcSigHashType returns the HTLC sighash type the live feature
+// negotiation asks for.
+func (lc *LightningChannel) nextHtlcSigHashType() txscript.SigHashType {
+	return txscript.SigHashType(lc.htlcSigHashType.Load())
+}
+
+// RefreshHtlcSigHashType re-resolves the HTLC sighash type used for future
+// commitments from the aux signer's live feature negotiation. The negotiated
+// features of a channel are only known to the aux signer once the peer has
+// (re)established the channel, which happens after the channel state machine
+// is created, so the link calls this right after that point and before any
+// new commitment is created. Commitments that already exist are unaffected:
+// they keep the sighash recorded in their own custom blob.
+func (lc *LightningChannel) RefreshHtlcSigHashType() {
+	lc.RLock()
+	defer lc.RUnlock()
+
+	sigHashType := ResolveHtlcSigHashType(
+		lc.channelState.ChanType, lc.auxSigner, HtlcSigHashReq{
+			ChanID: fn.Some(lnwire.NewChanIDFromOutPoint(
+				lc.channelState.FundingOutpoint,
+			)),
+			CommitBlob: lc.channelState.LocalCommitment.CustomBlob,
+		},
+	)
+
+	old := txscript.SigHashType(
+		lc.htlcSigHashType.Swap(uint32(sigHashType)),
+	)
+	if old != sigHashType {
+		lc.log.Infof("HTLC sighash type for new commitments changed "+
+			"from %v to %v", old, sigHashType)
+	}
+}
+
+// commitSigHashType returns the HTLC sighash type of a commitment that
+// already exists, as recorded in that commitment's custom blob. Unlike
+// nextHtlcSigHashType this never consults live feature negotiation, so the
+// answer for a given commitment stays the same for as long as it exists.
+func (lc *LightningChannel) commitSigHashType(
+	commitBlob fn.Option[tlv.Blob]) txscript.SigHashType {
+
+	return ResolveHtlcSigHashType(
+		lc.channelState.ChanType, lc.auxSigner, HtlcSigHashReq{
+			CommitBlob: commitBlob,
+		},
+	)
+}
+
+// commitSigHashDefault returns true if the given existing commitment was
+// built with SigHashDefault second-level HTLC transactions.
+func (lc *LightningChannel) commitSigHashDefault(
+	commitBlob fn.Option[tlv.Blob]) bool {
+
+	return lc.commitSigHashType(commitBlob) == txscript.SigHashDefault
+}
+
+// nextSigHashDefault returns whether the next commitment on the given chain
+// is expected to use SigHashDefault for its second-level HTLC transactions.
+// That is the case once the feature is negotiated, and it stays the case for
+// a chain whose latest commitment already uses it: a chain never goes back
+// to the legacy sighash.
+//
+// For the remote chain this is the decision we make and state on the
+// commitment_signed we send. For the local chain it is only what we expect:
+// the remote party decides and states it on the commitment_signed, see
+// receivedSigHashDefault.
+//
+// NOTE: The channel lock must be held.
+func (lc *LightningChannel) nextSigHashDefault(
+	whoseCommitChain lntypes.ChannelParty) bool {
+
+	if lc.IsChanSigHashDefault() {
+		return true
+	}
+
+	commitChain := lc.commitChains.Local
+	if whoseCommitChain.IsRemote() {
+		commitChain = lc.commitChains.Remote
+	}
+
+	return lc.commitSigHashDefault(commitChain.tip().customBlob)
+}
+
+// htlcSigHashTypeOf maps the sighash mode of a commitment to the sighash type
+// its second-level HTLC transactions are signed with.
+func (lc *LightningChannel) htlcSigHashTypeOf(
+	sigHashDefault bool) txscript.SigHashType {
+
+	if sigHashDefault {
+		return txscript.SigHashDefault
+	}
+
+	return HtlcSigHashType(lc.channelState.ChanType)
+}
+
+// statesHtlcSigHashType returns whether the commitment_signed messages of
+// this channel state the HTLC sighash type of the commitment they sign. Only
+// a custom channel driven by an aux signer can ever use anything but the
+// standard sighash flags of its channel type, so the messages of every other
+// channel are left exactly as they are.
+func (lc *LightningChannel) statesHtlcSigHashType() bool {
+	return lc.channelState.ChanType.HasTapscriptRoot() &&
+		lc.auxSigner.IsSome()
+}
+
+// receivedSigHashDefault works out the sighash mode of a commitment the
+// remote party signed for us from the custom records of its commitment_signed
+// and returns it along with the records that are left for the aux signer.
+//
+// The signer of a commitment decides its mode and may have done so in an
+// earlier connection, under a different feature negotiation: a
+// commitment_signed that is retransmitted after both peers upgraded was
+// signed before the feature existed. So the mode is read off the message and
+// never guessed from the live negotiation. A message without the record uses
+// the standard sighash flags of the channel type, which is what every
+// message signed before the feature existed looks like.
+//
+// Two things are refused. A commitment that uses SigHashDefault while the
+// feature is not negotiated and our latest commitment does not use it
+// either, as we never agreed to it. And a commitment that goes back to the
+// legacy sighash after our latest commitment used SigHashDefault.
+//
+// NOTE: The channel lock must be held.
+func (lc *LightningChannel) receivedSigHashDefault(
+	auxSigBlob tlv.Blob) (bool, tlv.Blob, error) {
+
+	// The messages of any other channel carry no such record, and their
+	// custom records are not ours to look at.
+	if !lc.statesHtlcSigHashType() {
+		return lc.IsChanSigHashDefault(), auxSigBlob, nil
+	}
+
+	records, err := lnwire.ParseCustomRecords(auxSigBlob)
+	if err != nil {
+		return false, nil, fmt.Errorf("unable to parse commit sig "+
+			"custom records: %w", err)
+	}
+
+	var sigHashDefault bool
+	recordType := uint64(commitSigHtlcSigHashType.TypeVal())
+	if val, ok := records[recordType]; ok {
+		defaultType := []byte{byte(txscript.SigHashDefault)}
+		if !bytes.Equal(val, defaultType) {
+			return false, nil, fmt.Errorf("%w: %x",
+				ErrUnknownHtlcSigHashType, val)
+		}
+		sigHashDefault = true
+
+		// The record is ours, the aux signer only gets its own.
+		delete(records, recordType)
+		auxSigBlob = nil
+		if len(records) > 0 {
+			auxSigBlob, err = records.Serialize()
+			if err != nil {
+				return false, nil, fmt.Errorf("unable to "+
+					"serialize aux sig blob: %w", err)
+			}
+		}
+	}
+
+	tipSigHashDefault := lc.commitSigHashDefault(
+		lc.commitChains.Local.tip().customBlob,
+	)
+	switch {
+	case sigHashDefault && !tipSigHashDefault &&
+		!lc.IsChanSigHashDefault():
+
+		return false, nil, ErrHtlcSigHashTypeNotNegotiated
+
+	case !sigHashDefault && tipSigHashDefault:
+		return false, nil, ErrHtlcSigHashTypeReverted
+	}
+
+	return sigHashDefault, auxSigBlob, nil
+}
+
 // diskHtlcToPayDesc converts an HTLC previously written to disk within a
 // commitment state to the form required to manipulate in memory within the
 // commitment struct and updateLog. This function is used when we need to
@@ -496,8 +706,8 @@ func (c *commitment) toDiskCommit(
 // restart a channel session.
 func (lc *LightningChannel) diskHtlcToPayDesc(feeRate chainfee.SatPerKWeight,
 	htlc *channeldb.HTLC, commitKeys lntypes.Dual[*CommitmentKeyRing],
-	whoseCommit lntypes.ChannelParty,
-	auxLeaf input.AuxTapLeaf) (paymentDescriptor, error) {
+	whoseCommit lntypes.ChannelParty, auxLeaf input.AuxTapLeaf,
+	sigHashDefault bool) (paymentDescriptor, error) {
 
 	// The proper pkScripts for this paymentDescriptor must be
 	// generated so we can easily locate them within the commitment
@@ -517,6 +727,7 @@ func (lc *LightningChannel) diskHtlcToPayDesc(feeRate chainfee.SatPerKWeight,
 	isDustLocal := HtlcIsDust(
 		chanType, htlc.Incoming, lntypes.Local, feeRate,
 		htlc.Amt.ToSatoshis(), lc.channelState.LocalChanCfg.DustLimit,
+		sigHashDefault,
 	)
 	localCommitKeys := commitKeys.GetForParty(lntypes.Local)
 	if !isDustLocal && localCommitKeys != nil {
@@ -534,6 +745,7 @@ func (lc *LightningChannel) diskHtlcToPayDesc(feeRate chainfee.SatPerKWeight,
 	isDustRemote := HtlcIsDust(
 		chanType, htlc.Incoming, lntypes.Remote, feeRate,
 		htlc.Amt.ToSatoshis(), lc.channelState.RemoteChanCfg.DustLimit,
+		sigHashDefault,
 	)
 	remoteCommitKeys := commitKeys.GetForParty(lntypes.Remote)
 	if !isDustRemote && remoteCommitKeys != nil {
@@ -597,9 +809,8 @@ func (lc *LightningChannel) diskHtlcToPayDesc(feeRate chainfee.SatPerKWeight,
 // for each side.
 func (lc *LightningChannel) extractPayDescs(feeRate chainfee.SatPerKWeight,
 	htlcs []channeldb.HTLC, commitKeys lntypes.Dual[*CommitmentKeyRing],
-	whoseCommit lntypes.ChannelParty,
-	auxLeaves fn.Option[CommitAuxLeaves]) ([]paymentDescriptor,
-	[]paymentDescriptor, error) {
+	whoseCommit lntypes.ChannelParty, auxLeaves fn.Option[CommitAuxLeaves],
+	sigHashDefault bool) ([]paymentDescriptor, []paymentDescriptor, error) {
 
 	var (
 		incomingHtlcs []paymentDescriptor
@@ -614,8 +825,6 @@ func (lc *LightningChannel) extractPayDescs(feeRate chainfee.SatPerKWeight,
 		// persist state w.r.t to if forwarded or not, or can
 		// inadvertently trigger replays
 
-		htlc := htlc
-
 		auxLeaf := fn.FlatMapOption(
 			func(l CommitAuxLeaves) input.AuxTapLeaf {
 				leaves := l.OutgoingHtlcLeaves
@@ -629,6 +838,7 @@ func (lc *LightningChannel) extractPayDescs(feeRate chainfee.SatPerKWeight,
 
 		payDesc, err := lc.diskHtlcToPayDesc(
 			feeRate, &htlc, commitKeys, whoseCommit, auxLeaf,
+			sigHashDefault,
 		)
 		if err != nil {
 			return incomingHtlcs, outgoingHtlcs, err
@@ -691,10 +901,13 @@ func (lc *LightningChannel) diskCommitToMemCommit(
 
 	// With the key rings re-created, we'll now convert all the on-disk
 	// HTLC"s into paymentDescriptor's so we can re-insert them into our
-	// update log.
+	// update log. This commitment already exists, so its HTLCs are
+	// classified with the sighash recorded for it, not with the one new
+	// commitments would use.
 	incomingHtlcs, outgoingHtlcs, err := lc.extractPayDescs(
 		chainfee.SatPerKWeight(diskCommit.FeePerKw),
 		diskCommit.Htlcs, commitKeys, whoseCommit, auxResult.AuxLeaves,
+		lc.commitSigHashDefault(diskCommit.CustomBlob),
 	)
 	if err != nil {
 		return nil, err
@@ -786,6 +999,18 @@ type LightningChannel struct {
 	// custom channel variants.
 	auxSigner fn.Option[AuxSigner]
 
+	// htlcSigHashType is the sighash type (a txscript.SigHashType) the
+	// second-level HTLC transactions of future commitments are signed
+	// with. It is resolved from the aux signer's live feature negotiation
+	// at construction and again whenever that negotiation may have
+	// changed, see RefreshHtlcSigHashType. It feeds the decision for the
+	// commitments we sign and the estimates for future ones, see
+	// nextSigHashDefault. A commitment we verify uses what its
+	// commitment_signed states, see receivedSigHashDefault. Commitments
+	// that already exist carry their own answer in their custom blob, see
+	// commitSigHashType.
+	htlcSigHashType atomic.Uint32
+
 	// auxResolver is an optional component that can be used to modify the
 	// way contracts are resolved.
 	auxResolver fn.Option[AuxContractResolver]
@@ -806,7 +1031,7 @@ type LightningChannel struct {
 	// state, which we are able to broadcast safely.
 	commitChains lntypes.Dual[*commitmentChain]
 
-	channelState *channeldb.OpenChannel
+	channelState *chanstate.OpenChannel
 
 	commitBuilder *CommitmentBuilder
 
@@ -964,7 +1189,7 @@ func defaultChannelOpts() *channelOpts {
 // automatically persist pertinent state to the database in an efficient
 // manner.
 func NewLightningChannel(signer input.Signer,
-	state *channeldb.OpenChannel,
+	state *chanstate.OpenChannel,
 	sigPool *SigPool, chanOpts ...ChannelOpt) (*LightningChannel, error) {
 
 	opts := defaultChannelOpts()
@@ -1002,6 +1227,22 @@ func NewLightningChannel(signer input.Signer,
 		Remote: newCommitmentChain(),
 	}
 
+	// Resolve the HTLC sighash type for the commitments this instance
+	// will create. The aux signer may not know the channel's negotiated
+	// features yet at this point, in which case it answers from the latest
+	// local commitment. The link refreshes the value once the channel is
+	// re-established, see RefreshHtlcSigHashType.
+	htlcSigHashType := ResolveHtlcSigHashType(
+		state.ChanType, opts.auxSigner, HtlcSigHashReq{
+			ChanID: fn.Some(
+				lnwire.NewChanIDFromOutPoint(
+					state.FundingOutpoint,
+				),
+			),
+			CommitBlob: state.LocalCommitment.CustomBlob,
+		},
+	)
+
 	lc := &LightningChannel{
 		Signer:        signer,
 		leafStore:     opts.leafStore,
@@ -1020,6 +1261,7 @@ func NewLightningChannel(signer input.Signer,
 		log:                  walletLog.WithPrefix(logPrefix),
 		opts:                 opts,
 	}
+	lc.htlcSigHashType.Store(uint32(htlcSigHashType))
 
 	switch {
 	// At this point, we may already have nonces that were passed in, so
@@ -1129,8 +1371,8 @@ func (lc *LightningChannel) ResetState() {
 func (lc *LightningChannel) logUpdateToPayDesc(logUpdate *channeldb.LogUpdate,
 	remoteUpdateLog *updateLog, commitHeight uint64,
 	feeRate chainfee.SatPerKWeight, remoteCommitKeys *CommitmentKeyRing,
-	remoteDustLimit btcutil.Amount,
-	auxLeaves fn.Option[CommitAuxLeaves]) (*paymentDescriptor, error) {
+	remoteDustLimit btcutil.Amount, auxLeaves fn.Option[CommitAuxLeaves],
+	sigHashDefault bool) (*paymentDescriptor, error) {
 
 	// Depending on the type of update message we'll map that to a distinct
 	// paymentDescriptor instance.
@@ -1171,6 +1413,7 @@ func (lc *LightningChannel) logUpdateToPayDesc(logUpdate *channeldb.LogUpdate,
 		isDustRemote := HtlcIsDust(
 			lc.channelState.ChanType, false, lntypes.Remote,
 			feeRate, wireMsg.Amount.ToSatoshis(), remoteDustLimit,
+			sigHashDefault,
 		)
 		if !isDustRemote {
 			auxLeaf := fn.FlatMapOption(
@@ -1789,7 +2032,6 @@ func (lc *LightningChannel) restorePendingRemoteUpdates(
 		len(unsignedAckedUpdates))
 
 	for _, logUpdate := range unsignedAckedUpdates {
-		logUpdate := logUpdate
 
 		payDesc, err := lc.remoteLogUpdateToPayDesc(
 			&logUpdate, lc.updateLogs.Local, localCommitmentHeight,
@@ -1869,7 +2111,6 @@ func (lc *LightningChannel) restorePeerLocalUpdates(updates []channeldb.LogUpdat
 		len(updates))
 
 	for _, logUpdate := range updates {
-		logUpdate := logUpdate
 
 		payDesc, err := lc.localLogUpdateToPayDesc(
 			&logUpdate, lc.updateLogs.Remote,
@@ -1920,17 +2161,20 @@ func (lc *LightningChannel) restorePendingLocalUpdates(
 		return fmt.Errorf("unable to fetch aux leaves: %w", err)
 	}
 
+	// The pending commitment already exists, so its HTLCs are classified
+	// with the sighash recorded for it.
+	sigHashDefault := lc.commitSigHashDefault(pendingCommit.CustomBlob)
+
 	// If we did have a dangling commit, then we'll examine which updates
 	// we included in that state and re-insert them into our update log.
 	for _, logUpdate := range pendingRemoteCommitDiff.LogUpdates {
-		logUpdate := logUpdate
 
 		payDesc, err := lc.logUpdateToPayDesc(
 			&logUpdate, lc.updateLogs.Remote, pendingHeight,
 			chainfee.SatPerKWeight(pendingCommit.FeePerKw),
 			pendingRemoteKeys,
 			lc.channelState.RemoteChanCfg.DustLimit,
-			auxResult.AuxLeaves,
+			auxResult.AuxLeaves, sigHashDefault,
 		)
 		if err != nil {
 			return err
@@ -2113,10 +2357,13 @@ type BreachRetribution struct {
 // nil, then the revocation log will be checked to see if it contains the info
 // required to construct the BreachRetribution. If the revocation log is missing
 // the required fields then ErrRevLogDataMissing will be returned.
-func NewBreachRetribution(chanState *channeldb.OpenChannel, stateNum uint64,
+//
+//nolint:funlen
+func NewBreachRetribution(chanState *chanstate.OpenChannel, stateNum uint64,
 	breachHeight uint32, spendTx *wire.MsgTx,
 	leafStore fn.Option[AuxLeafStore],
-	auxResolver fn.Option[AuxContractResolver]) (*BreachRetribution,
+	auxResolver fn.Option[AuxContractResolver],
+	auxSigner fn.Option[AuxSigner]) (*BreachRetribution,
 	error) {
 
 	// Query the on-disk revocation log for the snapshot which was recorded
@@ -2226,7 +2473,7 @@ func NewBreachRetribution(chanState *channeldb.OpenChannel, stateNum uint64,
 		// are confident that no legacy format is in use.
 		br, ourAmt, theirAmt, err = createBreachRetributionLegacy(
 			revokedLogLegacy, chanState, keyRing, commitmentSecret,
-			ourScript, theirScript, leaseExpiry,
+			ourScript, theirScript, leaseExpiry, auxSigner,
 		)
 		if err != nil {
 			return nil, err
@@ -2413,7 +2660,7 @@ func NewBreachRetribution(chanState *channeldb.OpenChannel, stateNum uint64,
 
 // createHtlcRetribution is a helper function to construct an HtlcRetribution
 // based on the passed params.
-func createHtlcRetribution(chanState *channeldb.OpenChannel,
+func createHtlcRetribution(chanState *chanstate.OpenChannel,
 	keyRing *CommitmentKeyRing, commitHash chainhash.Hash,
 	commitmentSecret *btcec.PrivateKey, leaseExpiry uint32,
 	htlc *channeldb.HTLCEntry,
@@ -2540,7 +2787,7 @@ func createHtlcRetribution(chanState *channeldb.OpenChannel,
 // see if these fields are present there. If they are not, then
 // ErrRevLogDataMissing is returned.
 func createBreachRetribution(revokedLog *channeldb.RevocationLog,
-	spendTx *wire.MsgTx, chanState *channeldb.OpenChannel,
+	spendTx *wire.MsgTx, chanState *chanstate.OpenChannel,
 	keyRing *CommitmentKeyRing, commitmentSecret *btcec.PrivateKey,
 	leaseExpiry uint32,
 	auxLeaves fn.Option[CommitAuxLeaves]) (*BreachRetribution, int64, int64,
@@ -2657,10 +2904,11 @@ func createBreachRetribution(revokedLog *channeldb.RevocationLog,
 // BreachRetribution using a ChannelCommitment. Returns the constructed
 // retribution, our amount, their amount, and a possible non-nil error.
 func createBreachRetributionLegacy(revokedLog *channeldb.ChannelCommitment,
-	chanState *channeldb.OpenChannel, keyRing *CommitmentKeyRing,
+	chanState *chanstate.OpenChannel, keyRing *CommitmentKeyRing,
 	commitmentSecret *btcec.PrivateKey,
-	ourScript, theirScript input.ScriptDescriptor,
-	leaseExpiry uint32) (*BreachRetribution, int64, int64, error) {
+	ourScript, theirScript input.ScriptDescriptor, leaseExpiry uint32,
+	auxSigner fn.Option[AuxSigner]) (*BreachRetribution, int64, int64,
+	error) {
 
 	commitHash := revokedLog.CommitTx.TxHash()
 	ourOutpoint := wire.OutPoint{
@@ -2681,6 +2929,17 @@ func createBreachRetributionLegacy(revokedLog *channeldb.ChannelCommitment,
 		}
 	}
 
+	// Resolve the HTLC sighash type once for this retribution and reuse
+	// it for every HTLC below, so all dust decisions are made against the
+	// same resolved value. The answer must be the one recorded for the
+	// revoked state itself: that is the commitment whose outputs we are
+	// about to claim, and it may predate a change of the sighash type.
+	sigHashDefault := ResolveHtlcSigHashType(
+		chanState.ChanType, auxSigner, HtlcSigHashReq{
+			CommitBlob: revokedLog.CustomBlob,
+		},
+	) == txscript.SigHashDefault
+
 	// With the commitment outputs located, we'll now generate all the
 	// retribution structs for each of the HTLC transactions active on the
 	// remote commitment transaction. We densely pack the slice so that
@@ -2693,7 +2952,7 @@ func createBreachRetributionLegacy(revokedLog *channeldb.ChannelCommitment,
 			chanState.ChanType, htlc.Incoming, lntypes.Remote,
 			chainfee.SatPerKWeight(revokedLog.FeePerKw),
 			htlc.Amt.ToSatoshis(),
-			chanState.RemoteChanCfg.DustLimit,
+			chanState.RemoteChanCfg.DustLimit, sigHashDefault,
 		)
 
 		// If the HTLC is dust, then we'll skip it as it doesn't have
@@ -2757,6 +3016,7 @@ func createBreachRetributionLegacy(revokedLog *channeldb.ChannelCommitment,
 func HtlcIsDust(chanType channeldb.ChannelType,
 	incoming bool, whoseCommit lntypes.ChannelParty,
 	feePerKw chainfee.SatPerKWeight, htlcAmt, dustLimit btcutil.Amount,
+	sigHashDefault bool,
 ) bool {
 
 	// First we'll determine the fee required for this HTLC based on if this is
@@ -2768,28 +3028,37 @@ func HtlcIsDust(chanType channeldb.ChannelType,
 	// If this is an incoming HTLC on our commitment transaction, then the
 	// second-level transaction will be a success transaction.
 	case incoming && whoseCommit.IsLocal():
-		htlcFee = HtlcSuccessFee(chanType, feePerKw)
+		htlcFee = HtlcSuccessFee(chanType, feePerKw, sigHashDefault)
 
 	// If this is an incoming HTLC on their commitment transaction, then
 	// we'll be using a second-level timeout transaction as they've added
 	// this HTLC.
 	case incoming && whoseCommit.IsRemote():
-		htlcFee = HtlcTimeoutFee(chanType, feePerKw)
+		htlcFee = HtlcTimeoutFee(chanType, feePerKw, sigHashDefault)
 
 	// If this is an outgoing HTLC on our commitment transaction, then
 	// we'll be using a timeout transaction as we're the sender of the
 	// HTLC.
 	case !incoming && whoseCommit.IsLocal():
-		htlcFee = HtlcTimeoutFee(chanType, feePerKw)
+		htlcFee = HtlcTimeoutFee(chanType, feePerKw, sigHashDefault)
 
 	// If this is an outgoing HTLC on their commitment transaction, then
 	// we'll be using an HTLC success transaction as they're the receiver
 	// of this HTLC.
 	case !incoming && whoseCommit.IsRemote():
-		htlcFee = HtlcSuccessFee(chanType, feePerKw)
+		htlcFee = HtlcSuccessFee(chanType, feePerKw, sigHashDefault)
 	}
 
-	return (htlcAmt - htlcFee) < dustLimit
+	// Under DeterministicHTLCs the pre-signed second-level tx also
+	// carries an AnchorSize CPFP anchor output taken from the HTLC
+	// value, so the on-chain HTLC output value is reduced by both the
+	// fee and the anchor.
+	htlcOutValue := htlcAmt - htlcFee
+	if sigHashDefault {
+		htlcOutValue -= AnchorSize
+	}
+
+	return htlcOutValue < dustLimit
 }
 
 // HtlcView represents the "active" HTLCs at a particular point within the
@@ -2888,10 +3157,14 @@ func (lc *LightningChannel) fetchHTLCView(theirLogIndex,
 // both local and remote commitment transactions in order to sign or verify new
 // commitment updates. A fully populated commitment is returned which reflects
 // the proper balances for both sides at this point in the commitment chain.
+// The sigHashDefault flag is the sighash mode of the commitment being built:
+// the one we decided on for a commitment we sign, the one the remote party
+// stated for a commitment we verify.
 func (lc *LightningChannel) fetchCommitmentView(
 	whoseCommitChain lntypes.ChannelParty,
 	ourLogIndex, ourHtlcIndex, theirLogIndex, theirHtlcIndex uint64,
-	keyRing *CommitmentKeyRing) (*commitment, error) {
+	keyRing *CommitmentKeyRing,
+	sigHashDefault bool) (*commitment, error) {
 
 	commitChain := lc.commitChains.Local
 	dustLimit := lc.channelState.LocalChanCfg.DustLimit
@@ -2910,7 +3183,7 @@ func (lc *LightningChannel) fetchCommitmentView(
 	htlcView := lc.fetchHTLCView(theirLogIndex, ourLogIndex)
 	ourBalance, theirBalance, _, filteredHTLCView, err := lc.computeView(
 		htlcView, whoseCommitChain, true,
-		fn.None[chainfee.SatPerKWeight](),
+		fn.None[chainfee.SatPerKWeight](), sigHashDefault,
 	)
 	if err != nil {
 		return nil, err
@@ -2924,7 +3197,7 @@ func (lc *LightningChannel) fetchCommitmentView(
 	commitTx, err := lc.commitBuilder.createUnsignedCommitmentTx(
 		ourBalance, theirBalance, whoseCommitChain, feePerKw,
 		nextHeight, htlcView, filteredHTLCView, keyRing,
-		commitChain.tip(),
+		commitChain.tip(), sigHashDefault,
 	)
 	if err != nil {
 		return nil, err
@@ -2968,7 +3241,7 @@ func (lc *LightningChannel) fetchCommitmentView(
 				s, lc.channelState,
 				commitChain.tip().customBlob, htlcView,
 				whoseCommitChain, ourBalance, theirBalance,
-				*keyRing,
+				*keyRing, sigHashDefault,
 			)
 		},
 	).Unpack()
@@ -3018,7 +3291,9 @@ func (lc *LightningChannel) fetchCommitmentView(
 	// locations of each HTLC in the commitment state. We pass in the sorted
 	// slice of CLTV deltas in order to properly locate HTLCs that otherwise
 	// have the same payment hash and amount.
-	err = c.populateHtlcIndexes(lc.channelState.ChanType, commitTx.cltvs)
+	err = c.populateHtlcIndexes(
+		lc.channelState.ChanType, commitTx.cltvs, sigHashDefault,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -3029,7 +3304,7 @@ func (lc *LightningChannel) fetchCommitmentView(
 // fundingTxIn returns the funding output as a transaction input. The input
 // returned by this function uses a max sequence number, so it isn't able to be
 // used with RBF by default.
-func fundingTxIn(chanState *channeldb.OpenChannel) wire.TxIn {
+func fundingTxIn(chanState *chanstate.OpenChannel) wire.TxIn {
 	return *wire.NewTxIn(&chanState.FundingOutpoint, nil, nil)
 }
 
@@ -3044,8 +3319,9 @@ func fundingTxIn(chanState *channeldb.OpenChannel) wire.TxIn {
 // 2. A Dual of the updates which have not yet been committed in
 // 'whoseCommitChain's commitment chain.
 func (lc *LightningChannel) evaluateHTLCView(view *HtlcView,
-	whoseCommitChain lntypes.ChannelParty, nextHeight uint64) (*HtlcView,
-	lntypes.Dual[[]*paymentDescriptor], lntypes.Dual[int64], error) {
+	whoseCommitChain lntypes.ChannelParty, nextHeight uint64,
+	updateState bool) (*HtlcView, lntypes.Dual[[]*paymentDescriptor],
+	lntypes.Dual[int64], error) {
 
 	// We initialize the view's fee rate to the fee rate of the unfiltered
 	// view. If any fee updates are found when evaluating the view, it will
@@ -3127,6 +3403,7 @@ func (lc *LightningChannel) evaluateHTLCView(view *HtlcView,
 
 					lc.evaluateNoOpHtlc(
 						entry, party, &balanceDeltas,
+						updateState,
 					)
 
 				// If an incoming HTLC is being settled, then
@@ -3285,7 +3562,7 @@ func (lc *LightningChannel) fetchParent(entry *paymentDescriptor,
 // configured reserve. It also uses the balance delta for the party, to account
 // for entry amounts that have been processed already.
 func balanceAboveReserve(party lntypes.ChannelParty, delta int64,
-	channel *channeldb.OpenChannel) bool {
+	channel *chanstate.OpenChannel) bool {
 
 	// We're going to access the channel state, so let's make sure we're
 	// holding the lock.
@@ -3340,7 +3617,8 @@ func balanceAboveReserve(party lntypes.ChannelParty, delta int64,
 // considered effective. This depends on whether the receiver is already above
 // the channel reserve.
 func (lc *LightningChannel) evaluateNoOpHtlc(entry *paymentDescriptor,
-	party lntypes.ChannelParty, balanceDeltas *lntypes.Dual[int64]) {
+	party lntypes.ChannelParty, balanceDeltas *lntypes.Dual[int64],
+	updateState bool) {
 
 	channel := lc.channelState
 	delta := balanceDeltas.GetForParty(party)
@@ -3358,7 +3636,9 @@ func (lc *LightningChannel) evaluateNoOpHtlc(entry *paymentDescriptor,
 		// credit the amount back to the sender. Let's mark this as it
 		// may be needed later when processing the settle entry, where
 		// we won't be able to perform the above check again.
-		entry.noOpSettle = true
+		if updateState {
+			entry.noOpSettle = true
+		}
 	}
 
 	d := int64(entry.Amount)
@@ -3373,10 +3653,15 @@ func (lc *LightningChannel) evaluateNoOpHtlc(entry *paymentDescriptor,
 // generating a new commitment for the remote party. The jobs generated by the
 // signature can be submitted to the sigPool to generate all the signatures
 // asynchronously and in parallel.
+// The sigHashType passed in is the HTLC sighash type the channel uses for new
+// commitments, the same value the commitment view was built with, so the
+// signature sighash always matches the commitment shape the jobs are
+// generated for.
 func genRemoteHtlcSigJobs(keyRing *CommitmentKeyRing,
-	chanState *channeldb.OpenChannel, leaseExpiry uint32,
+	chanState *chanstate.OpenChannel, leaseExpiry uint32,
 	remoteCommitView *commitment,
-	leafStore fn.Option[AuxLeafStore]) ([]SignJob, []AuxSigJob,
+	leafStore fn.Option[AuxLeafStore],
+	sigHashType txscript.SigHashType) ([]SignJob, []AuxSigJob,
 	chan struct{}, error) {
 
 	var (
@@ -3389,7 +3674,6 @@ func genRemoteHtlcSigJobs(keyRing *CommitmentKeyRing,
 	txHash := remoteCommitView.txn.TxHash()
 	dustLimit := remoteChanCfg.DustLimit
 	feePerKw := remoteCommitView.feePerKw
-	sigHashType := HtlcSigHashType(chanType)
 
 	// With the keys generated, we'll make a slice with enough capacity to
 	// hold potentially all the HTLCs. The actual slice may be a bit
@@ -3419,10 +3703,12 @@ func genRemoteHtlcSigJobs(keyRing *CommitmentKeyRing,
 	// For each outgoing and incoming HTLC, if the HTLC isn't considered a
 	// dust output after taking into account second-level HTLC fees, then a
 	// sigJob will be generated and appended to the current batch.
+	sigHashDefault := sigHashType == txscript.SigHashDefault
 	for _, htlc := range remoteCommitView.incomingHTLCs {
 		if HtlcIsDust(
 			chanType, true, lntypes.Remote, feePerKw,
 			htlc.Amount.ToSatoshis(), dustLimit,
+			sigHashDefault,
 		) {
 
 			continue
@@ -3439,7 +3725,7 @@ func genRemoteHtlcSigJobs(keyRing *CommitmentKeyRing,
 		// HTLC timeout transaction for them. The output of the timeout
 		// transaction needs to account for fees, so we'll compute the
 		// required fee and output now.
-		htlcFee := HtlcTimeoutFee(chanType, feePerKw)
+		htlcFee := HtlcTimeoutFee(chanType, feePerKw, sigHashDefault)
 		outputAmt := htlc.Amount.ToSatoshis() - htlcFee
 
 		auxLeaf := fn.FlatMapOption(
@@ -3459,7 +3745,7 @@ func genRemoteHtlcSigJobs(keyRing *CommitmentKeyRing,
 			chanType, isRemoteInitiator, op, outputAmt,
 			htlc.Timeout, uint32(remoteChanCfg.CsvDelay),
 			leaseExpiry, keyRing.RevocationKey, keyRing.ToLocalKey,
-			auxLeaf,
+			auxLeaf, sigHashDefault,
 		)
 		if err != nil {
 			return nil, nil, nil, err
@@ -3506,6 +3792,7 @@ func genRemoteHtlcSigJobs(keyRing *CommitmentKeyRing,
 		if HtlcIsDust(
 			chanType, false, lntypes.Remote, feePerKw,
 			htlc.Amount.ToSatoshis(), dustLimit,
+			sigHashDefault,
 		) {
 
 			continue
@@ -3520,7 +3807,7 @@ func genRemoteHtlcSigJobs(keyRing *CommitmentKeyRing,
 		// HTLC success transaction for them. The output of the timeout
 		// transaction needs to account for fees, so we'll compute the
 		// required fee and output now.
-		htlcFee := HtlcSuccessFee(chanType, feePerKw)
+		htlcFee := HtlcSuccessFee(chanType, feePerKw, sigHashDefault)
 		outputAmt := htlc.Amount.ToSatoshis() - htlcFee
 
 		auxLeaf := fn.FlatMapOption(
@@ -3541,7 +3828,7 @@ func genRemoteHtlcSigJobs(keyRing *CommitmentKeyRing,
 			chanType, isRemoteInitiator, op, outputAmt,
 			uint32(remoteChanCfg.CsvDelay), leaseExpiry,
 			keyRing.RevocationKey, keyRing.ToLocalKey,
-			auxLeaf,
+			auxLeaf, sigHashDefault,
 		)
 		if err != nil {
 			return nil, nil, nil, err
@@ -3592,10 +3879,13 @@ func genRemoteHtlcSigJobs(keyRing *CommitmentKeyRing,
 // for the remote party and the necessary signatures for the remote party to
 // validate this new state. This function is called right before sending the
 // new commitment to the remote party. The commit diff returned contains all
-// information necessary for retransmission.
+// information necessary for retransmission. That includes the sighash mode of
+// the commitment, which is stated on the commitment_signed and so travels
+// with every retransmission of it.
 func (lc *LightningChannel) createCommitDiff(newCommit *commitment,
 	commitSig lnwire.Sig, htlcSigs []lnwire.Sig,
-	auxSigs []fn.Option[tlv.Blob]) (*channeldb.CommitDiff, error) {
+	auxSigs []fn.Option[tlv.Blob],
+	sigHashDefault bool) (*channeldb.CommitDiff, error) {
 
 	var (
 		logUpdates        []channeldb.LogUpdate
@@ -3673,6 +3963,22 @@ func (lc *LightningChannel) createCommitDiff(newCommit *commitment,
 		HtlcSigs:  htlcSigs,
 	}
 
+	// A commitment that uses SigHashDefault says so. The record is left
+	// out for the standard sighash flags of the channel type, so the
+	// message of every other commitment is unchanged.
+	var sigHashRecords lnwire.CustomRecords
+	if sigHashDefault && lc.statesHtlcSigHashType() {
+		recordType := uint64(commitSigHtlcSigHashType.TypeVal())
+		sigHashRecords = lnwire.CustomRecords{
+			recordType: []byte{byte(txscript.SigHashDefault)},
+		}
+	}
+	sigHashBlob, err := sigHashRecords.Serialize()
+	if err != nil {
+		return nil, fmt.Errorf("error encoding htlc sighash "+
+			"record: %w", err)
+	}
+
 	// Encode and check the size of the custom records now.
 	auxCustomRecords, err := fn.MapOptionZ(
 		lc.auxSigner,
@@ -3695,7 +4001,8 @@ func (lc *LightningChannel) createCommitDiff(newCommit *commitment,
 			// records. We also subtract 8 bytes for encoding
 			// overhead of the custom records (just some safety
 			// padding).
-			available := lnwire.MaxMsgBody - buf.Len() - 8
+			available := lnwire.MaxMsgBody - buf.Len() - 8 -
+				len(sigHashBlob)
 
 			blob := blobOption.UnwrapOr(nil)
 			if len(blob) > available {
@@ -3716,6 +4023,13 @@ func (lc *LightningChannel) createCommitDiff(newCommit *commitment,
 	).Unpack()
 	if err != nil {
 		return nil, fmt.Errorf("error packing aux sigs: %w", err)
+	}
+
+	if len(sigHashRecords) > 0 {
+		if auxCustomRecords == nil {
+			auxCustomRecords = make(lnwire.CustomRecords)
+		}
+		maps.Copy(auxCustomRecords, sigHashRecords)
 	}
 
 	commitSigMsg.CustomRecords = auxCustomRecords
@@ -3915,7 +4229,20 @@ func (lc *LightningChannel) applyCommitFee(
 func (lc *LightningChannel) validateCommitmentSanity(theirLogCounter,
 	ourLogCounter uint64, whoseCommitChain lntypes.ChannelParty,
 	buffer BufferType, predictOurAdd, predictTheirAdd *paymentDescriptor,
-) error {
+	sigHashDefault bool) error {
+
+	for _, add := range []*paymentDescriptor{
+		predictOurAdd, predictTheirAdd,
+	} {
+		if add != nil &&
+			add.Timeout >= uint32(txscript.LockTimeThreshold) {
+
+			return fmt.Errorf(
+				"HTLC expiry %d is not a block height",
+				add.Timeout,
+			)
+		}
+	}
 
 	// First fetch the initial balance before applying any updates.
 	commitChain := lc.commitChains.Local
@@ -3942,7 +4269,7 @@ func (lc *LightningChannel) validateCommitmentSanity(theirLogCounter,
 
 	ourBalance, theirBalance, commitWeight, filteredView, err := lc.computeView(
 		view, whoseCommitChain, false,
-		fn.None[chainfee.SatPerKWeight](),
+		fn.None[chainfee.SatPerKWeight](), sigHashDefault,
 	)
 	if err != nil {
 		return err
@@ -4049,13 +4376,25 @@ func (lc *LightningChannel) validateCommitmentSanity(theirLogCounter,
 		// commitment, and the amount in flight.
 		var numInFlight uint16
 		var amtInFlight lnwire.MilliSatoshi
+		maxInFlight := min(
+			constraints.MaxPendingAmount,
+			lnwire.NewMSatFromSatoshis(lc.channelState.Capacity),
+		)
 
 		// Go through all updates, checking that they don't violate the
 		// channel constraints.
 		for _, entry := range updates {
 			if entry.isAdd() {
 				// An HTLC is being added, this will add to the
-				// number and amount in flight.
+				// number and amount in flight. Use an
+				// overflow-checked addition so a crafted set of
+				// HTLCs cannot wrap the accumulator or exceed
+				// the
+				// effective max-in-flight limit.
+				remaining := maxInFlight - amtInFlight
+				if entry.Amount > remaining {
+					return ErrMaxPendingAmount
+				}
 				amtInFlight += entry.Amount
 				numInFlight++
 
@@ -4199,9 +4538,15 @@ func (lc *LightningChannel) SignNextCommitment(
 	// We do not enforce the FeeBuffer here because when we reach this
 	// point all updates will have to get locked-in so we enforce the
 	// minimum requirement.
+	//
+	// The sighash mode of the new commitment is ours to decide, and it is
+	// decided here once for everything that follows: the dust
+	// classification, the commitment blob, the signatures and the record
+	// on the commitment_signed that tells the remote party about it.
+	sigHashDefault := lc.nextSigHashDefault(lntypes.Remote)
 	err = lc.validateCommitmentSanity(
 		remoteACKedIndex, lc.updateLogs.Local.logIndex, lntypes.Remote,
-		NoBuffer, nil, nil,
+		NoBuffer, nil, nil, sigHashDefault,
 	)
 	if err != nil {
 		return nil, err
@@ -4225,7 +4570,7 @@ func (lc *LightningChannel) SignNextCommitment(
 	newCommitView, err := lc.fetchCommitmentView(
 		lntypes.Remote, lc.updateLogs.Local.logIndex,
 		lc.updateLogs.Local.htlcCounter, remoteACKedIndex,
-		remoteHtlcIndex, keyRing,
+		remoteHtlcIndex, keyRing, sigHashDefault,
 	)
 	if err != nil {
 		return nil, err
@@ -4252,7 +4597,7 @@ func (lc *LightningChannel) SignNextCommitment(
 	}
 	sigBatch, auxSigBatch, cancelChan, err := genRemoteHtlcSigJobs(
 		keyRing, lc.channelState, leaseExpiry, newCommitView,
-		lc.leafStore,
+		lc.leafStore, lc.htlcSigHashTypeOf(sigHashDefault),
 	)
 	if err != nil {
 		return nil, err
@@ -4368,7 +4713,7 @@ func (lc *LightningChannel) SignNextCommitment(
 	// party, we'll write this pending state to disk before we exit, so we
 	// can retransmit it if necessary.
 	commitDiff, err := lc.createCommitDiff(
-		newCommitView, sig, htlcSigs, auxSigs,
+		newCommitView, sig, htlcSigs, auxSigs, sigHashDefault,
 	)
 	if err != nil {
 		return nil, err
@@ -4851,10 +5196,14 @@ func (lc *LightningChannel) ProcessChanSyncMsg(ctx context.Context,
 //
 // If the updateState boolean is set true, the add and remove heights of the
 // HTLCs will be set to the next commitment height.
+//
+// The sigHashDefault flag is the sighash mode of the commitment the view is
+// evaluated for, which decides which of its HTLCs are dust.
 func (lc *LightningChannel) computeView(view *HtlcView,
 	whoseCommitChain lntypes.ChannelParty, updateState bool,
-	dryRunFee fn.Option[chainfee.SatPerKWeight]) (lnwire.MilliSatoshi,
-	lnwire.MilliSatoshi, lntypes.WeightUnit, *HtlcView, error) {
+	dryRunFee fn.Option[chainfee.SatPerKWeight],
+	sigHashDefault bool) (lnwire.MilliSatoshi, lnwire.MilliSatoshi,
+	lntypes.WeightUnit, *HtlcView, error) {
 
 	commitChain := lc.commitChains.Local
 	dustLimit := lc.channelState.LocalChanCfg.DustLimit
@@ -4895,7 +5244,7 @@ func (lc *LightningChannel) computeView(view *HtlcView,
 	// updates are found in the logs, the commitment fee rate should be
 	// changed, so we'll also set the feePerKw to this new value.
 	filteredHTLCView, uncommitted, deltas, err := lc.evaluateHTLCView(
-		view, whoseCommitChain, nextHeight,
+		view, whoseCommitChain, nextHeight, updateState,
 	)
 	if err != nil {
 		return 0, 0, 0, nil, err
@@ -4965,6 +5314,7 @@ func (lc *LightningChannel) computeView(view *HtlcView,
 		if HtlcIsDust(
 			lc.channelState.ChanType, false, whoseCommitChain,
 			feePerKw, htlc.Amount.ToSatoshis(), dustLimit,
+			sigHashDefault,
 		) {
 
 			continue
@@ -4976,6 +5326,7 @@ func (lc *LightningChannel) computeView(view *HtlcView,
 		if HtlcIsDust(
 			lc.channelState.ChanType, true, whoseCommitChain,
 			feePerKw, htlc.Amount.ToSatoshis(), dustLimit,
+			sigHashDefault,
 		) {
 
 			continue
@@ -5006,11 +5357,17 @@ func (lc *LightningChannel) recordSettlement(
 // commitment state. The jobs generated are fully populated, and can be sent
 // directly into the pool of workers.
 //
+// The sigHashType passed in is the HTLC sighash type the channel uses for new
+// commitments, the same value the commitment view was built with, so the
+// sighash the signatures are verified against always matches the commitment
+// shape the jobs are generated for.
+//
 //nolint:funlen
-func genHtlcSigValidationJobs(chanState *channeldb.OpenChannel,
+func genHtlcSigValidationJobs(chanState *chanstate.OpenChannel,
 	localCommitmentView *commitment, keyRing *CommitmentKeyRing,
 	htlcSigs []lnwire.Sig, leaseExpiry uint32,
 	leafStore fn.Option[AuxLeafStore], auxSigner fn.Option[AuxSigner],
+	sigHashType txscript.SigHashType,
 	sigBlob fn.Option[tlv.Blob]) ([]VerifyJob, []AuxVerifyJob, error) {
 
 	var (
@@ -5021,7 +5378,7 @@ func genHtlcSigValidationJobs(chanState *channeldb.OpenChannel,
 
 	txHash := localCommitmentView.txn.TxHash()
 	feePerKw := localCommitmentView.feePerKw
-	sigHashType := HtlcSigHashType(chanType)
+	sigHashDefault := sigHashType == txscript.SigHashDefault
 
 	// With the required state generated, we'll create a slice with large
 	// enough capacity to hold verification jobs for all HTLC's in this
@@ -5093,7 +5450,7 @@ func genHtlcSigValidationJobs(chanState *channeldb.OpenChannel,
 					Index: uint32(htlc.localOutputIndex),
 				}
 
-				htlcFee := HtlcSuccessFee(chanType, feePerKw)
+				htlcFee := HtlcSuccessFee(chanType, feePerKw, sigHashDefault)
 				outputAmt := htlc.Amount.ToSatoshis() - htlcFee
 
 				auxLeaf := fn.FlatMapOption(func(
@@ -5109,6 +5466,7 @@ func genHtlcSigValidationJobs(chanState *channeldb.OpenChannel,
 					outputAmt, uint32(localChanCfg.CsvDelay),
 					leaseExpiry, keyRing.RevocationKey,
 					keyRing.ToLocalKey, auxLeaf,
+					sigHashDefault,
 				)
 				if err != nil {
 					return nil, err
@@ -5186,7 +5544,7 @@ func genHtlcSigValidationJobs(chanState *channeldb.OpenChannel,
 					Index: uint32(htlc.localOutputIndex),
 				}
 
-				htlcFee := HtlcTimeoutFee(chanType, feePerKw)
+				htlcFee := HtlcTimeoutFee(chanType, feePerKw, sigHashDefault)
 				outputAmt := htlc.Amount.ToSatoshis() - htlcFee
 
 				auxLeaf := fn.FlatMapOption(func(
@@ -5203,6 +5561,7 @@ func genHtlcSigValidationJobs(chanState *channeldb.OpenChannel,
 					uint32(localChanCfg.CsvDelay),
 					leaseExpiry, keyRing.RevocationKey,
 					keyRing.ToLocalKey, auxLeaf,
+					sigHashDefault,
 				)
 				if err != nil {
 					return nil, err
@@ -5456,9 +5815,20 @@ func (lc *LightningChannel) ReceiveNewCommitment(commitSigs *CommitSigs) error {
 	// point all updates will have to get locked-in (we already received
 	// the UpdateAddHTLC msg from our peer prior to receiving the
 	// commit-sig).
-	err := lc.validateCommitmentSanity(
+	//
+	// The remote party decided the sighash mode of this commitment when
+	// it signed it, so before anything is built or checked we read it off
+	// the message.
+	sigHashDefault, auxSigs, err := lc.receivedSigHashDefault(
+		commitSigs.AuxSigBlob,
+	)
+	if err != nil {
+		return err
+	}
+
+	err = lc.validateCommitmentSanity(
 		lc.updateLogs.Remote.logIndex, localACKedIndex, lntypes.Local,
-		NoBuffer, nil, nil,
+		NoBuffer, nil, nil, sigHashDefault,
 	)
 	if err != nil {
 		return err
@@ -5486,7 +5856,7 @@ func (lc *LightningChannel) ReceiveNewCommitment(commitSigs *CommitSigs) error {
 	localCommitmentView, err := lc.fetchCommitmentView(
 		lntypes.Local, localACKedIndex, localHtlcIndex,
 		lc.updateLogs.Remote.logIndex, lc.updateLogs.Remote.htlcCounter,
-		keyRing,
+		keyRing, sigHashDefault,
 	)
 	if err != nil {
 		return err
@@ -5503,8 +5873,8 @@ func (lc *LightningChannel) ReceiveNewCommitment(commitSigs *CommitSigs) error {
 		lnutils.SpewLogClosure(localCommitmentView.txn))
 
 	var auxSigBlob fn.Option[tlv.Blob]
-	if commitSigs.AuxSigBlob != nil {
-		auxSigBlob = fn.Some(commitSigs.AuxSigBlob)
+	if auxSigs != nil {
+		auxSigBlob = fn.Some(auxSigs)
 	}
 
 	// As an optimization, we'll generate a series of jobs for the worker
@@ -5517,7 +5887,7 @@ func (lc *LightningChannel) ReceiveNewCommitment(commitSigs *CommitSigs) error {
 	verifyJobs, auxVerifyJobs, err := genHtlcSigValidationJobs(
 		lc.channelState, localCommitmentView, keyRing,
 		commitSigs.HtlcSigs, leaseExpiry, lc.leafStore, lc.auxSigner,
-		auxSigBlob,
+		lc.htlcSigHashTypeOf(sigHashDefault), auxSigBlob,
 	)
 	if err != nil {
 		return err
@@ -6261,6 +6631,20 @@ func (lc *LightningChannel) InitNextRevocation(revKey btcec.PublicKey) error {
 	return lc.channelState.InsertNextRevocation(revKey)
 }
 
+// maxHtlcCustomRecords is the authoritative channel-state retention limit.
+// The htlcswitch mirrors it only to preserve its early temporary failure.
+const maxHtlcCustomRecords = 256
+
+// validateHtlcCustomRecords bounds the map entries retained for an HTLC.
+func validateHtlcCustomRecords(htlc *lnwire.UpdateAddHTLC) error {
+	if len(htlc.CustomRecords) <= maxHtlcCustomRecords {
+		return nil
+	}
+
+	return fmt.Errorf("HTLC has too many custom records: %d exceeds %d",
+		len(htlc.CustomRecords), maxHtlcCustomRecords)
+}
+
 // AddHTLC is a wrapper of the `addHTLC` function which always enforces the
 // FeeBuffer on the local balance if being the initiator of the channel. This
 // method should be called when preparing to send an outgoing HTLC.
@@ -6289,6 +6673,10 @@ func (lc *LightningChannel) addHTLC(htlc *lnwire.UpdateAddHTLC,
 
 	lc.Lock()
 	defer lc.Unlock()
+
+	if err := validateHtlcCustomRecords(htlc); err != nil {
+		return 0, err
+	}
 
 	pd := lc.htlcAddDescriptor(htlc, openKey)
 	if err := lc.validateAddHtlc(pd, buffer); err != nil {
@@ -6369,6 +6757,7 @@ func (lc *LightningChannel) GetDustSum(whoseCommit lntypes.ChannelParty,
 
 	chanType := lc.channelState.ChanType
 	feeRate := chainfee.SatPerKWeight(commit.FeePerKw)
+	sigHashDefault := lc.nextSigHashDefault(whoseCommit)
 
 	// Optionally use the dry-run fee-rate.
 	feeRate = dryRunFee.UnwrapOr(feeRate)
@@ -6386,6 +6775,7 @@ func (lc *LightningChannel) GetDustSum(whoseCommit lntypes.ChannelParty,
 		// amount to the dust sum.
 		if HtlcIsDust(
 			chanType, false, whoseCommit, feeRate, amt, dustLimit,
+			sigHashDefault,
 		) {
 
 			dustSum += pd.Amount
@@ -6405,7 +6795,7 @@ func (lc *LightningChannel) GetDustSum(whoseCommit lntypes.ChannelParty,
 		// amount to the dust sum.
 		if HtlcIsDust(
 			chanType, true, whoseCommit, feeRate,
-			amt, dustLimit,
+			amt, dustLimit, sigHashDefault,
 		) {
 
 			dustSum += pd.Amount
@@ -6501,7 +6891,7 @@ func (lc *LightningChannel) validateAddHtlc(pd *paymentDescriptor,
 	// commitment transaction without violation any of the constraints.
 	err := lc.validateCommitmentSanity(
 		remoteACKedIndex, lc.updateLogs.Local.logIndex, lntypes.Remote,
-		buffer, pd, nil,
+		buffer, pd, nil, lc.nextSigHashDefault(lntypes.Remote),
 	)
 	if err != nil {
 		return err
@@ -6515,6 +6905,7 @@ func (lc *LightningChannel) validateAddHtlc(pd *paymentDescriptor,
 	err = lc.validateCommitmentSanity(
 		lc.updateLogs.Remote.logIndex, lc.updateLogs.Local.logIndex,
 		lntypes.Local, buffer, pd, nil,
+		lc.nextSigHashDefault(lntypes.Local),
 	)
 	if err != nil {
 		return err
@@ -6536,6 +6927,9 @@ func (lc *LightningChannel) ReceiveHTLC(htlc *lnwire.UpdateAddHTLC) (uint64,
 		return 0, fmt.Errorf("ID %d on HTLC add does not match "+
 			"expected next ID %d", htlc.ID,
 			lc.updateLogs.Remote.htlcCounter)
+	}
+	if err := validateHtlcCustomRecords(htlc); err != nil {
+		return 0, err
 	}
 
 	customRecords := htlc.CustomRecords.Copy()
@@ -6562,11 +6956,12 @@ func (lc *LightningChannel) ReceiveHTLC(htlc *lnwire.UpdateAddHTLC) (uint64,
 	// commitment sanity.
 	// We do not enforce the FeeBuffer here because one of the reasons it
 	// was introduced is to protect against asynchronous sending of htlcs so
-	// we use it here. The current lightning protocol does not allow to
-	// reject ADDs already sent by the peer.
+	// we use it here. Apart from the admission bounds checked above, the
+	// current Lightning protocol does not allow us to reject ADDs already
+	// sent by the peer.
 	err := lc.validateCommitmentSanity(
 		lc.updateLogs.Remote.logIndex, localACKedIndex, lntypes.Local,
-		NoBuffer, nil, pd,
+		NoBuffer, nil, pd, lc.nextSigHashDefault(lntypes.Local),
 	)
 	if err != nil {
 		return 0, err
@@ -6760,14 +7155,11 @@ func (lc *LightningChannel) FailHTLC(htlcIndex uint64, reason []byte,
 // commitment update. This method is intended to be called in order to cancel
 // in _incoming_ HTLC.
 //
-// The additional sourceRef specifies the location of the Add HTLC within a
-// forwarding package that this HTLC is failing. This value should never be
-// empty.
-//
-// NOTE: It is okay for sourceRef to be nil when unit testing the wallet.
+// The sourceRef, destRef, and closeKey have the same meaning as in FailHTLC.
 func (lc *LightningChannel) MalformedFailHTLC(htlcIndex uint64,
 	failCode lnwire.FailCode, shaOnionBlob [sha256.Size]byte,
-	sourceRef *channeldb.AddRef) error {
+	sourceRef *channeldb.AddRef, destRef *channeldb.SettleFailRef,
+	closeKey *models.CircuitKey) error {
 
 	lc.Lock()
 	defer lc.Unlock()
@@ -6784,15 +7176,17 @@ func (lc *LightningChannel) MalformedFailHTLC(htlcIndex uint64,
 	}
 
 	pd := &paymentDescriptor{
-		ChanID:       lc.ChannelID(),
-		Amount:       htlc.Amount,
-		RHash:        htlc.RHash,
-		ParentIndex:  htlcIndex,
-		LogIndex:     lc.updateLogs.Local.logIndex,
-		EntryType:    MalformedFail,
-		FailCode:     failCode,
-		ShaOnionBlob: shaOnionBlob,
-		SourceRef:    sourceRef,
+		ChanID:           lc.ChannelID(),
+		Amount:           htlc.Amount,
+		RHash:            htlc.RHash,
+		ParentIndex:      htlcIndex,
+		LogIndex:         lc.updateLogs.Local.logIndex,
+		EntryType:        MalformedFail,
+		FailCode:         failCode,
+		ShaOnionBlob:     shaOnionBlob,
+		SourceRef:        sourceRef,
+		DestRef:          destRef,
+		ClosedCircuitKey: closeKey,
 	}
 
 	lc.updateLogs.Local.appendUpdate(pd)
@@ -6853,10 +7247,10 @@ func (lc *LightningChannel) ChannelPoint() wire.OutPoint {
 	return lc.channelState.FundingOutpoint
 }
 
-// ChannelState returns a copy of the internal channeldb.OpenChannel state
+// ChannelState returns a copy of the internal chanstate.OpenChannel state
 // struct. Modifications to the returned struct will not be reflected within
 // the LightningChannel.
-func (lc *LightningChannel) ChannelState() *channeldb.OpenChannel {
+func (lc *LightningChannel) ChannelState() *chanstate.OpenChannel {
 	return lc.channelState.Copy()
 }
 
@@ -7166,11 +7560,12 @@ type UnilateralCloseSummary struct {
 // happen in case we have lost state) it should be set to an empty struct, in
 // which case we will attempt to sweep the non-HTLC output using the passed
 // commitPoint.
-func NewUnilateralCloseSummary(chanState *channeldb.OpenChannel, //nolint:funlen
+func NewUnilateralCloseSummary(chanState *chanstate.OpenChannel,
 	signer input.Signer, commitSpend *chainntnfs.SpendDetail,
 	remoteCommit channeldb.ChannelCommitment, commitPoint *btcec.PublicKey,
 	leafStore fn.Option[AuxLeafStore],
-	auxResolver fn.Option[AuxContractResolver]) (*UnilateralCloseSummary,
+	auxResolver fn.Option[AuxContractResolver],
+	auxSigner fn.Option[AuxSigner]) (*UnilateralCloseSummary,
 	error) {
 
 	// First, we'll generate the commitment point and the revocation point
@@ -7213,7 +7608,7 @@ func NewUnilateralCloseSummary(chanState *channeldb.OpenChannel, //nolint:funlen
 		&chanState.RemoteChanCfg, commitSpend.SpendingTx,
 		commitTxHeight, chanState.ChanType,
 		isRemoteInitiator, leaseExpiry, chanState, auxResult.AuxLeaves,
-		auxResolver,
+		auxResolver, auxSigner, remoteCommit.CustomBlob,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create htlc resolutions: %w",
@@ -7507,9 +7902,10 @@ func newOutgoingHtlcResolution(signer input.Signer,
 	commitTxHeight uint32, htlc *channeldb.HTLC, keyRing *CommitmentKeyRing,
 	feePerKw chainfee.SatPerKWeight, csvDelay, leaseExpiry uint32,
 	whoseCommit lntypes.ChannelParty, isCommitFromInitiator bool,
-	chanType channeldb.ChannelType, chanState *channeldb.OpenChannel,
+	chanType channeldb.ChannelType, chanState *chanstate.OpenChannel,
 	auxLeaves fn.Option[CommitAuxLeaves],
 	auxResolver fn.Option[AuxContractResolver],
+	sigHashType txscript.SigHashType,
 ) (*OutgoingHtlcResolution, error) {
 
 	op := wire.OutPoint{
@@ -7628,7 +8024,8 @@ func newOutgoingHtlcResolution(signer input.Signer,
 	// In order to properly reconstruct the HTLC transaction, we'll need to
 	// re-calculate the fee required at this state, so we can add the
 	// correct output value amount to the transaction.
-	htlcFee := HtlcTimeoutFee(chanType, feePerKw)
+	sigHashDefault := sigHashType == txscript.SigHashDefault
+	htlcFee := HtlcTimeoutFee(chanType, feePerKw, sigHashDefault)
 	secondLevelOutputAmt := htlc.Amt.ToSatoshis() - htlcFee
 
 	// With the fee calculated, re-construct the second level timeout
@@ -7643,6 +8040,7 @@ func newOutgoingHtlcResolution(signer input.Signer,
 		chanType, isCommitFromInitiator, op, secondLevelOutputAmt,
 		htlc.RefundTimeout, csvDelay, leaseExpiry,
 		keyRing.RevocationKey, keyRing.ToLocalKey, secondLevelAuxLeaf,
+		sigHashDefault,
 	)
 	if err != nil {
 		return nil, err
@@ -7674,7 +8072,6 @@ func newOutgoingHtlcResolution(signer input.Signer,
 
 	// With the sign desc created, we can now construct the full witness
 	// for the timeout transaction, and populate it as well.
-	sigHashType := HtlcSigHashType(chanType)
 	var timeoutWitness wire.TxWitness
 	if scriptTree, ok := htlcScriptInfo.(input.TapscriptDescriptor); ok {
 		timeoutSignDesc.SignMethod = input.TaprootScriptSpendSignMethod
@@ -7775,6 +8172,17 @@ func newOutgoingHtlcResolution(signer input.Signer,
 		keyRing.CommitPoint, localChanCfg.DelayBasePoint.PubKey,
 	)
 
+	// The on-chain HTLC output value on the 2nd-level tx is reduced by
+	// AnchorSize under DeterministicHTLCs (CreateHtlcTimeoutTx splits
+	// secondLevelOutputAmt between the HTLC output and the appended
+	// anchor). The sweep SignDesc must reflect that reduced on-chain
+	// value or the sweeper later builds an over-spending tx and gets
+	// rejected by the mempool.
+	sweepOutputAmt := secondLevelOutputAmt
+	if sigHashDefault {
+		sweepOutputAmt -= AnchorSize
+	}
+
 	// In addition to the info in txSignDetails, we also need extra
 	// information to sweep the second level output after confirmation.
 	sweepSignDesc := input.SignDescriptor{
@@ -7783,12 +8191,12 @@ func newOutgoingHtlcResolution(signer input.Signer,
 		WitnessScript: htlcSweepWitnessScript,
 		Output: &wire.TxOut{
 			PkScript: htlcSweepScript.PkScript(),
-			Value:    int64(secondLevelOutputAmt),
+			Value:    int64(sweepOutputAmt),
 		},
 		HashType: sweepSigHash(chanType),
 		PrevOutputFetcher: txscript.NewCannedPrevOutputFetcher(
 			htlcSweepScript.PkScript(),
-			int64(secondLevelOutputAmt),
+			int64(sweepOutputAmt),
 		),
 		SignMethod:   signMethod,
 		ControlBlock: ctrlBlock,
@@ -7881,9 +8289,10 @@ func newIncomingHtlcResolution(signer input.Signer,
 	commitTxHeight uint32, htlc *channeldb.HTLC, keyRing *CommitmentKeyRing,
 	feePerKw chainfee.SatPerKWeight, csvDelay, leaseExpiry uint32,
 	whoseCommit lntypes.ChannelParty, isCommitFromInitiator bool,
-	chanType channeldb.ChannelType, chanState *channeldb.OpenChannel,
+	chanType channeldb.ChannelType, chanState *chanstate.OpenChannel,
 	auxLeaves fn.Option[CommitAuxLeaves],
 	auxResolver fn.Option[AuxContractResolver],
+	sigHashType txscript.SigHashType,
 ) (*IncomingHtlcResolution, error) {
 
 	op := wire.OutPoint{
@@ -8007,12 +8416,14 @@ func newIncomingHtlcResolution(signer input.Signer,
 	//
 	// First, we'll reconstruct the original HTLC success transaction,
 	// taking into account the fee rate used.
-	htlcFee := HtlcSuccessFee(chanType, feePerKw)
+	sigHashDefault := sigHashType == txscript.SigHashDefault
+	htlcFee := HtlcSuccessFee(chanType, feePerKw, sigHashDefault)
 	secondLevelOutputAmt := htlc.Amt.ToSatoshis() - htlcFee
 	successTx, err := CreateHtlcSuccessTx(
 		chanType, isCommitFromInitiator, op, secondLevelOutputAmt,
 		csvDelay, leaseExpiry, keyRing.RevocationKey,
 		keyRing.ToLocalKey, secondLevelAuxLeaf,
+		sigHashDefault,
 	)
 	if err != nil {
 		return nil, err
@@ -8046,7 +8457,6 @@ func newIncomingHtlcResolution(signer input.Signer,
 	// will be supplied by the contract resolver, either directly or when it
 	// becomes known.
 	var successWitness wire.TxWitness
-	sigHashType := HtlcSigHashType(chanType)
 	if scriptTree, ok := scriptInfo.(input.TapscriptDescriptor); ok {
 		successSignDesc.SignMethod = input.TaprootScriptSpendSignMethod
 
@@ -8145,6 +8555,14 @@ func newIncomingHtlcResolution(signer input.Signer,
 		keyRing.CommitPoint, localChanCfg.DelayBasePoint.PubKey,
 	)
 
+	// See newOutgoingHtlcResolution for the AnchorSize reasoning. Under
+	// DeterministicHTLCs the 2nd-level HTLC output is reduced by
+	// AnchorSize to make room for the appended CPFP anchor.
+	sweepOutputAmt := secondLevelOutputAmt
+	if sigHashDefault {
+		sweepOutputAmt -= AnchorSize
+	}
+
 	// In addition to the info in txSignDetails, we also need extra
 	// information to sweep the second level output after confirmation.
 	sweepSignDesc := input.SignDescriptor{
@@ -8153,12 +8571,12 @@ func newIncomingHtlcResolution(signer input.Signer,
 		WitnessScript: htlcSweepWitnessScript,
 		Output: &wire.TxOut{
 			PkScript: htlcSweepScript.PkScript(),
-			Value:    int64(secondLevelOutputAmt),
+			Value:    int64(sweepOutputAmt),
 		},
 		HashType: sweepSigHash(chanType),
 		PrevOutputFetcher: txscript.NewCannedPrevOutputFetcher(
 			htlcSweepScript.PkScript(),
-			int64(secondLevelOutputAmt),
+			int64(sweepOutputAmt),
 		),
 		SignMethod:   signMethod,
 		ControlBlock: ctrlBlock,
@@ -8266,9 +8684,11 @@ func extractHtlcResolutions(feePerKw chainfee.SatPerKWeight,
 	localChanCfg, remoteChanCfg *channeldb.ChannelConfig,
 	commitTx *wire.MsgTx, commitTxHeight uint32,
 	chanType channeldb.ChannelType, isCommitFromInitiator bool,
-	leaseExpiry uint32, chanState *channeldb.OpenChannel,
+	leaseExpiry uint32, chanState *chanstate.OpenChannel,
 	auxLeaves fn.Option[CommitAuxLeaves],
-	auxResolver fn.Option[AuxContractResolver]) (*HtlcResolutions, error) {
+	auxResolver fn.Option[AuxContractResolver],
+	auxSigner fn.Option[AuxSigner],
+	commitBlob fn.Option[tlv.Blob]) (*HtlcResolutions, error) {
 
 	// TODO(roasbeef): don't need to swap csv delay?
 	dustLimit := remoteChanCfg.DustLimit
@@ -8278,17 +8698,29 @@ func extractHtlcResolutions(feePerKw chainfee.SatPerKWeight,
 		csvDelay = localChanCfg.CsvDelay
 	}
 
+	// Resolve the HTLC sighash type once for this set of resolutions and
+	// reuse it below, both for the dust decisions and for reconstructing
+	// the second-level transactions, so all of them are guaranteed to be
+	// made against the same resolved value. The commitment being resolved
+	// already exists (it is on chain), so the answer is the one recorded
+	// in the blob of that very commitment, which the caller passes in.
+	sigHashType := ResolveHtlcSigHashType(
+		chanType, auxSigner, HtlcSigHashReq{
+			CommitBlob: commitBlob,
+		},
+	)
+	sigHashDefault := sigHashType == txscript.SigHashDefault
+
 	incomingResolutions := make([]IncomingHtlcResolution, 0, len(htlcs))
 	outgoingResolutions := make([]OutgoingHtlcResolution, 0, len(htlcs))
 	for _, htlc := range htlcs {
-		htlc := htlc
 
 		// We'll skip any HTLC's which were dust on the commitment
 		// transaction, as these don't have a corresponding output
 		// within the commitment transaction.
 		if HtlcIsDust(
 			chanType, htlc.Incoming, whoseCommit, feePerKw,
-			htlc.Amt.ToSatoshis(), dustLimit,
+			htlc.Amt.ToSatoshis(), dustLimit, sigHashDefault,
 		) {
 
 			continue
@@ -8304,6 +8736,7 @@ func extractHtlcResolutions(feePerKw chainfee.SatPerKWeight,
 				&htlc, keyRing, feePerKw, uint32(csvDelay),
 				leaseExpiry, whoseCommit, isCommitFromInitiator,
 				chanType, chanState, auxLeaves, auxResolver,
+				sigHashType,
 			)
 			if err != nil {
 				return nil, fmt.Errorf("incoming resolution "+
@@ -8318,7 +8751,7 @@ func extractHtlcResolutions(feePerKw chainfee.SatPerKWeight,
 			signer, localChanCfg, commitTx, commitTxHeight, &htlc,
 			keyRing, feePerKw, uint32(csvDelay), leaseExpiry,
 			whoseCommit, isCommitFromInitiator, chanType, chanState,
-			auxLeaves, auxResolver,
+			auxLeaves, auxResolver, sigHashType,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("outgoing resolution "+
@@ -8472,7 +8905,7 @@ func (lc *LightningChannel) ForceClose(opts ...ForceCloseOpt) (
 	summary, err := NewLocalForceCloseSummary(
 		lc.channelState, lc.Signer, commitTx,
 		0, localCommitment.CommitHeight, lc.leafStore,
-		lc.auxResolver,
+		lc.auxResolver, lc.auxSigner,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("unable to gen force close "+
@@ -8488,11 +8921,11 @@ func (lc *LightningChannel) ForceClose(opts ...ForceCloseOpt) (
 // NewLocalForceCloseSummary generates a LocalForceCloseSummary from the given
 // channel state. The passed commitTx must be a fully signed commitment
 // transaction corresponding to localCommit.
-func NewLocalForceCloseSummary(chanState *channeldb.OpenChannel,
+func NewLocalForceCloseSummary(chanState *chanstate.OpenChannel,
 	signer input.Signer, commitTx *wire.MsgTx, commitTxHeight uint32,
 	stateNum uint64, leafStore fn.Option[AuxLeafStore],
-	auxResolver fn.Option[AuxContractResolver]) (*LocalForceCloseSummary,
-	error) {
+	auxResolver fn.Option[AuxContractResolver],
+	auxSigner fn.Option[AuxSigner]) (*LocalForceCloseSummary, error) {
 
 	// Re-derive the original pkScript for to-self output within the
 	// commitment transaction. We'll need this to find the corresponding
@@ -8661,7 +9094,8 @@ func NewLocalForceCloseSummary(chanState *channeldb.OpenChannel,
 		signer, localCommit.Htlcs, keyRing, &chanState.LocalChanCfg,
 		&chanState.RemoteChanCfg, commitTx, commitTxHeight,
 		chanState.ChanType, chanState.IsInitiator, leaseExpiry,
-		chanState, auxResult.AuxLeaves, auxResolver,
+		chanState, auxResult.AuxLeaves, auxResolver, auxSigner,
+		localCommit.CustomBlob,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("unable to gen htlc resolution: %w", err)
@@ -8789,11 +9223,21 @@ func WithCustomPayer(payer lntypes.ChannelParty) ChanCloseOpt {
 
 // CreateCloseProposal is used by both parties in a cooperative channel close
 // workflow to generate proposed close transactions and signatures. This method
-// should only be executed once all pending HTLCs (if any) on the channel have
-// been cleared/removed. Upon completion, the source channel will shift into
-// the "closing" state, which indicates that all incoming/outgoing HTLC
-// requests should be rejected. A signature for the closing transaction is
-// returned.
+// must only be executed once all pending HTLCs (if any) on the channel have
+// been cleared and removed.
+//
+// Pending-HTLC cleanliness is enforced at the caller
+// boundaries rather than re-checked here:
+//   - RBF cooperative close gates final balance reporting and ChannelFlushed
+//     delivery via peer.chanObserver.FinalBalances,
+//     Brontide.initRbfChanCloser, Brontide.chanFlushEventSentinel, and
+//     htlcswitch.channelLink.OnFlushedOnce.
+//   - Legacy cooperative close gates proposal signing via
+//     Brontide.handleCloseMsg and htlcswitch.channelLink.OnFlushedOnce.
+//
+// Upon completion, the source channel shifts into the "closing" state, which
+// indicates that all incoming/outgoing HTLC requests should be rejected. A
+// signature for the closing transaction is returned.
 func (lc *LightningChannel) CreateCloseProposal(proposedFee btcutil.Amount,
 	localDeliveryScript []byte, remoteDeliveryScript []byte,
 	closeOpts ...ChanCloseOpt) (input.Signature, *wire.MsgTx,
@@ -9163,7 +9607,7 @@ func (lc *LightningChannel) NewAnchorResolutions() (*AnchorResolutions,
 
 // NewAnchorResolution returns the information that is required to sweep the
 // local anchor.
-func NewAnchorResolution(chanState *channeldb.OpenChannel,
+func NewAnchorResolution(chanState *chanstate.OpenChannel,
 	commitTx *wire.MsgTx, keyRing *CommitmentKeyRing,
 	whoseCommit lntypes.ChannelParty) (*AnchorResolution, error) {
 
@@ -9184,8 +9628,7 @@ func NewAnchorResolution(chanState *channeldb.OpenChannel,
 		return nil, err
 	}
 	if chanState.ChanType.IsTaproot() && whoseCommit.IsRemote() {
-		//nolint:ineffassign
-		localAnchor, remoteAnchor = remoteAnchor, localAnchor
+		localAnchor = remoteAnchor
 	}
 
 	// TODO(roasbeef): remote anchor not needed above
@@ -9354,9 +9797,10 @@ func (lc *LightningChannel) availableCommitmentBalance(view *HtlcView,
 	// Compute the current balances for this commitment. This will take
 	// into account HTLCs to determine the commit weight, which the
 	// initiator must pay the fee for.
+	sigHashDefault := lc.nextSigHashDefault(whoseCommitChain)
 	ourBalance, theirBalance, commitWeight, filteredView, err := lc.computeView(
 		view, whoseCommitChain, false,
-		fn.None[chainfee.SatPerKWeight](),
+		fn.None[chainfee.SatPerKWeight](), sigHashDefault,
 	)
 	if err != nil {
 		lc.log.Errorf("Unable to fetch available balance: %v", err)
@@ -9439,7 +9883,8 @@ func (lc *LightningChannel) availableCommitmentBalance(view *HtlcView,
 	// For an extra HTLC fee to be paid on our commitment, the HTLC must be
 	// large enough to make a non-dust HTLC timeout transaction.
 	htlcFee := lnwire.NewMSatFromSatoshis(
-		HtlcTimeoutFee(lc.channelState.ChanType, feePerKw),
+		HtlcTimeoutFee(lc.channelState.ChanType, feePerKw,
+			sigHashDefault),
 	)
 
 	// If we are looking at the remote commitment, we must use the remote
@@ -9449,13 +9894,20 @@ func (lc *LightningChannel) availableCommitmentBalance(view *HtlcView,
 			lc.channelState.RemoteChanCfg.DustLimit,
 		)
 		htlcFee = lnwire.NewMSatFromSatoshis(
-			HtlcSuccessFee(lc.channelState.ChanType, feePerKw),
+			HtlcSuccessFee(lc.channelState.ChanType, feePerKw,
+				sigHashDefault),
 		)
 	}
 
 	// The HTLC output will be manifested on the commitment if it
-	// is non-dust after paying the HTLC fee.
+	// is non-dust after paying the HTLC fee. Under DeterministicHTLCs
+	// the second-level tx also carries an AnchorSize CPFP anchor taken
+	// from the HTLC value (see HtlcIsDust), raising the dust threshold
+	// accordingly.
 	nonDustHtlcAmt := dustlimit + htlcFee
+	if sigHashDefault {
+		nonDustHtlcAmt += lnwire.NewMSatFromSatoshis(AnchorSize)
+	}
 
 	// commitFeeWithHtlc is the fee our peer has to pay in case we add
 	// another htlc to the commitment.
@@ -9575,8 +10027,8 @@ func (lc *LightningChannel) UpdateFee(feePerKw chainfee.SatPerKWeight) error {
 	return nil
 }
 
-// CommitFeeTotalAt applies a proposed feerate to the channel and returns the
-// commitment fee with this new feerate. It does not modify the underlying
+// CommitFeeTotalAt applies a proposed fee rate to the channel and returns the
+// projected commitment fees. It does not modify the underlying
 // LightningChannel.
 func (lc *LightningChannel) CommitFeeTotalAt(
 	feePerKw chainfee.SatPerKWeight) (btcutil.Amount, btcutil.Amount,
@@ -9599,6 +10051,7 @@ func (lc *LightningChannel) CommitFeeTotalAt(
 	// Compute the local commitment's weight.
 	_, _, localWeight, _, err := lc.computeView(
 		localHtlcView, lntypes.Local, false, dryRunFee,
+		lc.nextSigHashDefault(lntypes.Local),
 	)
 	if err != nil {
 		return 0, 0, err
@@ -9613,6 +10066,7 @@ func (lc *LightningChannel) CommitFeeTotalAt(
 	// Compute the remote commitment's weight.
 	_, _, remoteWeight, _, err := lc.computeView(
 		remoteHtlcView, lntypes.Remote, false, dryRunFee,
+		lc.nextSigHashDefault(lntypes.Remote),
 	)
 	if err != nil {
 		return 0, 0, err
@@ -10205,20 +10659,57 @@ func (lc *LightningChannel) CommitFeeRate() chainfee.SatPerKWeight {
 	return chainfee.SatPerKWeight(lc.channelState.LocalCommitment.FeePerKw)
 }
 
-// WorstCaseFeeRate returns the higher feerate from either the local commitment
-// or the remote commitment.
+// WorstCaseFeeRate returns the highest fee rate that may end up on any
+// unrevoked commitment transaction. This includes both ends of the local and
+// remote commitment chains and the newest update_fee logged by the channel
+// opener. The latter may not be signed into either commitment yet, but the
+// opener is free to sign a commitment applying it at any point.
 func (lc *LightningChannel) WorstCaseFeeRate() chainfee.SatPerKWeight {
 	lc.RLock()
 	defer lc.RUnlock()
 
-	localFeeRate := lc.channelState.LocalCommitment.FeePerKw
-	remoteFeeRate := lc.channelState.RemoteCommitment.FeePerKw
+	feeRate := max(
+		lc.commitChains.Local.tail().feePerKw,
+		lc.commitChains.Local.tip().feePerKw,
+		lc.commitChains.Remote.tail().feePerKw,
+		lc.commitChains.Remote.tip().feePerKw,
+	)
 
-	if localFeeRate > remoteFeeRate {
-		return chainfee.SatPerKWeight(localFeeRate)
+	// BOLT 2 only permits the channel opener to send update_fee, so the
+	// next commitment's feerate is decided by the newest fee update in the
+	// opener's update log. This is the same fee selection that
+	// evaluateHTLCView performs, which is what actually builds the next
+	// commitment.
+	openerLog := lc.updateLogs.GetForParty(lc.channelState.Initiator())
+	for e := openerLog.Back(); e != nil; e = e.Prev() {
+		pd := e.Value
+		if pd.EntryType != FeeUpdate {
+			continue
+		}
+
+		feeRate = max(
+			feeRate,
+			chainfee.SatPerKWeight(pd.Amount.ToSatoshis()),
+		)
+
+		break
 	}
 
-	return chainfee.SatPerKWeight(remoteFeeRate)
+	return feeRate
+}
+
+// WorstCaseCommitFee returns the highest transaction fee on any currently
+// unrevoked local or remote commitment. This excludes trimmed HTLC value.
+func (lc *LightningChannel) WorstCaseCommitFee() btcutil.Amount {
+	lc.RLock()
+	defer lc.RUnlock()
+
+	return max(
+		lc.commitChains.Local.tail().fee,
+		lc.commitChains.Local.tip().fee,
+		lc.commitChains.Remote.tail().fee,
+		lc.commitChains.Remote.tip().fee,
+	)
 }
 
 // IsPending returns true if the channel's funding transaction has been fully
@@ -10231,7 +10722,7 @@ func (lc *LightningChannel) IsPending() bool {
 }
 
 // State provides access to the channel's internal state.
-func (lc *LightningChannel) State() *channeldb.OpenChannel {
+func (lc *LightningChannel) State() *chanstate.OpenChannel {
 	return lc.channelState
 }
 
@@ -10520,19 +11011,35 @@ func (lc *LightningChannel) ZeroConfRealScid() fn.Option[lnwire.ShortChannelID] 
 	return fn.None[lnwire.ShortChannelID]()
 }
 
+// HasNoOpFlag returns true if the given HTLC custom records carry the NoOp
+// bit, regardless of the channel the HTLC was offered on.
+func HasNoOpFlag(records lnwire.CustomRecords) bool {
+	_, noopFlag := records[uint64(NoOpHtlcTLVEntry.TypeVal())]
+
+	return noopFlag
+}
+
+// IsNoOpHtlc returns true if an HTLC with the given custom records, offered on
+// a channel of the given type, is treated as a NoOp add by the channel state
+// machine. Settling such an HTLC can credit its amount back to the sender, so
+// callers forwarding it must make sure the forward was authorized.
+func IsNoOpHtlc(records lnwire.CustomRecords,
+	chanType channeldb.ChannelType) bool {
+
+	return HasNoOpFlag(records) && chanType.HasTapscriptRoot()
+}
+
 // entryTypeForHtlc returns the add type that should be used for adding this
 // HTLC to the channel. If the channel has a tapscript root and the HTLC carries
 // the NoOp bit in the custom records then we'll convert this to a NoOp add.
 func (lc *LightningChannel) entryTypeForHtlc(records lnwire.CustomRecords,
 	chanType channeldb.ChannelType) updateType {
 
-	noopTLV := uint64(NoOpHtlcTLVEntry.TypeVal())
-	_, noopFlag := records[noopTLV]
-	if noopFlag && chanType.HasTapscriptRoot() {
+	if IsNoOpHtlc(records, chanType) {
 		return NoOpAdd
 	}
 
-	if noopFlag && !chanType.HasTapscriptRoot() {
+	if HasNoOpFlag(records) {
 		lc.log.Warnf("Received flag for noop-add over a channel that " +
 			"doesn't have a tapscript root")
 	}

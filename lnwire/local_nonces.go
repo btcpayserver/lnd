@@ -6,7 +6,7 @@ import (
 	"sort"
 
 	"github.com/btcsuite/btcd/btcec/v2/schnorr/musig2"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/tlv"
 )
@@ -149,7 +149,7 @@ func decodeLocalNoncesData(r io.Reader, val any, _ *[8]byte,
 	// existing entries if the LocalNoncesData instance is being reused.
 	l.NoncesMap = make(map[chainhash.Hash]Musig2Nonce, numEntries)
 
-	for i := uint64(0); i < numEntries; i++ {
+	for range numEntries {
 		var (
 			txid  chainhash.Hash
 			nonce Musig2Nonce

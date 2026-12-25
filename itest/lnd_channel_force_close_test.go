@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/lightningnetwork/lnd"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/routerrpc"
@@ -159,7 +159,7 @@ func runChannelForceClosureTest(ht *lntest.HarnessTest,
 	// htlc outputs should be left unsettled, and should be swept by the
 	// utxo nursery.
 	carolPubKey := carol.PubKey[:]
-	for i := 0; i < numInvoices; i++ {
+	for range numInvoices {
 		req := &routerrpc.SendPaymentRequest{
 			Dest:           carolPubKey,
 			Amt:            int64(paymentAmt),
@@ -997,7 +997,7 @@ func runChannelForceClosureTestRestart(ht *lntest.HarnessTest,
 	sweeps = ht.AssertNumPendingSweeps(alice, 2)
 	commitSweep, anchorSweep := sweeps[0], sweeps[1]
 	if commitSweep.AmountSat < anchorSweep.AmountSat {
-		commitSweep, anchorSweep = anchorSweep, commitSweep
+		commitSweep = anchorSweep
 	}
 
 	// Alice's sweeping transaction should now be broadcast. So we fetch the
@@ -1438,8 +1438,9 @@ func testFailingChannel(ht *lntest.HarnessTest) {
 	ht.AssertNumPendingForceClose(alice, 1)
 	ht.AssertNumPendingForceClose(carol, 1)
 
-	// Carol will use the correct preimage to resolve the HTLC on-chain.
-	ht.AssertNumPendingSweeps(carol, 1)
+	// Carol will use the correct preimage to resolve the HTLC on-chain. Her
+	// anchor sweep is also pending.
+	ht.AssertNumPendingSweeps(carol, 2)
 
 	flakePreimageSettlement(ht)
 
@@ -1450,8 +1451,9 @@ func testFailingChannel(ht *lntest.HarnessTest) {
 	// Alice's commit output should be offered to her sweeper.
 	ht.MineBlocksAndAssertNumTxes(2, 1)
 
-	// Alice's should have one pending sweep request for her commit output.
-	ht.AssertNumPendingSweeps(alice, 1)
+	// Alice should have pending sweep requests for her commit output and
+	// anchor.
+	ht.AssertNumPendingSweeps(alice, 2)
 
 	// Mine Alice's sweeping tx.
 	ht.MineBlocksAndAssertNumTxes(1, 1)

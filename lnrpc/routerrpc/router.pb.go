@@ -807,10 +807,17 @@ type RouteFeeRequest struct {
 	//timeout is reached. Note that the probing process itself can take longer
 	//than the timeout if the HTLC becomes delayed or stuck. Canceling the context
 	//of this call will not cancel the payment loop, the duration is only
-	//controlled by the timeout parameter.
-	Timeout       uint32 `protobuf:"varint,4,opt,name=timeout,proto3" json:"timeout,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	//controlled by the timeout parameter. If the field is not set or is
+	//explicitly set to zero, the default value of 60 seconds will be applied.
+	Timeout uint32 `protobuf:"varint,4,opt,name=timeout,proto3" json:"timeout,omitempty"`
+	//
+	//The channel ids of the channels that are allowed for the first hop. If
+	//empty, any channel may be used. This field is applicable to both
+	//graph-based fee estimation (using dest + amt_sat) and probe-based
+	//estimation (using payment_request).
+	OutgoingChanIds []uint64 `protobuf:"varint,5,rep,packed,name=outgoing_chan_ids,json=outgoingChanIds,proto3" json:"outgoing_chan_ids,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *RouteFeeRequest) Reset() {
@@ -869,6 +876,13 @@ func (x *RouteFeeRequest) GetTimeout() uint32 {
 		return x.Timeout
 	}
 	return 0
+}
+
+func (x *RouteFeeRequest) GetOutgoingChanIds() []uint64 {
+	if x != nil {
+		return x.OutgoingChanIds
+	}
+	return nil
 }
 
 type RouteFeeResponse struct {
@@ -2072,8 +2086,12 @@ type BuildRouteRequest struct {
 	//the custom range >= 65536. When using REST, the values must be encoded as
 	//base64.
 	FirstHopCustomRecords map[uint64][]byte `protobuf:"bytes,6,rep,name=first_hop_custom_records,json=firstHopCustomRecords,proto3" json:"first_hop_custom_records,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	//
+	//An optional source node public key from whose perspective the route is to be
+	//built. If empty, the router's identity key is assumed.
+	SourcePubKey  []byte `protobuf:"bytes,7,opt,name=source_pub_key,json=sourcePubKey,proto3" json:"source_pub_key,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *BuildRouteRequest) Reset() {
@@ -2144,6 +2162,13 @@ func (x *BuildRouteRequest) GetPaymentAddr() []byte {
 func (x *BuildRouteRequest) GetFirstHopCustomRecords() map[uint64][]byte {
 	if x != nil {
 		return x.FirstHopCustomRecords
+	}
+	return nil
+}
+
+func (x *BuildRouteRequest) GetSourcePubKey() []byte {
+	if x != nil {
+		return x.SourcePubKey
 	}
 	return nil
 }
@@ -3744,12 +3769,13 @@ const file_routerrpc_router_proto_rawDesc = "" +
 	"\fpayment_hash\x18\x01 \x01(\fR\vpaymentHash\x12.\n" +
 	"\x13no_inflight_updates\x18\x02 \x01(\bR\x11noInflightUpdates\"F\n" +
 	"\x14TrackPaymentsRequest\x12.\n" +
-	"\x13no_inflight_updates\x18\x01 \x01(\bR\x11noInflightUpdates\"\x81\x01\n" +
+	"\x13no_inflight_updates\x18\x01 \x01(\bR\x11noInflightUpdates\"\xad\x01\n" +
 	"\x0fRouteFeeRequest\x12\x12\n" +
 	"\x04dest\x18\x01 \x01(\fR\x04dest\x12\x17\n" +
 	"\aamt_sat\x18\x02 \x01(\x03R\x06amtSat\x12'\n" +
 	"\x0fpayment_request\x18\x03 \x01(\tR\x0epaymentRequest\x12\x18\n" +
-	"\atimeout\x18\x04 \x01(\rR\atimeout\"\xa8\x01\n" +
+	"\atimeout\x18\x04 \x01(\rR\atimeout\x12*\n" +
+	"\x11outgoing_chan_ids\x18\x05 \x03(\x04R\x0foutgoingChanIds\"\xa8\x01\n" +
 	"\x10RouteFeeResponse\x12(\n" +
 	"\x10routing_fee_msat\x18\x01 \x01(\x03R\x0eroutingFeeMsat\x12&\n" +
 	"\x0ftime_lock_delay\x18\x02 \x01(\x03R\rtimeLockDelay\x12B\n" +
@@ -3820,7 +3846,7 @@ const file_routerrpc_router_proto_rawDesc = "" +
 	"\bamt_msat\x18\x03 \x01(\x03R\aamtMsat\"k\n" +
 	"\x18QueryProbabilityResponse\x12 \n" +
 	"\vprobability\x18\x01 \x01(\x01R\vprobability\x12-\n" +
-	"\ahistory\x18\x02 \x01(\v2\x13.routerrpc.PairDataR\ahistory\"\x86\x03\n" +
+	"\ahistory\x18\x02 \x01(\v2\x13.routerrpc.PairDataR\ahistory\"\xac\x03\n" +
 	"\x11BuildRouteRequest\x12\x19\n" +
 	"\bamt_msat\x18\x01 \x01(\x03R\aamtMsat\x12(\n" +
 	"\x10final_cltv_delta\x18\x02 \x01(\x05R\x0efinalCltvDelta\x12,\n" +
@@ -3828,7 +3854,8 @@ const file_routerrpc_router_proto_rawDesc = "" +
 	"\vhop_pubkeys\x18\x04 \x03(\fR\n" +
 	"hopPubkeys\x12!\n" +
 	"\fpayment_addr\x18\x05 \x01(\fR\vpaymentAddr\x12p\n" +
-	"\x18first_hop_custom_records\x18\x06 \x03(\v27.routerrpc.BuildRouteRequest.FirstHopCustomRecordsEntryR\x15firstHopCustomRecords\x1aH\n" +
+	"\x18first_hop_custom_records\x18\x06 \x03(\v27.routerrpc.BuildRouteRequest.FirstHopCustomRecordsEntryR\x15firstHopCustomRecords\x12$\n" +
+	"\x0esource_pub_key\x18\a \x01(\fR\fsourcePubKey\x1aH\n" +
 	"\x1aFirstHopCustomRecordsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\x04R\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\"8\n" +

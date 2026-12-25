@@ -4,13 +4,16 @@ import (
 	"encoding/hex"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/wire"
-	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/invoices"
+	"github.com/lightningnetwork/lnd/lnrpc"
+	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/routing/route"
 	"github.com/lightningnetwork/lnd/zpay32"
@@ -27,6 +30,221 @@ var (
 	_       = pubKeyY.SetByteSlice(pubkeyBytes)
 	pubkey  = btcec.NewPublicKey(new(btcec.FieldVal).SetInt(4), pubKeyY)
 )
+
+// TestCreateRPCInvoiceFinalHtlcOutcomes verifies that RPC callers see pending
+// releases without final timestamps and can distinguish released collection
+// failures from cancellations that did not release the invoice preimage.
+func TestCreateRPCInvoiceFinalHtlcOutcomes(t *testing.T) {
+	t.Parallel()
+
+	// Arrange snapshots with known preimages so release history must come
+	// from payment outcomes rather than secret availability. Stored times
+	// also distinguish final outcomes from provisional pending timestamps.
+	const amount = lnwire.MilliSatoshi(1000)
+	resolvedAt := time.Unix(10, 0)
+	preimage := lntypes.Preimage{1}
+	testCases := []struct {
+		name         string
+		state        invoices.ContractState
+		htlcStates   []invoices.HtlcState
+		rpcState     lnrpc.Invoice_InvoiceState
+		rpcHtlcState []lnrpc.InvoiceHTLCState
+		amtPaid      lnwire.MilliSatoshi
+		resolveTime  int64
+		released     bool
+	}{
+		{
+			name:  "pending outcomes",
+			state: invoices.ContractPendingSettle,
+			htlcStates: []invoices.HtlcState{
+				invoices.HtlcStatePendingSettle,
+				invoices.HtlcStatePendingSettle,
+			},
+			rpcState: lnrpc.Invoice_PENDING_SETTLE,
+			rpcHtlcState: []lnrpc.InvoiceHTLCState{
+				lnrpc.InvoiceHTLCState_PENDING_SETTLE,
+				lnrpc.InvoiceHTLCState_PENDING_SETTLE,
+			},
+			amtPaid:     amount,
+			resolveTime: 0,
+			released:    true,
+		},
+		{
+			name:  "mixed final outcomes",
+			state: invoices.ContractCanceled,
+			htlcStates: []invoices.HtlcState{
+				invoices.HtlcStateSettled,
+				invoices.HtlcStateFailed,
+			},
+			rpcState: lnrpc.Invoice_CANCELED,
+			rpcHtlcState: []lnrpc.InvoiceHTLCState{
+				lnrpc.InvoiceHTLCState_SETTLED,
+				lnrpc.InvoiceHTLCState_FAILED,
+			},
+			amtPaid:     amount / 2,
+			resolveTime: resolvedAt.Unix(),
+			released:    true,
+		},
+		{
+			name:  "canceled before release",
+			state: invoices.ContractCanceled,
+			htlcStates: []invoices.HtlcState{
+				invoices.HtlcStateCanceled,
+			},
+			rpcState: lnrpc.Invoice_CANCELED,
+			rpcHtlcState: []lnrpc.InvoiceHTLCState{
+				lnrpc.InvoiceHTLCState_CANCELED,
+			},
+			resolveTime: resolvedAt.Unix(),
+		},
+		{
+			name:  "all released HTLCs failed",
+			state: invoices.ContractCanceled,
+			htlcStates: []invoices.HtlcState{
+				invoices.HtlcStateFailed,
+			},
+			rpcState: lnrpc.Invoice_CANCELED,
+			rpcHtlcState: []lnrpc.InvoiceHTLCState{
+				lnrpc.InvoiceHTLCState_FAILED,
+			},
+			resolveTime: resolvedAt.Unix(),
+			released:    true,
+		},
+		{
+			name:     "legacy settled without HTLCs",
+			state:    invoices.ContractSettled,
+			rpcState: lnrpc.Invoice_SETTLED,
+			amtPaid:  amount,
+			released: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange invoice fields without request parsing.
+			// Circuit IDs distinguish children in the ordered
+			// RPC response without involving a backend.
+			invoice := &invoices.Invoice{
+				State:   tc.state,
+				AmtPaid: tc.amtPaid,
+				Terms: invoices.ContractTerm{
+					Value:           amount,
+					PaymentPreimage: &preimage,
+				},
+			}
+			invoice.Htlcs = make(
+				map[models.CircuitKey]*invoices.InvoiceHTLC,
+			)
+			for n, state := range tc.htlcStates {
+				key := models.CircuitKey{
+					HtlcID: uint64(n),
+				}
+				invoice.Htlcs[key] = &invoices.InvoiceHTLC{
+					State:       state,
+					Amt:         amount / 2,
+					ResolveTime: resolvedAt,
+				}
+			}
+
+			// Act through the mapper used by invoice responses
+			// and subscriptions, without involving storage.
+			rpcInvoice, err := CreateRPCInvoice(invoice, nil)
+
+			// Assert states, release history and credit at the RPC
+			// boundary. Pending children hide provisional times;
+			// final children expose their actual resolution time.
+			require.NoError(t, err)
+			require.Equal(t, tc.rpcState, rpcInvoice.State)
+			require.Equal(
+				t, tc.released, rpcInvoice.PreimageReleased,
+			)
+			require.EqualValues(
+				t, tc.amtPaid, rpcInvoice.AmtPaidMsat,
+			)
+			require.Len(t, rpcInvoice.Htlcs, len(tc.rpcHtlcState))
+			for n, htlc := range rpcInvoice.Htlcs {
+				require.Equal(t, tc.rpcHtlcState[n], htlc.State)
+				require.Equal(
+					t, tc.resolveTime, htlc.ResolveTime,
+				)
+			}
+		})
+	}
+}
+
+// TestCreateRPCInvoiceWithStatus checks the wire states sent to clients that
+// only understand the legacy invoice and HTLC enums.
+func TestCreateRPCInvoiceWithStatus(t *testing.T) {
+	t.Parallel()
+
+	// Arrange one child per case to exercise the two compatibility mappings
+	// without involving an invoice store or parsing a payment request.
+	const amount = lnwire.MilliSatoshi(1000)
+	preimage := lntypes.Preimage{1}
+	testCases := []struct {
+		name         string
+		state        invoices.ContractState
+		htlcState    invoices.HtlcState
+		rpcState     lnrpc.Invoice_InvoiceState
+		rpcHtlcState lnrpc.InvoiceHTLCState
+	}{
+		{
+			name:         "pending settlement",
+			state:        invoices.ContractPendingSettle,
+			htlcState:    invoices.HtlcStatePendingSettle,
+			rpcState:     lnrpc.Invoice_ACCEPTED,
+			rpcHtlcState: lnrpc.InvoiceHTLCState_ACCEPTED,
+		},
+		{
+			name:         "released collection failed",
+			state:        invoices.ContractCanceled,
+			htlcState:    invoices.HtlcStateFailed,
+			rpcState:     lnrpc.Invoice_CANCELED,
+			rpcHtlcState: lnrpc.InvoiceHTLCState_CANCELED,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Arrange a stored invoice snapshot with the outcome
+			// that would otherwise expose a new RPC enum.
+			key := models.CircuitKey{HtlcID: 1}
+			htlcs := map[models.CircuitKey]*invoices.InvoiceHTLC{
+				key: {
+					State: tc.htlcState,
+					Amt:   amount,
+				},
+			}
+			invoice := &invoices.Invoice{
+				State: tc.state,
+				Terms: invoices.ContractTerm{
+					Value:           amount,
+					PaymentPreimage: &preimage,
+				},
+				Htlcs: htlcs,
+			}
+
+			// Act through the converter with the daemon's default
+			// compatibility setting.
+			rpcInvoice, err := CreateRPCInvoiceWithStatus(
+				invoice, nil, false,
+			)
+
+			// Assert that old clients get known enums for both
+			// the invoice and the affected HTLC.
+			require.NoError(t, err)
+			require.Equal(t, tc.rpcState, rpcInvoice.State)
+			require.Len(t, rpcInvoice.Htlcs, 1)
+			require.Equal(
+				t, tc.rpcHtlcState, rpcInvoice.Htlcs[0].State,
+			)
+		})
+	}
+}
 
 // TestAddInvoiceRejectsCltvAboveMaxIncoming asserts that invoice creation
 // rejects final CLTV deltas above the supported maximum.
@@ -78,11 +296,15 @@ func (h *hopHintsConfigMock) GetAlias(
 
 // FetchAllChannels retrieves all open channels currently stored
 // within the database.
-func (h *hopHintsConfigMock) FetchAllChannels() ([]*channeldb.OpenChannel,
+func (h *hopHintsConfigMock) FetchAllChannels() ([]*chanstate.OpenChannel,
 	error) {
 
 	args := h.Mock.Called()
-	return args.Get(0).([]*channeldb.OpenChannel), args.Error(1)
+
+	channels, ok := args.Get(0).([]*chanstate.OpenChannel)
+	require.True(h.t, ok)
+
+	return channels, args.Error(1)
 }
 
 // FetchChannelEdgesByID attempts to lookup the two directed edges for
@@ -121,7 +343,7 @@ func getTestPubKey() *btcec.PublicKey {
 var shouldIncludeChannelTestCases = []struct {
 	name            string
 	setupMock       func(*hopHintsConfigMock)
-	channel         *channeldb.OpenChannel
+	channel         *chanstate.OpenChannel
 	alreadyIncluded map[uint64]bool
 	cfg             *SelectHopHintsCfg
 	hopHint         zpay32.HopHint
@@ -131,7 +353,7 @@ var shouldIncludeChannelTestCases = []struct {
 	name: "already included channels should not be included " +
 		"again",
 	alreadyIncluded: map[uint64]bool{1: true},
-	channel: &channeldb.OpenChannel{
+	channel: &chanstate.OpenChannel{
 		ShortChannelID: lnwire.NewShortChanIDFromInt(1),
 	},
 	include: false,
@@ -146,7 +368,7 @@ var shouldIncludeChannelTestCases = []struct {
 			"IsChannelActive", chanID,
 		).Once().Return(true)
 	},
-	channel: &channeldb.OpenChannel{
+	channel: &chanstate.OpenChannel{
 		FundingOutpoint: wire.OutPoint{
 			Index: 0,
 		},
@@ -163,7 +385,7 @@ var shouldIncludeChannelTestCases = []struct {
 			"IsChannelActive", chanID,
 		).Once().Return(false)
 	},
-	channel: &channeldb.OpenChannel{
+	channel: &chanstate.OpenChannel{
 		FundingOutpoint: wire.OutPoint{
 			Index: 0,
 		},
@@ -185,7 +407,7 @@ var shouldIncludeChannelTestCases = []struct {
 			"IsPublicNode", mock.Anything,
 		).Once().Return(false, nil)
 	},
-	channel: &channeldb.OpenChannel{
+	channel: &chanstate.OpenChannel{
 		FundingOutpoint: wire.OutPoint{
 			Index: 0,
 		},
@@ -220,7 +442,7 @@ var shouldIncludeChannelTestCases = []struct {
 			"FetchChannelEdgesByID", mock.Anything,
 		).Once().Return(nil, nil, nil, fmt.Errorf("no edge"))
 	},
-	channel: &channeldb.OpenChannel{
+	channel: &chanstate.OpenChannel{
 		FundingOutpoint: wire.OutPoint{
 			Index: 0,
 		},
@@ -256,12 +478,12 @@ var shouldIncludeChannelTestCases = []struct {
 			"GetAlias", mock.Anything,
 		).Once().Return(lnwire.ShortChannelID{}, nil)
 	},
-	channel: &channeldb.OpenChannel{
+	channel: &chanstate.OpenChannel{
 		FundingOutpoint: wire.OutPoint{
 			Index: 0,
 		},
 		IdentityPub: getTestPubKey(),
-		ChanType:    channeldb.ScidAliasFeatureBit,
+		ChanType:    chanstate.ScidAliasFeatureBit,
 	},
 	include: false,
 }, {
@@ -294,12 +516,12 @@ var shouldIncludeChannelTestCases = []struct {
 			"GetAlias", mock.Anything,
 		).Once().Return(alias, nil)
 	},
-	channel: &channeldb.OpenChannel{
+	channel: &chanstate.OpenChannel{
 		FundingOutpoint: wire.OutPoint{
 			Index: 0,
 		},
 		IdentityPub: getTestPubKey(),
-		ChanType:    channeldb.ScidAliasFeatureBit,
+		ChanType:    chanstate.ScidAliasFeatureBit,
 	},
 	include: false,
 }, {
@@ -347,7 +569,7 @@ var shouldIncludeChannelTestCases = []struct {
 			nil,
 		)
 	},
-	channel: &channeldb.OpenChannel{
+	channel: &chanstate.OpenChannel{
 		FundingOutpoint: wire.OutPoint{
 			Index: 1,
 		},
@@ -394,7 +616,7 @@ var shouldIncludeChannelTestCases = []struct {
 			}, nil,
 		)
 	},
-	channel: &channeldb.OpenChannel{
+	channel: &chanstate.OpenChannel{
 		FundingOutpoint: wire.OutPoint{
 			Index: 1,
 		},
@@ -447,13 +669,13 @@ var shouldIncludeChannelTestCases = []struct {
 			"GetAlias", mock.Anything,
 		).Once().Return(aliasSCID, nil)
 	},
-	channel: &channeldb.OpenChannel{
+	channel: &chanstate.OpenChannel{
 		FundingOutpoint: wire.OutPoint{
 			Index: 1,
 		},
 		IdentityPub:    getTestPubKey(),
 		ShortChannelID: lnwire.NewShortChanIDFromInt(12),
-		ChanType:       channeldb.ScidAliasFeatureBit,
+		ChanType:       chanstate.ScidAliasFeatureBit,
 	},
 	hopHint: zpay32.HopHint{
 		NodeID:                    getTestPubKey(),
@@ -467,7 +689,6 @@ var shouldIncludeChannelTestCases = []struct {
 
 func TestShouldIncludeChannel(t *testing.T) {
 	for _, tc := range shouldIncludeChannelTestCases {
-		tc := tc
 
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -533,7 +754,6 @@ var sufficientHintsTestCases = []struct {
 
 func TestSufficientHints(t *testing.T) {
 	for _, tc := range sufficientHintsTestCases {
-		tc := tc
 
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -573,7 +793,7 @@ var populateHopHintsTestCases = []struct {
 	setupMock: func(h *hopHintsConfigMock) {
 		fundingOutpoint := wire.OutPoint{Index: 9}
 		chanID := lnwire.NewChanIDFromOutPoint(fundingOutpoint)
-		allChannels := []*channeldb.OpenChannel{
+		allChannels := []*chanstate.OpenChannel{
 			{
 				FundingOutpoint: fundingOutpoint,
 				ShortChannelID:  lnwire.NewShortChanIDFromInt(9),
@@ -620,9 +840,9 @@ var populateHopHintsTestCases = []struct {
 		fundingOutpoint := wire.OutPoint{Index: 9}
 		chanID := lnwire.NewChanIDFromOutPoint(fundingOutpoint)
 		remoteBalance := lnwire.MilliSatoshi(10_000_000)
-		allChannels := []*channeldb.OpenChannel{
+		allChannels := []*chanstate.OpenChannel{
 			{
-				LocalCommitment: channeldb.ChannelCommitment{
+				LocalCommitment: chanstate.ChannelCommitment{
 					RemoteBalance: remoteBalance,
 				},
 				FundingOutpoint: fundingOutpoint,
@@ -671,12 +891,12 @@ var populateHopHintsTestCases = []struct {
 		fundingOutpoint := wire.OutPoint{Index: 9}
 		chanID := lnwire.NewChanIDFromOutPoint(fundingOutpoint)
 		remoteBalance := lnwire.MilliSatoshi(10_000_000)
-		allChannels := []*channeldb.OpenChannel{
+		allChannels := []*chanstate.OpenChannel{
 			// Because the channels with higher remote balance have
 			// enough bandwidth we should never use this one.
 			{},
 			{
-				LocalCommitment: channeldb.ChannelCommitment{
+				LocalCommitment: chanstate.ChannelCommitment{
 					RemoteBalance: remoteBalance,
 				},
 				FundingOutpoint: fundingOutpoint,
@@ -870,11 +1090,11 @@ func setupMockTwoChannels(h *hopHintsConfigMock) (lnwire.ChannelID,
 	chanID2 := lnwire.NewChanIDFromOutPoint(fundingOutpoint2)
 	remoteBalance2 := lnwire.MilliSatoshi(1_000_000)
 
-	allChannels := []*channeldb.OpenChannel{
+	allChannels := []*chanstate.OpenChannel{
 		// After sorting we will first process chanID1 and then
 		// chanID2.
 		{
-			LocalCommitment: channeldb.ChannelCommitment{
+			LocalCommitment: chanstate.ChannelCommitment{
 				RemoteBalance: remoteBalance2,
 			},
 			FundingOutpoint: fundingOutpoint2,
@@ -882,7 +1102,7 @@ func setupMockTwoChannels(h *hopHintsConfigMock) (lnwire.ChannelID,
 			IdentityPub:     getTestPubKey(),
 		},
 		{
-			LocalCommitment: channeldb.ChannelCommitment{
+			LocalCommitment: chanstate.ChannelCommitment{
 				RemoteBalance: remoteBalance1,
 			},
 			FundingOutpoint: fundingOutpoint1,
@@ -900,7 +1120,6 @@ func setupMockTwoChannels(h *hopHintsConfigMock) (lnwire.ChannelID,
 
 func TestPopulateHopHints(t *testing.T) {
 	for _, tc := range populateHopHintsTestCases {
-		tc := tc
 
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

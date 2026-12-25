@@ -102,6 +102,7 @@ function setup_network() {
 
   do_for fund_node alice bob charlie dave
   mine 6
+  do_for wait_for_chain_sync alice bob charlie dave
 
   connect_nodes alice bob
   connect_nodes bob charlie
@@ -115,10 +116,55 @@ function setup_network() {
 
   mine 7
 
+  # Wait for each node to learn its public channels before refreshing local
+  # policies. Initial policy updates can be sent before the announcement is
+  # public and never reach remote nodes.
   wait_graph_sync alice 3
   wait_graph_sync bob 3
   wait_graph_sync charlie 3
   wait_graph_sync dave 3
+  sync_channel_policies 3
+}
+
+# sync_channel_policies has every node advertise its channel policies, then
+# waits until every node knows both directed policies of all channels. A relayed
+# update can be lost, and a node only queries channels it doesn't know during a
+# historical sync, so a policy that is missing is never fetched again. Each
+# attempt advertises a different base fee, as a node drops an update with the
+# same policy as a keep-alive and doesn't relay it.
+sync_channel_policies() {
+  local num_chans="$1"
+  local attempt node
+
+  for attempt in 1 2 3; do
+    for node in alice bob charlie dave; do
+      advertise_channel_policies "$node" $((1000 + attempt)) || return 1
+    done
+
+    for node in alice bob charlie dave; do
+      wait_graph_policies "$node" "$num_chans" || continue 2
+    done
+
+    return 0
+  done
+
+  echo "❌ Error: channel policies did not reach every node" >&2
+  return 1
+}
+
+# wait_for_chain_sync waits until the node's wallet has caught up with the
+# chain, as a channel can't be opened before that.
+wait_for_chain_sync() {
+  local node="$1"
+  local deadline=$((SECONDS + TIMEOUT))
+
+  until "$node" getinfo 2>/dev/null | jq -e '.synced_to_chain' > /dev/null; do
+    if (( SECONDS >= deadline )); then
+      echo "❌ Error: $node did not sync to chain within ${TIMEOUT}s" >&2
+      return 1
+    fi
+    sleep 1
+  done
 }
 
 # fund_node funds the specified node with 5 BTC.
@@ -171,30 +217,88 @@ function open_channel() {
   echo "🔗 Opened channel between $node1 and $node2"
 }
 
-# Function to check if a node's graph has the expected number of channels
+# Announce a policy with the given base fee for all of this node's channels.
+advertise_channel_policies() {
+  local node="$1"
+  local base_fee="$2"
+  local result
+  result=$("$node" updatechanpolicy --base_fee_msat "$base_fee" \
+    --fee_rate_ppm 1 --time_lock_delta 80) || return 1
+
+  if ! jq -e '.failed_updates | length == 0' <<< "$result" > /dev/null; then
+    echo "❌ Error: $node could not reannounce its channel policies: $result" >&2
+    return 1
+  fi
+}
+
+# Wait for all channel announcements before refreshing local policies.
 wait_graph_sync() {
   if [[ $# -ne 2 ]]; then
-       echo "❌ Error: graph_synced requires exactly 2 arguments (node and num_chans)"
-       echo "Usage: graph_synced <node> <num_chans>"
-       return 1
+    echo "Usage: wait_graph_sync <node> <num_chans>"
+    return 1
   fi
 
   local node="$1"
   local num_chans="$2"
+  local deadline=$((SECONDS + GRAPH_SYNC_TIMEOUT))
+  local graph
 
   while :; do
-    num_channels=$($node getnetworkinfo | jq -r '.num_channels')
-
-    # Ensure num_channels is a valid number before proceeding
-    if [[ "$num_channels" =~ ^[0-9]+$ ]]; then
-      echo -ne "⌛ $node sees $num_channels channels...\r"
-
-      if [[ "$num_channels" -eq num_chans ]]; then
-        echo "👀 $node sees all the channels!"
-        break  # Exit loop when num_channels reaches num_chans
-      fi
+    if graph=$("$node" describegraph) && jq -e --argjson count "$num_chans" \
+      '(.edges | length) == $count' <<< "$graph" > /dev/null; then
+      echo "👀 $node sees all $num_chans channels!"
+      return 0
     fi
 
+    if (( SECONDS >= deadline )); then
+      echo "❌ Error: $node did not learn all $num_chans channels within ${GRAPH_SYNC_TIMEOUT}s" >&2
+      return 1
+    fi
+    sleep 1
+  done
+}
+
+# Wait until the node knows both directed policies of all its channels.
+wait_graph_policies() {
+  local node="$1"
+  local num_chans="$2"
+  local deadline=$((SECONDS + GRAPH_SYNC_TIMEOUT))
+  local graph
+
+  until graph=$("$node" describegraph) && jq -e --argjson count \
+    "$num_chans" '(.edges | length) == $count and
+    all(.edges[]; .node1_policy != null and .node2_policy != null)' \
+    <<< "$graph" > /dev/null; do
+
+    if (( SECONDS >= deadline )); then
+      echo "⚠️ $node is missing channel policies after ${GRAPH_SYNC_TIMEOUT}s" >&2
+      return 1
+    fi
+    sleep 1
+  done
+
+  echo "👀 $node sees the policies of all $num_chans channels!"
+}
+
+# A channel announcement can arrive before its routing policies. Wait for the
+# route we actually need, without attempting or retrying the payment itself.
+wait_for_route() {
+  local from_node="$1"
+  local to_node="$2"
+  local amount="$3"
+  local deadline=$((SECONDS + GRAPH_SYNC_TIMEOUT))
+  local info dest output
+
+  info=$("$to_node" getinfo) || return 1
+  dest=$(jq -er '.identity_pubkey' <<< "$info") || return 1
+
+  until output=$("$from_node" queryroutes "$dest" "$amount" 2>&1) &&
+    jq -e '.routes | length > 0' <<< "$output" > /dev/null; do
+    if (( SECONDS >= deadline )); then
+      echo "❌ Error: no route from $from_node to $to_node for $amount sat within ${GRAPH_SYNC_TIMEOUT}s" >&2
+      echo "$output" >&2
+      return 1
+    fi
     sleep 1
   done
 }
@@ -209,10 +313,13 @@ send_payment() {
 
   local from_node="$1"
   local to_node="$2"
+  local amount=10000
+
+  wait_for_route "$from_node" "$to_node" "$amount" || return 1
 
   # Generate invoice and capture error output
   local invoice_output
-  if ! invoice_output=$($to_node addinvoice 10000 2>&1); then
+  if ! invoice_output=$("$to_node" addinvoice "$amount" 2>&1); then
       echo "❌ Error: Failed to generate invoice from $to_node"
       echo "📜 Details: $invoice_output"
       return 1

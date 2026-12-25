@@ -14,9 +14,9 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr/musig2"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/keychain"
@@ -629,6 +629,10 @@ func (s *Server) SignMessage(_ context.Context,
 		return nil, fmt.Errorf("double hash and tag can't be set at " +
 			"the same time")
 	}
+	if !in.SchnorrSig && len(in.SchnorrSigMulTweak) > 0 {
+		return nil, fmt.Errorf("multiplicative tweak can only be " +
+			"used when the Schnorr signature option is set")
+	}
 
 	// Describe the private key we'll be using for signing.
 	keyLocator := keychain.KeyLocator{
@@ -640,7 +644,7 @@ func (s *Server) SignMessage(_ context.Context,
 	if in.SchnorrSig {
 		sig, err := s.cfg.KeyRing.SignMessageSchnorr(
 			keyLocator, in.Msg, in.DoubleHash,
-			in.SchnorrSigTapTweak, in.Tag,
+			in.SchnorrSigTapTweak, in.SchnorrSigMulTweak, in.Tag,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("can't sign the hash: %w", err)

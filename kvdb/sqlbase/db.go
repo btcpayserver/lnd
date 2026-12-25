@@ -24,7 +24,34 @@ const (
 	// DefaultNumTxRetries is the default number of times we'll retry a
 	// transaction if it fails with an error that permits transaction
 	// repetition.
+	//
+	// NOTE: This is no longer the primary bound of the retry loop, see
+	// DefaultTxRetryBudget below. It is kept around because it is part of
+	// the exported API of this package.
 	DefaultNumTxRetries = 50
+
+	// postgresDriverName is the name of the registered SQL driver that is
+	// used whenever the shared SQL backend is backed by Postgres. It is
+	// used to select behavior that only applies to Postgres.
+	postgresDriverName = "pgx"
+
+	// DefaultTxRetryBudget is the total amount of wall clock time we're
+	// willing to spend retrying a single kv transaction that keeps failing
+	// with a serialization error.
+	//
+	// This backend holds the channel state, so surfacing a serialization
+	// error to the caller is expensive: the link that was trying to persist
+	// a state transition has to be failed and the connection to the peer
+	// recycled. Blocking for a while longer is strictly cheaper than that,
+	// which is why we bound the retry loop by a generous amount of elapsed
+	// time instead of by a fixed attempt count. With the backoff capped at
+	// one second, the old count of 50 attempts gave up after roughly 46
+	// seconds, which is not much of a contention burst to ride out.
+	//
+	// Note that the retry loop also aborts immediately once the quit
+	// channel of the backend is closed, so this budget can never delay
+	// shutdown.
+	DefaultTxRetryBudget = 2 * time.Minute
 )
 
 // Config holds a set of configuration options of a sql database connection.
@@ -62,12 +89,25 @@ type Config struct {
 	// NOTE: Temporary, should be removed when all parts of the LND code
 	// are more resilient against concurrent db access..
 	WithTxLevelLock bool
+
+	// WriteTxRepeatableRead indicates that read-write transactions should
+	// be opened at REPEATABLE READ instead of SERIALIZABLE. This only has
+	// an effect on Postgres.
+	WriteTxRepeatableRead bool
+
+	// Quit is an optional channel that is closed once the daemon starts
+	// shutting down. We only use it to abort an in-flight transaction retry
+	// loop, never to abort a query that is already running, so that the
+	// writes we still make while shutting down are given a fair chance to
+	// land.
+	Quit <-chan struct{}
 }
 
 // db holds a reference to the sql db connection.
 type db struct {
-	// cfg is the sql db connection config.
-	cfg *Config
+	// Keep a copy so the transaction isolation level always matches the
+	// Put statements built when we open the backend.
+	cfg Config
 
 	// prefix is the table name prefix that is used to simulate namespaces.
 	// We don't use schemas because at least sqlite does not support that.
@@ -87,13 +127,29 @@ type db struct {
 	// sql table.
 	table string
 
+	// put and putRoot are the two upserts for the backend's write
+	// isolation level and partial unique indexes.
+	put     string
+	putRoot string
+
 	// lock is the global write lock that ensures single writer. This is
 	// only used if cfg.WithTxLevelLock is set.
 	lock sync.RWMutex
+
+	// quit is closed once the daemon starts shutting down. See the
+	// documentation of Config.Quit for the details.
+	quit <-chan struct{}
 }
 
 // Enforce db implements the walletdb.DB interface.
 var _ walletdb.DB = (*db)(nil)
+
+// isPostgres returns true if the backend is backed by a Postgres database. The
+// shared SQL backend is also used for SQLite, so any Postgres specific behavior
+// needs to be gated on this.
+func (d *db) isPostgres() bool {
+	return d.cfg.DriverName == postgresDriverName
+}
 
 var (
 	// dbConns is a global set of database connections.
@@ -145,13 +201,100 @@ func NewSqlBackend(ctx context.Context, cfg *Config) (*db, error) {
 		return nil, err
 	}
 
-	return &db{
-		cfg:    cfg,
+	backend := &db{
+		cfg:    *cfg,
 		ctx:    ctx,
 		db:     dbConn,
 		table:  table,
 		prefix: cfg.TableNamePrefix,
-	}, nil
+		quit:   cfg.Quit,
+	}
+	lockRow := txIsolationLevel(backend, false) == sql.LevelRepeatableRead
+	backend.put = newPutStatement(table, false, lockRow)
+	backend.putRoot = newPutStatement(table, true, lockRow)
+
+	return backend, nil
+}
+
+// HasRootBucket reports whether the SQL KV table for cfg.TableNamePrefix
+// already exists and contains a top-level bucket with bucketKey. It performs
+// catalog and row lookups without executing schema-creation DDL so probing a
+// fresh database leaves no empty KV table behind. On PostgreSQL, table
+// existence is checked via pg_catalog.pg_tables so an existing table whose
+// SELECT privilege was revoked fails the row lookup with a permission error
+// rather than reporting the namespace absent.
+func HasRootBucket(ctx context.Context, cfg *Config,
+	bucketKey []byte) (bool, error) {
+
+	if cfg.TableNamePrefix == "" {
+		return false, errors.New("empty table name prefix")
+	}
+	if len(bucketKey) == 0 {
+		return false, nil
+	}
+
+	queryCtx := ctx
+	if cfg.Timeout > 0 {
+		var cancel context.CancelFunc
+		queryCtx, cancel = context.WithTimeout(ctx, cfg.Timeout)
+		defer cancel()
+	}
+
+	dbConn, err := sql.Open(cfg.DriverName, cfg.Dsn)
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		_ = dbConn.Close()
+	}()
+
+	table := fmt.Sprintf("%s_%s", cfg.TableNamePrefix, kvTableName)
+
+	// Check catalog metadata first so probing an uninitialized namespace
+	// returns false instead of failing on a missing table or creating DDL.
+	var tableExists bool
+	if cfg.Schema == "" {
+		err = dbConn.QueryRowContext(
+			queryCtx,
+			"SELECT EXISTS (SELECT 1 FROM sqlite_master "+
+				"WHERE type = 'table' AND name = $1)",
+			table,
+		).Scan(&tableExists)
+	} else {
+		// Query pg_catalog.pg_tables rather than
+		// information_schema.tables so an existing table remains
+		// visible even if SELECT privileges were revoked, allowing the
+		// subsequent row lookup to surface a permission error instead
+		// of falsely reporting the namespace absent.
+		err = dbConn.QueryRowContext(
+			queryCtx,
+			"SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_tables "+
+				"WHERE schemaname = $1 AND tablename = $2)",
+			cfg.Schema, table,
+		).Scan(&tableExists)
+	}
+	if err != nil || !tableExists {
+		return false, err
+	}
+
+	tableInSchema := table
+	if cfg.Schema != "" {
+		tableInSchema = fmt.Sprintf("%s.%s", cfg.Schema, table)
+	}
+
+	// Top-level buckets are stored with a NULL parent_id and a NULL value.
+	var bucketExists bool
+	err = dbConn.QueryRowContext(
+		queryCtx,
+		"SELECT EXISTS (SELECT 1 FROM "+tableInSchema+" WHERE "+
+			parentSelector(nil)+" AND key = $1 AND value IS NULL)",
+		bucketKey,
+	).Scan(&bucketExists)
+	if err != nil {
+		return false, err
+	}
+
+	return bucketExists, nil
 }
 
 // getTimeoutCtx gets a timeout context for database requests.
@@ -262,9 +405,16 @@ func (db *db) executeTransaction(f func(tx walletdb.ReadWriteTx) error,
 		return attemptRollback(kvTx)
 	}
 
-	return sqldb.ExecuteSQLTransactionWithRetry(
+	// We deliberately leave the attempt count unbounded here and rely on
+	// the elapsed time budget instead, so that a long lived contention
+	// burst doesn't cost us a channel link. The quit channel keeps that
+	// budget from holding up shutdown.
+	return sqldb.ExecuteSQLTransactionWithRetryConfig(
 		db.ctx, makeTx, rollbackTx, execTxBody, onBackoff,
-		DefaultNumTxRetries,
+		sqldb.RetryConfig{
+			MaxElapsed: DefaultTxRetryBudget,
+			Quit:       db.quit,
+		},
 	)
 }
 

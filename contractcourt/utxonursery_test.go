@@ -14,10 +14,10 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/chain"
 	"github.com/davecgh/go-spew/spew"
 	"github.com/lightningnetwork/lnd/channeldb"
@@ -693,7 +693,6 @@ func TestRejectedCribTransaction(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
 
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -1074,6 +1073,14 @@ func newMockSweeperFull(t *testing.T) *mockSweeperFull {
 	}
 }
 
+func (s *mockSweeperFull) PublishPreSignedTx(
+	sweep.PreSignedTxRequest) (<-chan sweep.Result, error) {
+
+	c := make(chan sweep.Result, 1)
+
+	return c, nil
+}
+
 func (s *mockSweeperFull) sweepInput(input input.Input,
 	_ sweep.Params) (chan sweep.Result, error) {
 
@@ -1392,8 +1399,6 @@ func TestPatchZeroHeightHint(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		tc := tc
-
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -1636,5 +1641,49 @@ func TestIncubateConfigWitnessTypeSelection(t *testing.T) {
 			}
 			require.Equal(t, tc.expectedOutgoing, outWit)
 		})
+	}
+}
+
+// TestUtxoNurseryRemoveChannelTakesMutex asserts that RemoveChannel acquires
+// UtxoNursery.mu before mutating the nursery store, serializing channel
+// abandonment against concurrent incubation and confirmation handlers.
+func TestUtxoNurseryRemoveChannelTakesMutex(t *testing.T) {
+	t.Parallel()
+
+	cdb, err := channeldb.MakeTestDB(t)
+	require.NoError(t, err)
+
+	ns, err := NewNurseryStore(&chainhash.Hash{}, cdb)
+	require.NoError(t, err)
+
+	u := &UtxoNursery{
+		cfg: &NurseryConfig{
+			Store: ns,
+		},
+	}
+
+	u.mu.Lock()
+
+	removeErr := make(chan error, 1)
+	go func() {
+		removeErr <- u.RemoveChannel(&wire.OutPoint{Index: 1})
+	}()
+
+	select {
+	case err := <-removeErr:
+		t.Fatalf("RemoveChannel did not wait for UtxoNursery.mu: %v",
+			err)
+
+	case <-time.After(250 * time.Millisecond):
+	}
+
+	u.mu.Unlock()
+
+	select {
+	case err := <-removeErr:
+		require.NoError(t, err)
+
+	case <-time.After(time.Minute):
+		t.Fatal("RemoveChannel did not complete")
 	}
 }

@@ -13,12 +13,13 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr/musig2"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/mempool"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/lntest/wait"
@@ -188,6 +189,13 @@ type harnessCfg struct {
 
 	localMusigSession  fn.Option[MusigSession]
 	remoteMusigSession fn.Option[MusigSession]
+
+	chanType  channeldb.ChannelType
+	auxCloser fn.Option[AuxChanCloser]
+	chanInfo  ChanInfo
+
+	deliveryAddrInternalKey func(lnwire.DeliveryAddress) (
+		fn.Option[btcec.PublicKey], error)
 }
 
 // rbfCloserTestHarness is a test harness for the RBF closer.
@@ -342,18 +350,18 @@ func (r *rbfCloserTestHarness) expectShutdownEvents(expect shutdownExpect) {
 		r.chanObserver.On("DisableIncomingAdds").Return(nil)
 	}
 
-	// If a close is in progress, this is an RBF iteration, the link has
-	// already been cleaned up, so we don't expect any assertions, other
-	// than to check the closing state.
+	r.chanObserver.On(
+		"MarkShutdownSent", mock.Anything, expect.isInitiator,
+	).Return(nil)
+
+	// If a close is in progress, this is an RBF iteration, so the link and
+	// graph have already been cleaned up. Persisting the selected script is
+	// still required before the shutdown can be sent.
 	if expect.finalBalances.IsSome() {
 		return
 	}
 
 	r.chanObserver.On("DisableOutgoingAdds").Return(nil)
-
-	r.chanObserver.On(
-		"MarkShutdownSent", mock.Anything, expect.isInitiator,
-	).Return(nil)
 
 	r.chanObserver.On("DisableChannel").Return(nil)
 }
@@ -834,14 +842,16 @@ func (r *rbfCloserTestHarness) assertSingleRemoteRbfIteration(
 	ctx := context.Background()
 
 	// When we receive the signature below, our local state machine should
-	// move to finalize the close.
-	r.expectRemoteCloseFinalized(
-		&localSig, &remoteSig, initEvent.SigMsg.CloseeScript,
-		initEvent.SigMsg.CloserScript,
-		absoluteFee, balanceAfterClose, false,
-	)
-
+	// move to finalize the close. If the caller doesn't send the init event
+	// here, the event that triggers the iteration is already in flight, so
+	// the caller must have registered these expectations before sending it.
 	if sendInit {
+		r.expectRemoteCloseFinalized(
+			&localSig, &remoteSig, initEvent.SigMsg.CloseeScript,
+			initEvent.SigMsg.CloserScript,
+			absoluteFee, balanceAfterClose, false,
+		)
+
 		r.chanCloser.SendEvent(ctx, initEvent)
 	}
 
@@ -978,19 +988,23 @@ func newRbfCloserTestHarness(t *testing.T,
 	}
 
 	env := Environment{
-		ChainParams:           chaincfg.RegressionNetParams,
-		ChanPeer:              *peerPub,
-		ChanPoint:             chanPoint,
-		ChanID:                chanID,
-		Scid:                  scid,
-		DefaultFeeRate:        defaultFeeRate.FeePerVByte(),
-		ThawHeight:            cfg.thawHeight,
-		RemoteUpfrontShutdown: cfg.remoteUpfrontAddr,
-		LocalUpfrontShutdown:  cfg.localUpfrontAddr,
-		NewDeliveryScript:     harness.newAddrFunc,
-		FeeEstimator:          feeEstimator,
-		ChanObserver:          mockObserver,
-		CloseSigner:           mockSigner,
+		ChainParams:             chaincfg.RegressionNetParams,
+		ChanPeer:                *peerPub,
+		ChanPoint:               chanPoint,
+		ChanID:                  chanID,
+		Scid:                    scid,
+		ChanType:                cfg.chanType,
+		DefaultFeeRate:          defaultFeeRate.FeePerVByte(),
+		ThawHeight:              cfg.thawHeight,
+		RemoteUpfrontShutdown:   cfg.remoteUpfrontAddr,
+		LocalUpfrontShutdown:    cfg.localUpfrontAddr,
+		NewDeliveryScript:       harness.newAddrFunc,
+		FeeEstimator:            feeEstimator,
+		ChanObserver:            mockObserver,
+		CloseSigner:             mockSigner,
+		AuxCloser:               cfg.auxCloser,
+		ChanInfo:                cfg.chanInfo,
+		DeliveryAddrInternalKey: cfg.deliveryAddrInternalKey,
 	}
 
 	// If musig sessions are provided, we set them in the environment.
@@ -1387,21 +1401,69 @@ func TestRbfChannelActiveTransitions(t *testing.T) {
 		closeHarness.assertStateTransitions(&CloseFin{})
 	})
 
-	// If we send in a local shutdown event, but fail to get an addr, the
-	// state machine should terminate.
+	// If we send in a local shutdown event without an upfront or explicit
+	// delivery script, channel disablement runs first and a wallet
+	// derivation failure aborts before mutating link adds, persisting
+	// ShutdownInfo, or sending any wire message.
 	t.Run("local_initiated_close_addr_fail", func(t *testing.T) {
+		// Arrange: create a closer with no preset delivery script whose
+		// channel still requires disablement, and configure wallet
+		// script derivation to fail.
 		closeHarness := newCloser(t, &harnessCfg{})
 		defer closeHarness.stopAndAssert()
 
+		closeHarness.chanObserver.On("FinalBalances").Return(
+			fn.None[ShutdownBalances](),
+		).Once()
+		closeHarness.chanObserver.On("DisableChannel").Return(
+			nil,
+		).Once()
 		closeHarness.failNewAddrFunc()
 
-		// We don't specify an upfront shutdown addr, and don't specify
-		// on here in the vent, so we should call new addr, but then
-		// fail.
+		// Act: initiate a local cooperative close so sendShutdownEvents
+		// attempts wallet script derivation after DisableChannel.
+		closeHarness.sendEventAndExpectFailure(
+			ctx, &SendShutdown{}, errfailAddr,
+		)
+
+		// Assert: the closer reported errfailAddr and remained in
+		// ChannelActive without disabling outgoing adds, persisting
+		// ShutdownInfo, or sending messages.
+		closeHarness.assertNoStateTransitions()
+		closeHarness.chanObserver.AssertNotCalled(
+			t, "DisableOutgoingAdds",
+		)
+		closeHarness.chanObserver.AssertNotCalled(
+			t, "MarkShutdownSent", mock.Anything, mock.Anything,
+		)
+		closeHarness.daemonAdapters.AssertNotCalled(
+			t, "SendMessages", mock.Anything, mock.Anything,
+		)
+	})
+
+	// A clean channel without a link can report final balances before its
+	// first shutdown. A persistence failure must prevent the send event
+	// from being emitted even on that fast path.
+	t.Run("local_initiated_close_persist_fail", func(t *testing.T) {
+		closeHarness := newCloser(t, &harnessCfg{
+			localUpfrontAddr: fn.Some(localAddr),
+		})
+		defer closeHarness.stopAndAssert()
+
+		closeHarness.chanObserver.On("FinalBalances").Return(
+			fn.Some(ShutdownBalances{}),
+		)
+		closeHarness.chanObserver.On(
+			"MarkShutdownSent", mock.Anything, true,
+		).Return(errfailAddr)
+
 		closeHarness.sendEventAndExpectFailure(
 			ctx, &SendShutdown{}, errfailAddr,
 		)
 		closeHarness.assertNoStateTransitions()
+		closeHarness.daemonAdapters.AssertNotCalled(
+			t, "SendMessages", mock.Anything, mock.Anything,
+		)
 	})
 
 	// Initiating the shutdown should have us transition to the shutdown
@@ -1586,6 +1648,62 @@ func TestRbfChannelActiveTransitions(t *testing.T) {
 			ctx, shutdownEvent, ErrTaprootShutdownNonceMissing,
 		)
 		closeHarness.assertNoStateTransitions()
+	})
+
+	// If the remote party initiates a shutdown while DisableChannel fails
+	// (for example, before the channel edge exists in the graph), the
+	// failure is logged and the close continues: the state machine derives
+	// and persists one delivery script and moves to ShutdownPending without
+	// reporting an error to the peer.
+	t.Run("remote_initiated_disable_channel_fail", func(t *testing.T) {
+		// Arrange: create a closer with no local upfront shutdown
+		// script so the delivery script is derived, and configure
+		// DisableChannel to fail. The error reporter mock has no
+		// ReportError expectation, so reporting the failure would
+		// fail the test.
+		closeHarness := newCloser(t, &harnessCfg{})
+		defer closeHarness.stopAndAssert()
+
+		closeHarness.chanObserver.On("FinalBalances").Return(
+			fn.None[ShutdownBalances](),
+		)
+		closeHarness.chanObserver.On("NoDanglingUpdates").Return(
+			false,
+		).Maybe()
+		closeHarness.chanObserver.On("DisableChannel").Return(
+			errors.New("edge not found"),
+		).Once()
+		closeHarness.chanObserver.On("DisableOutgoingAdds").Return(
+			nil,
+		).Once()
+		closeHarness.chanObserver.On("DisableIncomingAdds").Return(
+			nil,
+		).Once()
+		closeHarness.chanObserver.On(
+			"MarkShutdownSent", mock.Anything, false,
+		).Return(nil).Once()
+
+		// Act: deliver a valid inbound ShutdownReceived event from the
+		// remote peer.
+		validRemoteAddr := lnwire.DeliveryAddress(append(
+			[]byte{txscript.OP_0, txscript.OP_DATA_20},
+			bytes.Repeat([]byte{0x02}, 20)...,
+		))
+		closeHarness.chanCloser.SendEvent(ctx, &ShutdownReceived{
+			ShutdownScript: validRemoteAddr,
+		})
+
+		// Assert: the closer reached ShutdownPending with the remote
+		// script, and the derived local script was persisted once.
+		closeHarness.assertStateTransitions(&ShutdownPending{})
+		currentState := assertStateT[*ShutdownPending](closeHarness)
+		require.Equal(
+			t, validRemoteAddr,
+			currentState.ShutdownScripts.RemoteDeliveryScript,
+		)
+		closeHarness.chanObserver.AssertNumberOfCalls(
+			t, "MarkShutdownSent", 1,
+		)
 	})
 
 	// Any other event should be ignored.
@@ -1982,7 +2100,14 @@ func TestRbfChannelFlushingTransitions(t *testing.T) {
 
 		// Now we'll send in the channel flushed event, and assert that
 		// this triggers a remote RBF iteration (we process their early
-		// offer and send our sig).
+		// offer and send our sig). The state machine handles the
+		// cached offer on its own goroutine as soon as it sees the
+		// flush event, so all mock expectations must be registered
+		// before the event is sent.
+		closeHarness.expectRemoteCloseFinalized(
+			&localSig, &remoteSig, localAddr, remoteAddr,
+			absoluteFee, absoluteFee, false,
+		)
 		closeHarness.chanCloser.SendEvent(ctx, &flushEvent)
 		closeHarness.assertSingleRemoteRbfIteration(
 			remoteOffer, absoluteFee, absoluteFee, sequence, true,
@@ -3459,4 +3584,330 @@ func TestLocalOfferSentUsesStoredSig(t *testing.T) {
 		"InitRemoteNonce should be called with RemoteCloseeNonce from "+
 			"NonceState (not NextCloseeNonce from ClosingSig)",
 	)
+}
+
+// TestRbfLocalCloseReqBuffering verifies that LocalCloseReq is absorbed across
+// ShutdownPending, ChannelFlushing, and LocalOfferSent without error, and that
+// CancelPendingOffer only retracts a matching buffered bump.
+func TestRbfLocalCloseReqBuffering(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	localBalance := lnwire.NewMSatFromSatoshis(500_000)
+	remoteBalance := lnwire.NewMSatFromSatoshis(500_000)
+	initialRate := chainfee.FeePerKwFloor.FeePerVByte()
+	bumpRate := initialRate * 5
+	bumpAbsFee := btcutil.Amount(5000)
+
+	t.Run("bump_in_shutdown_pending_and_flushing", func(t *testing.T) {
+		startingState := &ShutdownPending{
+			IdealFeeRate: fn.Some(initialRate),
+			ShutdownScripts: ShutdownScripts{
+				LocalDeliveryScript: localAddr,
+			},
+			LocalCloseRequested: true,
+		}
+		closeHarness := newCloser(t, &harnessCfg{
+			initialState: fn.Some[ProtocolState](startingState),
+		})
+		defer closeHarness.stopAndAssert()
+
+		// Send a bump while still in ShutdownPending.
+		closeHarness.chanCloser.SendEvent(ctx, &LocalCloseReq{
+			TargetFeeRate: fn.Some(bumpRate),
+			Seq:           1,
+		})
+		closeHarness.assertStateTransitions(&ShutdownPending{})
+
+		// Receive remote shutdown and transition to ChannelFlushing.
+		closeHarness.expectFinalBalances(fn.None[ShutdownBalances]())
+		closeHarness.expectIncomingAddsDisabled()
+		closeHarness.chanCloser.SendEvent(ctx, &ShutdownReceived{
+			ShutdownScript: remoteAddr,
+		})
+		closeHarness.assertStateTransitions(&ChannelFlushing{})
+
+		// Send another bump while flushing; it should supersede the
+		// previous one.
+		higherRate := bumpRate * 2
+		closeHarness.chanCloser.SendEvent(ctx, &LocalCloseReq{
+			TargetFeeRate: fn.Some(higherRate),
+			Seq:           2,
+		})
+		closeHarness.assertStateTransitions(&ChannelFlushing{})
+
+		// Cancelling the superseded seq must not clear seq 2.
+		closeHarness.chanCloser.SendEvent(ctx, &CancelPendingOffer{
+			Seq: 1,
+		})
+		closeHarness.assertStateTransitions(&ChannelFlushing{})
+
+		// Once flushed, the closer should immediately propose at
+		// higherRate.
+		balanceAfterClose := localBalance.ToSatoshis() - bumpAbsFee
+		flushEvent := &ChannelFlushed{
+			ShutdownBalances: ShutdownBalances{
+				LocalBalance:  localBalance,
+				RemoteBalance: remoteBalance,
+			},
+		}
+		closeHarness.expectHalfSignerIteration(
+			flushEvent, balanceAfterClose, bumpAbsFee, noDustExpect,
+			false,
+		)
+	})
+
+	t.Run("bump_in_shutdown_pending_unpayable_enters_close_err", func(t *testing.T) { //nolint:ll
+		startingState := &ShutdownPending{
+			IdealFeeRate: fn.Some(initialRate),
+			ShutdownScripts: ShutdownScripts{
+				LocalDeliveryScript: localAddr,
+			},
+		}
+		closeHarness := newCloser(t, &harnessCfg{
+			initialState: fn.Some[ProtocolState](startingState),
+		})
+		defer closeHarness.stopAndAssert()
+
+		closeHarness.chanCloser.SendEvent(ctx, &LocalCloseReq{
+			TargetFeeRate: fn.Some(bumpRate),
+			Seq:           1,
+		})
+		closeHarness.assertStateTransitions(&ShutdownPending{})
+
+		closeHarness.expectFinalBalances(fn.None[ShutdownBalances]())
+		closeHarness.expectIncomingAddsDisabled()
+		closeHarness.chanCloser.SendEvent(ctx, &ShutdownReceived{
+			ShutdownScript: remoteAddr,
+		})
+		closeHarness.assertStateTransitions(&ChannelFlushing{})
+
+		closeHarness.expectFeeEstimate(bumpAbsFee, 2)
+		closeHarness.chanCloser.SendEvent(ctx, &ChannelFlushed{
+			ShutdownBalances: ShutdownBalances{
+				LocalBalance:  0,
+				RemoteBalance: remoteBalance,
+			},
+		})
+		closeHarness.assertStateTransitions(
+			&ClosingNegotiation{}, &ClosingNegotiation{},
+		)
+		negState := assertStateT[*ClosingNegotiation](closeHarness)
+		_, isCloseErr := negState.PeerState.GetForParty(
+			lntypes.Local,
+		).(*CloseErr)
+		require.True(t, isCloseErr)
+	})
+
+	t.Run("bump_in_local_offer_sent_fires_after_sig", func(t *testing.T) {
+		closeTerms := &CloseChannelTerms{
+			ShutdownScripts: ShutdownScripts{
+				LocalDeliveryScript:  localAddr,
+				RemoteDeliveryScript: remoteAddr,
+			},
+			ShutdownBalances: ShutdownBalances{
+				LocalBalance:  localBalance,
+				RemoteBalance: remoteBalance,
+			},
+		}
+		startingState := &ClosingNegotiation{
+			PeerState: lntypes.Dual[AsymmetricPeerState]{
+				Local: &LocalOfferSent{
+					CloseChannelTerms: closeTerms,
+					ProposedFee:       1000,
+					ProposedFeeRate:   initialRate,
+					LocalSig:          localSigWire,
+				},
+				Remote: &RemoteCloseStart{
+					CloseChannelTerms: closeTerms,
+				},
+			},
+			CloseChannelTerms: closeTerms,
+		}
+		closeHarness := newCloser(t, &harnessCfg{
+			initialState: fn.Some[ProtocolState](startingState),
+		})
+		defer closeHarness.stopAndAssert()
+
+		// Buffer a bump while awaiting the peer's ClosingSig.
+		closeHarness.chanCloser.SendEvent(ctx, &LocalCloseReq{
+			TargetFeeRate: fn.Some(bumpRate),
+			Seq:           7,
+		})
+		closeHarness.assertStateTransitions(&ClosingNegotiation{})
+
+		// Completing the first round should broadcast tx 1 and
+		// immediately emit a second offer at bumpRate.
+		closeHarness.expectCloseFinalized(
+			&localSig, &remoteSig, localAddr, remoteAddr, 1000,
+			localBalance.ToSatoshis()-1000, true,
+		)
+		balanceAfterBump := localBalance.ToSatoshis() - bumpAbsFee
+		closeHarness.expectFeeEstimate(bumpAbsFee, 1)
+		closeHarness.expectNewCloseSig(
+			localAddr, remoteAddr, bumpAbsFee, balanceAfterBump,
+		)
+		closeHarness.expectMsgSent(singleMsgMatcher(
+			func(cc *lnwire.ClosingComplete) bool {
+				return cc.FeeSatoshis == bumpAbsFee
+			},
+		))
+
+		closeHarness.chanCloser.SendEvent(ctx, &LocalSigReceived{
+			SigMsg: lnwire.ClosingSig{
+				CloserScript: localAddr,
+				CloseeScript: remoteAddr,
+				ClosingSigs: lnwire.ClosingSigs{
+					CloserAndClosee: newSigTlv[tlv.TlvType3]( //nolint:ll
+						remoteWireSig,
+					),
+				},
+			},
+		})
+		closeHarness.assertStateTransitions(
+			&ClosingNegotiation{}, &ClosingNegotiation{},
+			&ClosingNegotiation{},
+		)
+		negState := assertStateT[*ClosingNegotiation](closeHarness)
+		offerSent, ok := negState.PeerState.GetForParty(
+			lntypes.Local,
+		).(*LocalOfferSent)
+		require.True(t, ok)
+		require.Equal(t, bumpAbsFee, offerSent.ProposedFee)
+		require.Equal(t, bumpRate, offerSent.ProposedFeeRate)
+		closeHarness.waitForMsgSent()
+	})
+
+	t.Run("cancelled_bump_in_local_offer_sent_not_offered", func(t *testing.T) { //nolint:ll
+		closeTerms := &CloseChannelTerms{
+			ShutdownScripts: ShutdownScripts{
+				LocalDeliveryScript:  localAddr,
+				RemoteDeliveryScript: remoteAddr,
+			},
+			ShutdownBalances: ShutdownBalances{
+				LocalBalance:  localBalance,
+				RemoteBalance: remoteBalance,
+			},
+		}
+		startingState := &ClosingNegotiation{
+			PeerState: lntypes.Dual[AsymmetricPeerState]{
+				Local: &LocalOfferSent{
+					CloseChannelTerms: closeTerms,
+					ProposedFee:       1000,
+					ProposedFeeRate:   initialRate,
+					LocalSig:          localSigWire,
+				},
+				Remote: &RemoteCloseStart{
+					CloseChannelTerms: closeTerms,
+				},
+			},
+			CloseChannelTerms: closeTerms,
+		}
+		closeHarness := newCloser(t, &harnessCfg{
+			initialState: fn.Some[ProtocolState](startingState),
+		})
+		defer closeHarness.stopAndAssert()
+
+		closeHarness.chanCloser.SendEvent(ctx, &LocalCloseReq{
+			TargetFeeRate: fn.Some(bumpRate),
+			Seq:           9,
+		})
+		closeHarness.assertStateTransitions(&ClosingNegotiation{})
+		closeHarness.chanCloser.SendEvent(ctx, &CancelPendingOffer{
+			Seq: 9,
+		})
+		closeHarness.assertStateTransitions(&ClosingNegotiation{})
+
+		closeHarness.expectCloseFinalized(
+			&localSig, &remoteSig, localAddr, remoteAddr, 1000,
+			localBalance.ToSatoshis()-1000, true,
+		)
+		closeHarness.chanCloser.SendEvent(ctx, &LocalSigReceived{
+			SigMsg: lnwire.ClosingSig{
+				CloserScript: localAddr,
+				CloseeScript: remoteAddr,
+				ClosingSigs: lnwire.ClosingSigs{
+					CloserAndClosee: newSigTlv[tlv.TlvType3]( //nolint:ll
+						remoteWireSig,
+					),
+				},
+			},
+		})
+		closeHarness.assertLocalClosePending()
+		closeHarness.assertNoStateTransitions()
+	})
+}
+
+// TestRbfShutdownContinuesOnDisableChannelErr verifies that an RBF cooperative
+// close continues to ShutdownPending and sends a single Shutdown message when
+// DisableChannel fails (for example, when a private channel edge is not yet
+// recorded in the graph).
+func TestRbfShutdownContinuesOnDisableChannelErr(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: configure an active channel closer with an upfront shutdown
+	// script, mock DisableChannel to fail with an edge-not-found error
+	// while channel suspension and persistence hooks succeed, and require
+	// exactly one outbound Shutdown message carrying localAddr.
+	ctx := t.Context()
+	feeRate := chainfee.SatPerVByte(1000)
+
+	closeHarness := newCloser(t, &harnessCfg{
+		localUpfrontAddr: fn.Some(localAddr),
+	})
+	defer closeHarness.stopAndAssert()
+
+	closeHarness.chanObserver.On(
+		"FinalBalances",
+	).Return(fn.None[ShutdownBalances]()).Once()
+
+	closeHarness.chanObserver.On(
+		"NoDanglingUpdates",
+	).Return(true).Once()
+
+	closeHarness.chanObserver.On(
+		"DisableChannel",
+	).Return(errors.New("edge not found")).Once()
+
+	closeHarness.chanObserver.On(
+		"DisableOutgoingAdds",
+	).Return(nil).Once()
+
+	closeHarness.chanObserver.On(
+		"MarkShutdownSent",
+		[]byte(localAddr),
+		true,
+	).Return(nil).Once()
+
+	shutdownMatcher := singleMsgMatcher(func(msg *lnwire.Shutdown) bool {
+		return bytes.Equal(msg.Address, localAddr)
+	})
+	closeHarness.daemonAdapters.On(
+		"SendMessages",
+		closeHarness.peerPub,
+		mock.MatchedBy(shutdownMatcher),
+	).Return(nil).Once()
+
+	// Act: trigger a locally initiated shutdown request from ChannelActive.
+	closeHarness.chanCloser.SendEvent(
+		ctx,
+		&SendShutdown{
+			IdealFeeRate: feeRate,
+		},
+	)
+
+	// Assert: the FSM transitions cleanly to ShutdownPending with the
+	// expected fee rate and delivery script, and the single Shutdown
+	// message is dispatched without aborting the close.
+	closeHarness.assertStateTransitions(&ShutdownPending{})
+	currentState := assertStateT[*ShutdownPending](closeHarness)
+	require.Equal(
+		t, feeRate, currentState.IdealFeeRate.UnsafeFromSome(),
+	)
+	require.Equal(
+		t, localAddr,
+		currentState.ShutdownScripts.LocalDeliveryScript,
+	)
+
+	closeHarness.waitForMsgSent()
 }

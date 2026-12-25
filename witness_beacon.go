@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/contractcourt"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/graph/db/models"
@@ -20,6 +21,13 @@ type preimageSubscriber struct {
 	updateChan chan lntypes.Preimage
 
 	quit chan struct{}
+}
+
+// preimageSignalSubscriber represents a passive subscription that receives
+// coalesced wake-up signals when matching preimages are discovered.
+type preimageSignalSubscriber struct {
+	hashes fn.Set[lntypes.Hash]
+	notify chan struct{}
 }
 
 type witnessCache interface {
@@ -41,8 +49,9 @@ type preimageBeacon struct {
 
 	wCache witnessCache
 
-	clientCounter uint64
-	subscribers   map[uint64]*preimageSubscriber
+	clientCounter     uint64
+	subscribers       map[uint64]*preimageSubscriber
+	signalSubscribers map[uint64]*preimageSignalSubscriber
 
 	interceptor func(htlcswitch.InterceptedForward) error
 
@@ -58,13 +67,14 @@ func newPreimageBeacon(wCache witnessCache,
 		interceptor:       interceptor,
 		cancelInterceptor: cancelInterceptor,
 		subscribers:       make(map[uint64]*preimageSubscriber),
+		signalSubscribers: make(map[uint64]*preimageSignalSubscriber),
 	}
 }
 
 // SubscribeUpdates returns a channel that will be sent upon *each* time a new
 // preimage is discovered.
 func (p *preimageBeacon) SubscribeUpdates(
-	chanID lnwire.ShortChannelID, htlc *channeldb.HTLC,
+	chanID lnwire.ShortChannelID, htlc *chanstate.HTLC,
 	payload *hop.Payload,
 	nextHopOnionBlob []byte) (*contractcourt.WitnessSubscription, error) {
 
@@ -151,6 +161,37 @@ func (p *preimageBeacon) SubscribeUpdates(
 	return sub, nil
 }
 
+// SubscribePreimages returns a passive, coalesced wake-up channel signaled
+// whenever a preimage matching any of hashes is added to the beacon (or any
+// preimage if hashes is empty), without notifying the HTLC interceptor.
+func (p *preimageBeacon) SubscribePreimages(
+	hashes ...lntypes.Hash) (<-chan struct{}, func()) {
+
+	p.Lock()
+	clientID := p.clientCounter
+	sub := &preimageSignalSubscriber{
+		hashes: fn.NewSet(hashes...),
+		notify: make(chan struct{}, 1),
+	}
+	p.signalSubscribers[clientID] = sub
+	p.clientCounter++
+	p.Unlock()
+
+	srvrLog.Debugf("Creating passive witness beacon subscriber, id=%v",
+		clientID)
+
+	var cancelOnce sync.Once
+	cancel := func() {
+		cancelOnce.Do(func() {
+			p.Lock()
+			delete(p.signalSubscribers, clientID)
+			p.Unlock()
+		})
+	}
+
+	return sub.notify, cancel
+}
+
 // LookupPreimage attempts to lookup a preimage in the global cache.  True is
 // returned for the second argument if the preimage is found.
 func (p *preimageBeacon) LookupPreimage(
@@ -215,10 +256,37 @@ func (p *preimageBeacon) AddPreimages(preimages ...lntypes.Preimage) error {
 		}(client)
 	}
 
+	// Signal passive subscribers with a non-blocking coalesced wake-up so
+	// slow subscribers never accumulate blocked delivery goroutines.
+	for _, sub := range p.signalSubscribers {
+		if sub.hashes.IsEmpty() {
+			select {
+			case sub.notify <- struct{}{}:
+			default:
+			}
+
+			continue
+		}
+
+		for _, preimage := range preimageCopies {
+			if sub.hashes.Contains(preimage.Hash()) {
+				select {
+				case sub.notify <- struct{}{}:
+				default:
+				}
+
+				break
+			}
+		}
+	}
+
 	srvrLog.Debugf("Added %d preimage(s) to witness cache",
 		len(preimageCopies))
 
 	return nil
 }
 
-var _ contractcourt.WitnessBeacon = (*preimageBeacon)(nil)
+var (
+	_ contractcourt.WitnessBeacon  = (*preimageBeacon)(nil)
+	_ contractcourt.PreimageStream = (*preimageBeacon)(nil)
+)

@@ -48,8 +48,8 @@ func newBucketIDKey(parentID *int64, key []byte) bucketIDKey {
 // transaction's own writes, as it reads from a single snapshot. Creating a
 // bucket adds it to the cache. Deleting a bucket cascades to an unknown set of
 // sub-buckets, and SQLite may hand out the ids of deleted buckets again, so a
-// delete clears the whole cache. Values can't replace buckets or be replaced
-// by them, so writing values never affects cached ids.
+// delete clears the whole cache. A successful Put establishes that the
+// key holds a value, so we also invalidate any conflicting bucket id.
 type bucketIDCache struct {
 	// ids maps a bucket to its id. A nil id records that the bucket does
 	// not exist.
@@ -97,6 +97,31 @@ func (c *bucketIDCache) put(parentID *int64, key []byte, id *int64) {
 	}
 
 	c.ids[cacheKey] = id
+}
+
+// invalidateOnValuePut drops cached bucket ids if a Put succeeds on a key that
+// was previously cached as a bucket. Clear the whole cache in that case
+// because any cached descendants would also be stale.
+//
+// If another transaction deleted the bucket after our snapshot, Put already
+// fails with a serialization error at both isolation levels: at REPEATABLE
+// READ through the row lock in the upsert, and at SERIALIZABLE through
+// Postgres' conflict detection. We keep the eviction as a defensive measure,
+// so the cache never reports a bucket for a key that this transaction has
+// overwritten with a value.
+func (c *bucketIDCache) invalidateOnValuePut(parentID *int64, key []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if len(c.ids) == 0 {
+		return
+	}
+
+	cacheKey := newBucketIDKey(parentID, key)
+	if id, ok := c.ids[cacheKey]; ok && id != nil {
+		clear(c.ids)
+		c.ids[cacheKey] = nil
+	}
 }
 
 // clear drops all cached bucket ids.

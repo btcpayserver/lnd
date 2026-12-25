@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"math/rand"
 	"reflect"
 	"testing"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/keychain"
 	"github.com/lightningnetwork/lnd/lnwire"
@@ -161,7 +163,6 @@ func TestApplyBlindedPathPolicyBuffer(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -207,13 +208,131 @@ func TestBlindedPathAccumulatedPolicyCalc(t *testing.T) {
 	// Alice's minimum final expiry delta is chosen to be 12.
 	aliceMinFinalExpDelta := uint16(12)
 
-	totalBase, totalRate, totalCLTVDelta := calcBlindedPathPolicies(
+	totalBase, totalRate, totalCLTVDelta, err := calcBlindedPathPolicies(
 		hopPolicies, aliceMinFinalExpDelta,
 	)
+	require.NoError(t, err)
 
-	require.Equal(t, lnwire.MilliSatoshi(201), totalBase)
+	require.EqualValues(t, 201, totalBase)
 	require.EqualValues(t, 1001, totalRate)
 	require.EqualValues(t, 300, totalCLTVDelta)
+}
+
+// TestCalcBlindedPathPoliciesFeeOverflow asserts that the accumulated
+// fee base and rate of a blinded route are calculated exactly up to the
+// maximum value of the uint32 invoice fields, and that a path whose aggregate
+// fees cannot be represented exactly is rejected instead of being advertised
+// with under-reported fees.
+func TestCalcBlindedPathPoliciesFeeOverflow(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		policies     []*record.PaymentRelayInfo
+		expectedBase uint32
+		expectedRate uint32
+		expectedErr  string
+	}{
+		{
+			// 2 x 2750 ppm sums past ~4295 ppm, where the uint32
+			// rate calculation wrapped to 1213.
+			name: "fee rate above uint32 range",
+			policies: []*record.PaymentRelayInfo{
+				{FeeRate: 2750, BaseFee: 1100},
+				{FeeRate: 2750, BaseFee: 1100},
+			},
+			expectedBase: 2204,
+			expectedRate: 5508,
+		},
+		{
+			// A single 5000 msat base fee already exceeds the
+			// uint32 range once scaled by one million.
+			name: "base fee above uint32 range",
+			policies: []*record.PaymentRelayInfo{
+				{FeeRate: 1, BaseFee: 5000},
+				{FeeRate: 1, BaseFee: 5000},
+			},
+			expectedBase: 10001,
+			expectedRate: 3,
+		},
+		{
+			name: "aggregate base fee equal to max uint32",
+			policies: []*record.PaymentRelayInfo{
+				{BaseFee: 1},
+				{BaseFee: math.MaxUint32 - 1},
+			},
+			expectedBase: math.MaxUint32,
+		},
+		{
+			// 4294962999 + 1 + ceil(4294962999 * 1 / 1e6)
+			// = 4294967295.
+			name: "aggregate fee rate equal to max uint32",
+			policies: []*record.PaymentRelayInfo{
+				{FeeRate: 1},
+				{FeeRate: 4294962999},
+			},
+			expectedRate: math.MaxUint32,
+		},
+		{
+			name: "aggregate base fee one above max uint32",
+			policies: []*record.PaymentRelayInfo{
+				{BaseFee: 2},
+				{BaseFee: math.MaxUint32 - 1},
+			},
+			expectedErr: "aggregate base fee of 4294967296 msat " +
+				"exceeds",
+		},
+		{
+			// 4294963000 + 1 + ceil(4294963000 * 1 / 1e6)
+			// = 4294967296.
+			name: "aggregate fee rate one above max uint32",
+			policies: []*record.PaymentRelayInfo{
+				{FeeRate: 1},
+				{FeeRate: 4294963000},
+			},
+			expectedErr: "aggregate fee rate of 4294967296 ppm " +
+				"exceeds",
+		},
+		{
+			// The hop base fee scaled by one million doesn't fit
+			// in a uint64.
+			name: "base fee uint64 overflow",
+			policies: []*record.PaymentRelayInfo{
+				{BaseFee: math.MaxUint64 / 1_000_000 * 2},
+			},
+			expectedErr: "aggregate base fee overflows uint64",
+		},
+		{
+			// Two valid uint32 fee rates whose product plus their
+			// scaled sum doesn't fit in a uint64.
+			name: "fee rate uint64 overflow",
+			policies: []*record.PaymentRelayInfo{
+				{FeeRate: math.MaxUint32},
+				{FeeRate: math.MaxUint32},
+			},
+			expectedErr: "aggregate fee rate overflows uint64",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			totalBase, totalRate, _, err := calcBlindedPathPolicies(
+				test.policies, 12,
+			)
+			if test.expectedErr != "" {
+				require.ErrorIs(t, err, errInvalidBlindedPath)
+				require.ErrorContains(t, err, test.expectedErr)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, test.expectedBase, totalBase)
+			require.Equal(t, test.expectedRate, totalRate)
+		})
+	}
 }
 
 // TestPadBlindedHopInfo asserts that the padding of blinded hop data is done
@@ -351,7 +470,6 @@ func TestPadBlindedHopInfo(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -815,9 +933,20 @@ func TestBuildBlindedPathWithDummyHops(t *testing.T) {
 
 	path := paths[0]
 
-	// Check that all the accumulated policy values are correct.
-	require.EqualValues(t, 403, path.FeeBaseMsat)
-	require.EqualValues(t, 2003, path.FeeRate)
+	// Dummy hops have zero fees, so the accumulated fees are those of the
+	// two real hops only. The CLTV delta still includes the dummy hops.
+	realRelayInfo := &record.PaymentRelayInfo{
+		FeeRate:         500,
+		BaseFee:         100,
+		CltvExpiryDelta: 144,
+	}
+	realBase, realRate, _, err := calcBlindedPathPolicies(
+		[]*record.PaymentRelayInfo{realRelayInfo, realRelayInfo}, 12,
+	)
+	require.NoError(t, err)
+
+	require.EqualValues(t, realBase, path.FeeBaseMsat)
+	require.EqualValues(t, realRate, path.FeeRate)
 	require.EqualValues(t, 588, path.CltvExpiryDelta)
 	require.EqualValues(t, 1000, path.HTLCMinMsat)
 	require.EqualValues(t, lnwire.MaxMilliSatoshi, path.HTLCMaxMsat)
@@ -895,7 +1024,9 @@ func TestBuildBlindedPathWithDummyHops(t *testing.T) {
 		t, privA, blindingPoint, hop.CipherText,
 	)
 	require.True(t, data.ShortChannelID.IsNone())
-	require.True(t, data.RelayInfo.IsSome())
+	require.Equal(t, record.PaymentRelayInfo{
+		CltvExpiryDelta: 144,
+	}, data.RelayInfo.UnwrapOrFail(t).Val)
 	require.True(t, data.Constraints.IsSome())
 	require.Equal(t, pkA, data.NextNodeID.UnwrapOrFail(t).Val)
 
@@ -906,7 +1037,9 @@ func TestBuildBlindedPathWithDummyHops(t *testing.T) {
 		t, privA, blindingPoint, hop.CipherText,
 	)
 	require.True(t, data.ShortChannelID.IsNone())
-	require.True(t, data.RelayInfo.IsSome())
+	require.Equal(t, record.PaymentRelayInfo{
+		CltvExpiryDelta: 144,
+	}, data.RelayInfo.UnwrapOrFail(t).Val)
 	require.True(t, data.Constraints.IsSome())
 	require.Equal(t, pkA, data.NextNodeID.UnwrapOrFail(t).Val)
 
@@ -993,6 +1126,52 @@ func TestBuildBlindedPathWithDummyHops(t *testing.T) {
 	require.Len(t, paths, 1)
 }
 
+// TestBuildBlindedPathDummyHopsNoRealHops asserts that the dummy hops have
+// zero fees when we are the introduction node, even though the default dummy
+// hop policy has non-zero fees. The dummy hops keep the buffered default CLTV
+// delta.
+func TestBuildBlindedPathDummyHopsNoRealHops(t *testing.T) {
+	t.Parallel()
+
+	privKey, _ := btcec.PrivKeyFromBytes([]byte{1})
+
+	cfg := envelopePathCfg(2, nil)
+	cfg.AddPolicyBuffer = func(p *BlindedHopPolicy) (*BlindedHopPolicy,
+		error) {
+
+		return AddPolicyBuffer(p, 1.5, 1)
+	}
+
+	// The amount must cover the buffered MinHTLCMsat, otherwise the
+	// buffered policy is not used.
+	cfg.ValueMsat = 10_000
+
+	paths, err := BuildBlindedPaymentPaths(cfg)
+	require.NoError(t, err)
+	require.Len(t, paths, 1)
+
+	// The default CLTV delta of 50 is buffered to 75 for each of the two
+	// dummy hops, on top of the final CLTV delta of 12.
+	path := paths[0]
+	require.Len(t, path.Hops, 3)
+	require.Zero(t, path.FeeBaseMsat)
+	require.Zero(t, path.FeeRate)
+	require.EqualValues(t, 12+2*75, path.CltvExpiryDelta)
+
+	// Each dummy hop carries only the buffered CLTV delta and no fees.
+	ephem := path.FirstEphemeralBlindingPoint
+	for _, hop := range path.Hops[:2] {
+		var data *record.BlindedRouteData
+		data, ephem = decryptAndDecodeHopData(
+			t, privKey, ephem, hop.CipherText,
+		)
+
+		require.Equal(t, record.PaymentRelayInfo{
+			CltvExpiryDelta: 75,
+		}, data.RelayInfo.UnwrapOrFail(t).Val)
+	}
+}
+
 // TestSingleHopBlindedPath tests that blinded path construction is done
 // correctly for the case where the destination node is also the introduction
 // node.
@@ -1039,6 +1218,96 @@ func TestSingleHopBlindedPath(t *testing.T) {
 	require.EqualValues(t, 12, path.CltvExpiryDelta)
 }
 
+// TestBuildBlindedPathSkipsFeeOverflow asserts that a candidate route whose
+// aggregate fees cannot be represented in the invoice is skipped, while the
+// other usable candidates are still turned into blinded paths.
+func TestBuildBlindedPathSkipsFeeOverflow(t *testing.T) {
+	t.Parallel()
+
+	// Alice receives via two single-hop candidate routes: one through
+	// Carol, whose base fee doesn't fit in the uint32 invoice field, and
+	// one through Bob with ordinary fees.
+	var (
+		_, pkC = btcec.PrivKeyFromBytes([]byte{1})
+		_, pkB = btcec.PrivKeyFromBytes([]byte{2})
+		_, pkA = btcec.PrivKeyFromBytes([]byte{3})
+
+		carol = route.NewVertex(pkC)
+		bob   = route.NewVertex(pkB)
+		alice = route.NewVertex(pkA)
+
+		chanCA = uint64(1)
+		chanBA = uint64(2)
+	)
+
+	routes := []*route.Route{
+		{
+			SourcePubKey: carol,
+			Hops: []*route.Hop{{
+				PubKeyBytes: alice,
+				ChannelID:   chanCA,
+			}},
+		},
+		{
+			SourcePubKey: bob,
+			Hops: []*route.Hop{{
+				PubKeyBytes: alice,
+				ChannelID:   chanBA,
+			}},
+		},
+	}
+
+	policies := map[uint64]*models.ChannelEdgePolicy{
+		chanCA: {
+			ChannelID:   chanCA,
+			ToNode:      alice,
+			FeeBaseMSat: math.MaxUint32 + 1,
+			MaxHTLC:     1_000_000,
+		},
+		chanBA: {
+			ChannelID:                 chanBA,
+			ToNode:                    alice,
+			FeeBaseMSat:               100,
+			FeeProportionalMillionths: 500,
+			TimeLockDelta:             144,
+			MaxHTLC:                   1_000_000,
+		},
+	}
+
+	paths, err := BuildBlindedPaymentPaths(&BuildBlindedPathCfg{
+		FindRoutes: func(_ lnwire.MilliSatoshi) ([]*route.Route,
+			error) {
+
+			return routes, nil
+		},
+		FetchChannelEdgesByID: func(chanID uint64) (
+			*models.ChannelEdgeInfo, *models.ChannelEdgePolicy,
+			*models.ChannelEdgePolicy, error) {
+
+			return nil, policies[chanID], nil, nil
+		},
+		BestHeight: func() (uint32, error) {
+			return 1000, nil
+		},
+		AddPolicyBuffer: func(p *BlindedHopPolicy) (*BlindedHopPolicy,
+			error) {
+
+			return p, nil
+		},
+		PathID:                  []byte{1, 2, 3},
+		ValueMsat:               1000,
+		MinFinalCLTVExpiryDelta: 12,
+		BlocksUntilExpiry:       200,
+	})
+	require.NoError(t, err)
+
+	// Only the path through Bob is returned.
+	require.Len(t, paths, 1)
+	require.True(t, paths[0].Hops[0].BlindedNodePub.IsEqual(pkB))
+	require.EqualValues(t, 100, paths[0].FeeBaseMsat)
+	require.EqualValues(t, 500, paths[0].FeeRate)
+}
+
 func decryptAndDecodeHopData(t *testing.T, priv *btcec.PrivateKey,
 	ephem *btcec.PublicKey, cipherText []byte) (*record.BlindedRouteData,
 	*btcec.PublicKey) {
@@ -1058,4 +1327,165 @@ func decryptAndDecodeHopData(t *testing.T, priv *btcec.PrivateKey,
 	require.NoError(t, err)
 
 	return routeData, nextEphem
+}
+
+// TestBuildBlindedPathInvoiceEnvelope verifies that only the final hop of a
+// blinded path carries the invoice envelope.
+func TestBuildBlindedPathInvoiceEnvelope(t *testing.T) {
+	t.Parallel()
+
+	privKey, _ := btcec.PrivKeyFromBytes([]byte{1})
+	envelope := []byte{4, 5, 6}
+
+	paths, err := BuildBlindedPaymentPaths(envelopePathCfg(2, envelope))
+	require.NoError(t, err)
+	require.Len(t, paths, 1)
+
+	hops := paths[0].Hops
+	ephem := paths[0].FirstEphemeralBlindingPoint
+	for i, hop := range hops {
+		var data *record.BlindedRouteData
+		data, ephem = decryptAndDecodeHopData(
+			t, privKey, ephem, hop.CipherText,
+		)
+
+		if i < len(hops)-1 {
+			require.True(t, data.InvoiceEnvelope.IsNone())
+			continue
+		}
+		require.Equal(
+			t, envelope, data.InvoiceEnvelope.UnwrapOrFailV(t),
+		)
+	}
+}
+
+// envelopePathCfg returns a config for paths of the local node padded to
+// numHops+1 hops, with the given invoice envelope in the final hop.
+func envelopePathCfg(numHops uint8, envelope []byte) *BuildBlindedPathCfg {
+	_, pubKey := btcec.PrivKeyFromBytes([]byte{1})
+	self := route.NewVertex(pubKey)
+
+	return &BuildBlindedPathCfg{
+		FindRoutes: func(_ lnwire.MilliSatoshi) ([]*route.Route,
+			error) {
+
+			return []*route.Route{{SourcePubKey: self}}, nil
+		},
+		FetchOurOpenChannels: func() ([]*chanstate.OpenChannel,
+			error) {
+
+			return []*chanstate.OpenChannel{{
+				Capacity: 1_000_000,
+			}}, nil
+		},
+		BestHeight: func() (uint32, error) {
+			return 1000, nil
+		},
+		AddPolicyBuffer: func(p *BlindedHopPolicy) (
+			*BlindedHopPolicy, error) {
+
+			return p, nil
+		},
+		PathID:                  []byte{1, 2, 3},
+		InvoiceEnvelope:         envelope,
+		ValueMsat:               1000,
+		MinFinalCLTVExpiryDelta: 12,
+		BlocksUntilExpiry:       200,
+		MinNumHops:              numHops,
+		DefaultDummyHopPolicy: &BlindedHopPolicy{
+			CLTVExpiryDelta: 50,
+			FeeRate:         100,
+			BaseFee:         100,
+			MinHTLCMsat:     1000,
+			MaxHTLCMsat:     lnwire.MaxMilliSatoshi,
+		},
+	}
+}
+
+// TestBuildBlindedPathEnvelopeOnionBudget verifies that a path with an
+// invoice envelope is dropped when its blinded hops leave less than the
+// reserve of the payer's onion. A path without an envelope is not checked.
+func TestBuildBlindedPathEnvelopeOnionBudget(t *testing.T) {
+	t.Parallel()
+
+	maxSize := uint64(sphinx.MaxRoutingPayloadSize - payerOnionReserve)
+
+	// A single hop spends 123 onion bytes besides its envelope, so an
+	// envelope of 882 bytes fills the budget exactly. An invoice envelope
+	// has 151 bytes with the field sizes that TestSize pins.
+	tests := []struct {
+		name        string
+		numHops     uint8
+		envelopeLen int
+		wantHops    int
+		atBudget    bool
+	}{
+		{
+			name:        "three hops with an invoice envelope",
+			numHops:     2,
+			envelopeLen: 151,
+			wantHops:    3,
+		},
+		{
+			name:        "envelope at the budget",
+			envelopeLen: 882,
+			wantHops:    1,
+			atBudget:    true,
+		},
+		{
+			name:        "envelope one byte over the budget",
+			envelopeLen: 883,
+		},
+		{
+			name:     "no envelope over the budget",
+			numHops:  10,
+			wantHops: 11,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var envelope []byte
+			if tc.envelopeLen > 0 {
+				envelope = bytes.Repeat(
+					[]byte{1}, tc.envelopeLen,
+				)
+			}
+
+			paths, err := BuildBlindedPaymentPaths(
+				envelopePathCfg(tc.numHops, envelope),
+			)
+			if tc.wantHops == 0 {
+				require.ErrorContains(
+					t, err, "could not build any blinded "+
+						"paths",
+				)
+
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, paths, 1)
+			require.Len(t, paths[0].Hops, tc.wantHops)
+
+			if envelope == nil {
+				return
+			}
+
+			path := paths[0]
+			blindedPath := &sphinx.BlindedPath{
+				BlindingPoint: path.FirstEphemeralBlindingPoint,
+				BlindedHops:   path.Hops,
+			}
+			size := blindedPathOnionSize(
+				blindedPath, 1000, 1000+200+12,
+			)
+			if tc.atBudget {
+				require.Equal(t, maxSize, size)
+			} else {
+				require.Less(t, size, maxSize)
+			}
+		})
+	}
 }

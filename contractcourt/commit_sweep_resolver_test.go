@@ -1,13 +1,15 @@
 package contractcourt
 
 import (
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/kvdb"
@@ -120,6 +122,20 @@ type mockSweeper struct {
 	createSweepTxChan chan *wire.MsgTx
 
 	deadlines []int
+	budgets   []btcutil.Amount
+
+	// preSignedReqs records every pre-signed tx handed to the sweeper.
+	preSignedReqs chan sweep.PreSignedTxRequest
+
+	// preSignedErr, if set, is returned synchronously by
+	// PublishPreSignedTx.
+	preSignedErr error
+
+	raiseMu         sync.Mutex
+	raisedOutpoints []wire.OutPoint
+	raisedParams    []sweep.Params
+	raiseAnchorErr  map[wire.OutPoint]error
+	raisedChan      chan sweep.Params
 }
 
 func newMockSweeper() *mockSweeper {
@@ -128,8 +144,29 @@ func newMockSweeper() *mockSweeper {
 		updatedInputs:     make(chan wire.OutPoint),
 		sweepTx:           &wire.MsgTx{},
 		createSweepTxChan: make(chan *wire.MsgTx),
+		preSignedReqs:     make(chan sweep.PreSignedTxRequest, 3),
 		deadlines:         []int{},
+		budgets:           []btcutil.Amount{},
+		raisedChan:        make(chan sweep.Params, 8),
 	}
+}
+
+func (s *mockSweeper) PublishPreSignedTx(
+	req sweep.PreSignedTxRequest) (<-chan sweep.Result, error) {
+
+	if s.preSignedErr != nil {
+		return nil, s.preSignedErr
+	}
+
+	s.preSignedReqs <- req
+
+	result := make(chan sweep.Result, 1)
+	result <- sweep.Result{
+		Tx:  s.sweepTx,
+		Err: s.sweepErr,
+	}
+
+	return result, nil
 }
 
 func (s *mockSweeper) SweepInput(input input.Input, params sweep.Params) (
@@ -141,6 +178,7 @@ func (s *mockSweeper) SweepInput(input input.Input, params sweep.Params) (
 	params.DeadlineHeight.WhenSome(func(d int32) {
 		s.deadlines = append(s.deadlines, int(d))
 	})
+	s.budgets = append(s.budgets, params.Budget)
 
 	result := make(chan sweep.Result, 1)
 	result <- sweep.Result{
@@ -156,6 +194,21 @@ func (s *mockSweeper) RelayFeePerKW() chainfee.SatPerKWeight {
 
 func (s *mockSweeper) UpdateParams(input wire.OutPoint,
 	params sweep.Params) (chan sweep.Result, error) {
+
+	if params.StrengthenOnly {
+		s.raiseMu.Lock()
+		s.raisedOutpoints = append(s.raisedOutpoints, input)
+		s.raisedParams = append(s.raisedParams, params)
+		err := s.raiseAnchorErr[input]
+		s.raiseMu.Unlock()
+
+		select {
+		case s.raisedChan <- params:
+		default:
+		}
+
+		return nil, err
+	}
 
 	s.updatedInputs <- input
 
@@ -348,12 +401,62 @@ func TestCommitSweepResolverDelay(t *testing.T) {
 	}}
 
 	for _, tc := range testCases {
-		tc := tc
 		ok := t.Run(tc.name, func(t *testing.T) {
 			testCommitSweepResolverDelay(t, tc.sweepErr)
 		})
 		if !ok {
 			break
 		}
+	}
+}
+
+// TestCommitSweepResolverLease verifies that the normal close path supplies
+// the lease locktime and selects the corresponding witness for both commitment
+// directions.
+func TestCommitSweepResolverLease(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		script    []byte
+		initiator bool
+		witness   input.StandardWitnessType
+	}{
+		{
+			"local initiator", []byte{0x63}, true,
+			input.LeaseCommitmentTimeLock,
+		},
+		{
+			"remote initiator", []byte{0x21}, true,
+			input.LeaseCommitmentToRemoteConfirmed,
+		},
+		{
+			"remote responder", []byte{0x21}, false,
+			input.CommitmentToRemoteConfirmed,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := lnwallet.CommitOutputResolution{
+				SelfOutputSignDesc: input.SignDescriptor{
+					Output: &wire.TxOut{
+						Value: 100_000,
+					},
+					WitnessScript: tc.script,
+				},
+				MaturityDelay: 1,
+			}
+			ctx := newCommitSweepResolverTestContext(t, &res, 99)
+			ctx.resolver.SupplementState(&chanstate.OpenChannel{
+				ChanType:    chanstate.LeaseExpirationBit,
+				ThawHeight:  150,
+				IsInitiator: tc.initiator,
+			})
+			require.NoError(t, ctx.resolver.Launch())
+			inp := <-ctx.sweeper.sweptInputs
+			require.Equal(t, tc.witness, inp.WitnessType())
+			lock, ok := inp.RequiredLockTime()
+			require.Equal(t, tc.initiator, ok)
+			if tc.initiator {
+				require.EqualValues(t, 150, lock)
+			}
+		})
 	}
 }

@@ -2,14 +2,18 @@ package wtserver_test
 
 import (
 	"bytes"
+	"errors"
 	"reflect"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/txscript"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/lightningnetwork/lnd/kvdb"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/watchtower/blob"
 	"github.com/lightningnetwork/lnd/watchtower/wtdb"
@@ -21,7 +25,7 @@ import (
 
 var (
 	// addr is the server's reward address given to watchtower clients.
-	addr, _ = btcutil.DecodeAddress(
+	addr, _ = address.DecodeAddress(
 		"tb1pw8gzj8clt3v5lxykpgacpju5n8xteskt7gxhmudu6pa70nwfhe6s3unsyk",
 		&chaincfg.TestNet3Params,
 	)
@@ -34,7 +38,29 @@ var (
 		[]byte, blob.NonceSize+blob.V0PlaintextSize+
 			blob.CiphertextExpansion,
 	)
+	conflictingBlob = bytes.Repeat([]byte{1}, len(testBlob))
+	conflictingHint = blob.BreachHint{1}
+	errUpdateWrite  = errors.New("state update write failed")
 )
+
+type failingStateUpdateDB struct {
+	wtserver.DB
+}
+
+func (f *failingStateUpdateDB) InsertStateUpdate(
+	update *wtdb.SessionStateUpdate) (uint16, error) {
+
+	if update.SeqNum != 2 {
+		return f.DB.InsertStateUpdate(update)
+	}
+
+	session, err := f.DB.GetSessionInfo(&update.ID)
+	if err != nil {
+		return 0, err
+	}
+
+	return session.LastApplied, errUpdateWrite
+}
 
 // randPubKey generates a new secp keypair, and returns the public key.
 func randPubKey(t *testing.T) *btcec.PublicKey {
@@ -61,7 +87,7 @@ func initServer(t *testing.T, db wtserver.DB,
 		DB:           db,
 		ReadTimeout:  timeout,
 		WriteTimeout: timeout,
-		NewAddress: func() (btcutil.Address, error) {
+		NewAddress: func() (address.Address, error) {
 			return addr, nil
 		},
 		ChainHash: testnetChainHash,
@@ -76,6 +102,38 @@ func initServer(t *testing.T, db wtserver.DB,
 	})
 
 	return s
+}
+
+// newTowerDB creates a production Bolt-backed tower database for server tests.
+func newTowerDB(t *testing.T) wtserver.DB {
+	return newTowerDBWithOpts(t)
+}
+
+// newTowerDBWithOpts creates a production Bolt-backed tower database with the
+// requested database options for server tests.
+func newTowerDBWithOpts(t *testing.T,
+	opts ...wtdb.TowerDBOption) wtserver.DB {
+
+	t.Helper()
+
+	bdb, err := wtdb.NewBoltBackendCreator(
+		true, t.TempDir(), "watchtower.db",
+	)(&kvdb.BoltConfig{DBTimeout: kvdb.DefaultDBTimeout})
+	require.NoError(t, err)
+
+	db, err := wtdb.OpenTowerDB(bdb, opts...)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, db.Close())
+	})
+
+	return db
+}
+
+// newFailingTowerDB fails the second update after returning the last durable
+// sequence number.
+func newFailingTowerDB(t *testing.T) wtserver.DB {
+	return &failingStateUpdateDB{DB: newTowerDB(t)}
 }
 
 // TestServerOnlyAcceptOnePeer checks that the server will reject duplicate
@@ -285,6 +343,48 @@ func TestServerCreateSession(t *testing.T) {
 	}
 }
 
+// TestServerCreateSessionReservationExhausted verifies that a session rejected
+// by the database reservation budget receives the existing temporary failure
+// wire reply.
+func TestServerCreateSessionReservationExhausted(t *testing.T) {
+	t.Parallel()
+
+	const timeoutDuration = 500 * time.Millisecond
+
+	db := newTowerDBWithOpts(
+		t, wtdb.WithMaxReservedUpdates(wtdb.MinSessionReservedUpdates),
+	)
+	s := initServer(t, db, timeoutDuration)
+	localPub := randPubKey(t)
+	initMsg := wtwire.NewInitMessage(
+		lnwire.NewRawFeatureVector(), testnetChainHash,
+	)
+	createMsg := &wtwire.CreateSession{
+		BlobType:     blob.TypeAltruistAnchorCommit,
+		MaxUpdates:   1,
+		SweepFeeRate: 10000,
+	}
+
+	createSession := func(expected wtwire.ErrorCode) {
+		peer := wtmock.NewMockPeer(
+			localPub, randPubKey(t), nil, 0,
+		)
+		connect(t, s, peer, initMsg, timeoutDuration)
+		sendMsg(t, createMsg, peer, timeoutDuration)
+
+		message := recvReply(
+			t, "MsgCreateSessionReply", peer, timeoutDuration,
+		)
+		require.IsType(t, &wtwire.CreateSessionReply{}, message)
+		reply, _ := message.(*wtwire.CreateSessionReply)
+		require.Equal(t, expected, reply.Code)
+		assertConnClosed(t, peer, 2*timeoutDuration)
+	}
+
+	createSession(wtwire.CodeOK)
+	createSession(wtwire.CodeTemporaryFailure)
+}
+
 func testServerCreateSession(t *testing.T, i int, test createSessionTestCase) {
 	const timeoutDuration = 500 * time.Millisecond
 
@@ -358,6 +458,7 @@ func testServerCreateSession(t *testing.T, i int, test createSessionTestCase) {
 
 type stateUpdateTestCase struct {
 	name      string
+	db        func(*testing.T) wtserver.DB
 	initMsg   *wtwire.Init
 	createMsg *wtwire.CreateSession
 	updates   []*wtwire.StateUpdate
@@ -392,6 +493,94 @@ var stateUpdateTests = []stateUpdateTestCase{
 			{
 				Code:        wtwire.CodePermanentFailure,
 				LastApplied: 3,
+			},
+		},
+	},
+	// A retransmission may carry new ciphertext, but cannot replace the
+	// encrypted blob stored at the latest sequence number.
+	{
+		name: "accept re-encrypted retransmission",
+		db:   newTowerDB,
+		initMsg: wtwire.NewInitMessage(
+			lnwire.NewRawFeatureVector(),
+			testnetChainHash,
+		),
+		createMsg: &wtwire.CreateSession{
+			BlobType:     blob.TypeAltruistCommit,
+			MaxUpdates:   1,
+			RewardBase:   0,
+			RewardRate:   0,
+			SweepFeeRate: 10000,
+		},
+		updates: []*wtwire.StateUpdate{
+			{SeqNum: 1, LastApplied: 0, EncryptedBlob: testBlob},
+			{
+				SeqNum: 1, LastApplied: 0,
+				EncryptedBlob: conflictingBlob,
+			},
+		},
+		replies: []*wtwire.StateUpdateReply{
+			{Code: wtwire.CodeOK, LastApplied: 1},
+			{Code: wtwire.CodeOK, LastApplied: 1},
+		},
+	},
+	// A retransmission cannot allocate another hint at the latest sequence
+	// number.
+	{
+		name: "reject retransmission with changed hint",
+		db:   newTowerDB,
+		initMsg: wtwire.NewInitMessage(
+			lnwire.NewRawFeatureVector(),
+			testnetChainHash,
+		),
+		createMsg: &wtwire.CreateSession{
+			BlobType:     blob.TypeAltruistCommit,
+			MaxUpdates:   1,
+			RewardBase:   0,
+			RewardRate:   0,
+			SweepFeeRate: 10000,
+		},
+		updates: []*wtwire.StateUpdate{
+			{SeqNum: 1, LastApplied: 0, EncryptedBlob: testBlob},
+			{
+				SeqNum: 1, LastApplied: 0,
+				Hint:          conflictingHint,
+				EncryptedBlob: testBlob,
+			},
+		},
+		replies: []*wtwire.StateUpdateReply{
+			{Code: wtwire.CodeOK, LastApplied: 1},
+			{
+				Code:        wtwire.CodePermanentFailure,
+				LastApplied: 1,
+			},
+		},
+	},
+	// A storage failure reports the last durable sequence number, not the
+	// proposed update's sequence number.
+	{
+		name: "storage failure reports durable watermark",
+		db:   newFailingTowerDB,
+		initMsg: wtwire.NewInitMessage(
+			lnwire.NewRawFeatureVector(),
+			testnetChainHash,
+		),
+		createMsg: &wtwire.CreateSession{
+			BlobType:     blob.TypeAltruistCommit,
+			MaxUpdates:   2,
+			RewardBase:   0,
+			RewardRate:   0,
+			SweepFeeRate: 10000,
+		},
+		updates: []*wtwire.StateUpdate{
+			{SeqNum: 1, LastApplied: 0, EncryptedBlob: testBlob},
+			{SeqNum: 2, LastApplied: 1, EncryptedBlob: testBlob},
+		},
+		replies: []*wtwire.StateUpdateReply{
+			{Code: wtwire.CodeOK, LastApplied: 1},
+			{
+				Code:        wtwire.CodeTemporaryFailure,
+				LastApplied: 1,
 			},
 		},
 	},
@@ -634,7 +823,12 @@ func TestServerStateUpdates(t *testing.T) {
 
 	for _, test := range stateUpdateTests {
 		t.Run(test.name, func(t *testing.T) {
-			testServerStateUpdates(t, test)
+			// Keep slow Bolt writes off the reply timer. Virtual
+			// time still advances when both peers are idle, so
+			// the reconnect cases exercise the read deadline.
+			synctest.Test(t, func(t *testing.T) {
+				testServerStateUpdates(t, test)
+			})
 		})
 	}
 }
@@ -642,7 +836,12 @@ func TestServerStateUpdates(t *testing.T) {
 func testServerStateUpdates(t *testing.T, test stateUpdateTestCase) {
 	const timeoutDuration = 100 * time.Millisecond
 
-	s := initServer(t, nil, timeoutDuration)
+	var db wtserver.DB
+	if test.db != nil {
+		db = test.db(t)
+	}
+
+	s := initServer(t, db, timeoutDuration)
 
 	localPub := randPubKey(t)
 
@@ -923,4 +1122,224 @@ func assertConnClosed(t *testing.T, peer *wtmock.MockPeer, duration time.Duratio
 	case <-time.After(duration):
 		t.Fatalf("expected connection to be closed")
 	}
+}
+
+// blockingReplyPeer wraps a MockPeer so that after writing the Nth outgoing
+// message (the terminal reply), Write blocks until release is closed. This
+// deterministically models a client reading a terminal reply and immediately
+// reconnecting with the same SessionID before the server's handleClient
+// goroutine returns from sendMessage and runs its deferred cleanup.
+type blockingReplyPeer struct {
+	*wtmock.MockPeer
+
+	blockOnWrite int
+	writes       int
+	wroteCh      chan struct{}
+	release      chan struct{}
+	releaseOnce  sync.Once
+}
+
+// unblock releases any blocked Write call idempotently.
+func (p *blockingReplyPeer) unblock() {
+	p.releaseOnce.Do(func() {
+		close(p.release)
+	})
+}
+
+// Write forwards the message to the underlying MockPeer and, on the target
+// write, signals wroteCh and waits on release before returning.
+func (p *blockingReplyPeer) Write(b []byte) (int, error) {
+	p.writes++
+	n, err := p.MockPeer.Write(b)
+	if err == nil && p.writes == p.blockOnWrite {
+		close(p.wroteCh)
+		<-p.release
+	}
+
+	return n, err
+}
+
+// TestServerImmediateReconnectAfterTerminalReply verifies that a client which
+// immediately reconnects with the same SessionID upon receiving a terminal
+// reply (CreateSessionReply, StateUpdateReply with IsComplete=1, or
+// DeleteSessionReply) is not spuriously rejected with ErrPeerAlreadyConnected
+// while the previous connection's handler is still returning, and that the
+// previous handler's deferred teardown does not evict the new peer.
+func TestServerImmediateReconnectAfterTerminalReply(t *testing.T) {
+	t.Parallel()
+
+	const timeoutDuration = 500 * time.Millisecond
+
+	s := initServer(t, nil, timeoutDuration)
+
+	localPub := randPubKey(t)
+	peerPub := randPubKey(t)
+
+	initMsg := wtwire.NewInitMessage(
+		lnwire.NewRawFeatureVector(), testnetChainHash,
+	)
+	createMsg := &wtwire.CreateSession{
+		BlobType:     blob.TypeAltruistCommit,
+		MaxUpdates:   4,
+		SweepFeeRate: 10000,
+	}
+
+	// Step 1: CreateSession on peer1, pausing peer1 inside Write of
+	// CreateSessionReply before handleClient returns.
+	peer1Base := wtmock.NewMockPeer(localPub, peerPub, nil, 0)
+	peer1 := &blockingReplyPeer{
+		MockPeer:     peer1Base,
+		blockOnWrite: 2, // 1: Init, 2: CreateSessionReply
+		wroteCh:      make(chan struct{}),
+		release:      make(chan struct{}),
+	}
+	t.Cleanup(peer1.unblock)
+	s.InboundPeerConnected(peer1)
+	sendMsg(t, initMsg, peer1Base, timeoutDuration)
+	recvReply(t, "MsgInit", peer1Base, timeoutDuration)
+	sendMsg(t, createMsg, peer1Base, timeoutDuration)
+
+	reply := recvReply(
+		t, "MsgCreateSessionReply", peer1Base, timeoutDuration,
+	)
+	require.Equal(
+		t, &wtwire.CreateSessionReply{
+			Code: wtwire.CodeOK,
+			Data: []byte{},
+		}, reply,
+	)
+
+	select {
+	case <-peer1.wroteCh:
+	case <-time.After(2 * timeoutDuration):
+		require.FailNow(t, "peer1 did not reach reply write block")
+	}
+
+	// Step 2: While peer1's handleClient is still blocked inside Write,
+	// immediately reconnect as peer2 with the same SessionID and send
+	// StateUpdate(seqnum=1, IsComplete=1).
+	peer2Base := wtmock.NewMockPeer(localPub, peerPub, nil, 0)
+	peer2 := &blockingReplyPeer{
+		MockPeer:     peer2Base,
+		blockOnWrite: 2, // 1: Init, 2: StateUpdateReply
+		wroteCh:      make(chan struct{}),
+		release:      make(chan struct{}),
+	}
+	t.Cleanup(peer2.unblock)
+	s.InboundPeerConnected(peer2)
+	sendMsg(t, initMsg, peer2Base, timeoutDuration)
+	recvReply(t, "MsgInit", peer2Base, timeoutDuration)
+
+	// Unblock peer1 now and confirm peer1 closes cleanly without disturbing
+	// peer2's active session.
+	peer1.unblock()
+	assertConnClosed(t, peer1Base, 2*timeoutDuration)
+
+	sendMsg(t, &wtwire.StateUpdate{
+		SeqNum:        1,
+		LastApplied:   0,
+		IsComplete:    1,
+		EncryptedBlob: testBlob,
+	}, peer2Base, timeoutDuration)
+
+	reply = recvReply(
+		t, "MsgStateUpdateReply", peer2Base, timeoutDuration,
+	)
+	require.IsType(t, &wtwire.StateUpdateReply{}, reply)
+	require.Equal(
+		t, &wtwire.StateUpdateReply{
+			Code:        wtwire.CodeOK,
+			LastApplied: 1,
+		}, reply,
+	)
+
+	select {
+	case <-peer2.wroteCh:
+	case <-time.After(2 * timeoutDuration):
+		require.FailNow(t, "peer2 did not reach reply write block")
+	}
+
+	// Step 3: While peer2 is still blocked inside Write of its final
+	// StateUpdateReply, immediately reconnect as peer3 with the same
+	// SessionID, send a non-final StateUpdate(seqnum=2), unblock peer2, and
+	// then send StateUpdate(seqnum=3, IsComplete=1) on peer3.
+	peer3Base := wtmock.NewMockPeer(localPub, peerPub, nil, 0)
+	peer3 := &blockingReplyPeer{
+		MockPeer:     peer3Base,
+		blockOnWrite: 3, // 1: Init, 2: reply #2, 3: reply #3 (final)
+		wroteCh:      make(chan struct{}),
+		release:      make(chan struct{}),
+	}
+	t.Cleanup(peer3.unblock)
+	s.InboundPeerConnected(peer3)
+	sendMsg(t, initMsg, peer3Base, timeoutDuration)
+	recvReply(t, "MsgInit", peer3Base, timeoutDuration)
+
+	// Unblock peer2; its deferred cleanup must not evict peer3.
+	peer2.unblock()
+	assertConnClosed(t, peer2Base, 2*timeoutDuration)
+
+	sendMsg(t, &wtwire.StateUpdate{
+		SeqNum:        2,
+		LastApplied:   1,
+		IsComplete:    0,
+		EncryptedBlob: testBlob,
+	}, peer3Base, timeoutDuration)
+	reply = recvReply(
+		t, "MsgStateUpdateReply", peer3Base, timeoutDuration,
+	)
+	require.Equal(
+		t, &wtwire.StateUpdateReply{
+			Code:        wtwire.CodeOK,
+			LastApplied: 2,
+		}, reply,
+	)
+
+	// A concurrent duplicate peer while peer3 is mid-stream must still be
+	// rejected.
+	dupPeer := wtmock.NewMockPeer(localPub, peerPub, nil, 0)
+	s.InboundPeerConnected(dupPeer)
+	assertConnClosed(t, dupPeer, 2*timeoutDuration)
+
+	sendMsg(t, &wtwire.StateUpdate{
+		SeqNum:        3,
+		LastApplied:   2,
+		IsComplete:    1,
+		EncryptedBlob: testBlob,
+	}, peer3Base, timeoutDuration)
+	reply = recvReply(
+		t, "MsgStateUpdateReply", peer3Base, timeoutDuration,
+	)
+	require.Equal(
+		t, &wtwire.StateUpdateReply{
+			Code:        wtwire.CodeOK,
+			LastApplied: 3,
+		}, reply,
+	)
+
+	select {
+	case <-peer3.wroteCh:
+	case <-time.After(2 * timeoutDuration):
+		require.FailNow(t, "peer3 did not reach reply write block")
+	}
+
+	// Step 4: While peer3 is still blocked inside Write of its final
+	// StateUpdateReply, immediately reconnect as peer4 and send
+	// DeleteSession.
+	peer4Base := wtmock.NewMockPeer(localPub, peerPub, nil, 0)
+	s.InboundPeerConnected(peer4Base)
+	sendMsg(t, initMsg, peer4Base, timeoutDuration)
+	recvReply(t, "MsgInit", peer4Base, timeoutDuration)
+
+	peer3.unblock()
+	assertConnClosed(t, peer3Base, 2*timeoutDuration)
+
+	sendMsg(t, &wtwire.DeleteSession{}, peer4Base, timeoutDuration)
+	reply = recvReply(
+		t, "MsgDeleteSessionReply", peer4Base, timeoutDuration,
+	)
+	require.Equal(
+		t, &wtwire.DeleteSessionReply{Code: wtwire.CodeOK}, reply,
+	)
+	assertConnClosed(t, peer4Base, 2*timeoutDuration)
 }

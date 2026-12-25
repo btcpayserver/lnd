@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"fmt"
 
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/chainrpc"
 	"github.com/lightningnetwork/lnd/lnrpc/signrpc"
@@ -568,7 +568,7 @@ func testAnchorThirdPartySpend(ht *lntest.HarnessTest) {
 	blocks := anchorCsv - defaultCSV
 
 	// Mine empty blocks and check Alice still has the two pending sweeps.
-	for i := 0; i < blocks; i++ {
+	for range blocks {
 		ht.MineEmptyBlocks(1)
 		ht.AssertNumPendingSweeps(alice, 2)
 	}
@@ -855,11 +855,11 @@ func testListSweeps(ht *lntest.HarnessTest) {
 	)
 
 	// Mine enough blocks for the node to sweep its funds from the force
-	// closed channel. The commit sweep resolver offers the outputs to the
-	// sweeper up to one block before the CSV elapses, so wait until
-	// defaulCSV-1.
+	// closed channel. The commit sweep resolver offers the output to the
+	// sweeper up to one block before the CSV elapses. Anchor sweep requests
+	// for all three channels are also pending, so wait until defaulCSV-1.
 	ht.MineEmptyBlocks(node.DefaultCSV - 1)
-	ht.AssertNumPendingSweeps(alice, 1)
+	ht.AssertNumPendingSweeps(alice, 4)
 
 	// Mine a block to trigger the sweep.
 	ht.MineEmptyBlocks(1)

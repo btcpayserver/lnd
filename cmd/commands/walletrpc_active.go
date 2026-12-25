@@ -16,11 +16,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd"
 	"github.com/lightningnetwork/lnd/lnrpc/walletrpc"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
@@ -278,11 +278,6 @@ var bumpFeeCommand = cli.Command{
 	can be specified and LND will query its fee estimator for the current
 	fee rate for the given target.`,
 		},
-		cli.Uint64Flag{
-			Name:   "sat_per_byte",
-			Usage:  "Deprecated, use sat_per_vbyte instead.",
-			Hidden: true,
-		},
 		cli.BoolFlag{
 			Name:   "force",
 			Usage:  "Deprecated, use immediate instead.",
@@ -397,11 +392,6 @@ var bumpCloseFeeCommand = cli.Command{
 	can be specified and LND will query its fee estimator for the current
 	fee rate for the given target.`,
 		},
-		cli.Uint64Flag{
-			Name:   "sat_per_byte",
-			Usage:  "Deprecated, use sat_per_vbyte instead.",
-			Hidden: true,
-		},
 		cli.BoolFlag{
 			Name:   "force",
 			Usage:  "Deprecated, use immediate instead.",
@@ -464,11 +454,6 @@ var bumpForceCloseFeeCommand = cli.Command{
 	reached, ALL the budget will be spent as fees.`,
 		},
 		cli.Uint64Flag{
-			Name:   "sat_per_byte",
-			Usage:  "Deprecated, use sat_per_vbyte instead.",
-			Hidden: true,
-		},
-		cli.Uint64Flag{
 			Name: "sat_per_vbyte",
 			Usage: `
 	The starting fee rate, expressed in sat/vbyte. This value will be used
@@ -517,11 +502,6 @@ func bumpForceCloseFee(ctx *cli.Context) error {
 	rpcChannelPoint, err := parseChanPoint(channelPoint)
 	if err != nil {
 		return err
-	}
-
-	// `sat_per_byte` was deprecated we only use sats/vbyte now.
-	if ctx.IsSet("sat_per_byte") {
-		return fmt.Errorf("deprecated, use sat_per_vbyte instead")
 	}
 
 	// Retrieve pending sweeps.
@@ -1099,7 +1079,7 @@ func fundTemplatePsbt(ctx *cli.Context) error {
 						err)
 				}
 
-				addr, err := btcutil.DecodeAddress(
+				addr, err := address.DecodeAddress(
 					addrStr, chainParams,
 				)
 				if err != nil {
@@ -1799,47 +1779,17 @@ var releaseOutputCommand = cli.Command{
 }
 
 func releaseOutput(ctx *cli.Context) error {
-	ctxc := getContext()
-
-	// Display the command's help message if we do not have the expected
-	// number of arguments/flags.
-	if ctx.NArg() != 1 && ctx.NumFlags() != 1 {
+	// Display help text when neither an outpoint arg nor flags are passed.
+	if ctx.NArg() == 0 && ctx.NumFlags() == 0 {
 		return cli.ShowCommandHelp(ctx, "releaseoutput")
 	}
 
-	var (
-		args        = ctx.Args()
-		outpointStr string
-	)
-	switch {
-	case ctx.IsSet("outpoint"):
-		outpointStr = ctx.String("outpoint")
-	case args.Present():
-		outpointStr = args.First()
-	default:
-		return fmt.Errorf("outpoint argument missing")
-	}
-
-	outpoint, err := lnd.NewProtoOutPoint(outpointStr)
+	req, err := parseReleaseOutputRequest(ctx)
 	if err != nil {
-		return fmt.Errorf("error parsing outpoint: %w", err)
+		return err
 	}
 
-	lockID := chanfunding.LndInternalLockID[:]
-	lockIDStr := ctx.String("lockid")
-	if lockIDStr != "" {
-		var err error
-		lockID, err = hex.DecodeString(lockIDStr)
-		if err != nil {
-			return fmt.Errorf("error parsing lockid: %w", err)
-		}
-	}
-
-	req := &walletrpc.ReleaseOutputRequest{
-		Outpoint: outpoint,
-		Id:       lockID,
-	}
-
+	ctxc := getContext()
 	walletClient, cleanUp := getWalletClient(ctx)
 	defer cleanUp()
 
@@ -1851,6 +1801,52 @@ func releaseOutput(ctx *cli.Context) error {
 	printRespJSON(response)
 
 	return nil
+}
+
+// parseReleaseOutputRequest parses CLI arguments and flags for releaseoutput
+// into a ReleaseOutputRequest.
+func parseReleaseOutputRequest(
+	ctx *cli.Context) (*walletrpc.ReleaseOutputRequest, error) {
+
+	if ctx.NArg() > 1 {
+		return nil, fmt.Errorf("expected at most 1 positional "+
+			"argument, got %d", ctx.NArg())
+	}
+
+	args := ctx.Args()
+	if ctx.IsSet("outpoint") && ctx.NArg() > 0 {
+		return nil, errors.New("cannot specify both --outpoint flag " +
+			"and positional outpoint argument")
+	}
+
+	var outpointStr string
+	switch {
+	case ctx.IsSet("outpoint"):
+		outpointStr = ctx.String("outpoint")
+	case args.Present():
+		outpointStr = args.First()
+	default:
+		return nil, errors.New("outpoint argument missing")
+	}
+
+	outpoint, err := lnd.NewProtoOutPoint(outpointStr)
+	if err != nil {
+		return nil, fmt.Errorf("error parsing outpoint: %w", err)
+	}
+
+	lockID := chanfunding.LndInternalLockID[:]
+	lockIDStr := ctx.String("lockid")
+	if lockIDStr != "" {
+		lockID, err = hex.DecodeString(lockIDStr)
+		if err != nil {
+			return nil, fmt.Errorf("error parsing lockid: %w", err)
+		}
+	}
+
+	return &walletrpc.ReleaseOutputRequest{
+		Outpoint: outpoint,
+		Id:       lockID,
+	}, nil
 }
 
 var listLeasesCommand = cli.Command{
@@ -2184,7 +2180,6 @@ func signMessageWithAddr(ctx *cli.Context) error {
 
 	case ctx.Args().Present():
 		msg = []byte(args.First())
-		args = args.Tail()
 
 	default:
 		return fmt.Errorf("msg argument missing")
@@ -2292,7 +2287,6 @@ func verifyMessageWithAddr(ctx *cli.Context) error {
 
 	case ctx.Args().Present():
 		msg = []byte(args.First())
-		args = args.Tail()
 
 	default:
 		return fmt.Errorf("msg argument missing")

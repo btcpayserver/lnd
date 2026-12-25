@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/lightningnetwork/lnd/actor"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/graph"
@@ -176,6 +176,10 @@ const (
 	// we'll process for a single QueryChannelRange request.
 	maxChanRangeReplySCIDs = 100_000
 
+	// historicalChanRangeQueryBlocks is the maximum number of blocks we'll
+	// request in one page of a historical channel range sync.
+	historicalChanRangeQueryBlocks = 50_000
+
 	// chanRangeQueryBuffer is the number of blocks back that we'll go when
 	// asking the remote peer for their any channels they know of beyond
 	// our highest known channel ID.
@@ -191,6 +195,28 @@ const (
 
 	// syncerBufferSize is the size of the syncer's buffers.
 	syncerBufferSize = 50
+
+	// updateHorizonSlack is how far into the past we start the update
+	// horizon we send to a peer when we want to receive live graph
+	// updates from it.
+	//
+	// The remote peer filters the gossip it relays to us by the timestamp
+	// the message was signed with, not by when the peer itself learned
+	// about it. A message signed before our horizon that is still in
+	// flight at the peer (queued for validation, waiting on a dependency,
+	// or relayed to it late over several hops) when it answers our sync
+	// queries would otherwise be neither part of that answer nor relayed
+	// to us afterwards. Since a range sync only compares channel IDs,
+	// such a lost channel update is never requested again. Starting the
+	// horizon in the past closes this gap, at the cost of the peer
+	// re-sending the updates of this window, which we drop as stale.
+	//
+	// The window has to outlast the time a message can spend in flight
+	// at the peer. Five minutes covers validation at the peer and a few
+	// relay hops at the default 90s trickle delay, while keeping the
+	// replay that shares the peer's gossip rate limit with live updates
+	// small.
+	updateHorizonSlack = 5 * time.Minute
 )
 
 var (
@@ -222,6 +248,13 @@ var (
 	// peers that we do not want to receive any new graph updates.
 	zeroTimestamp time.Time
 )
+
+// liveUpdateHorizonStart returns the first timestamp of the update horizon we
+// send to a peer to receive live graph updates from it, given the current
+// time. See updateHorizonSlack for why it starts in the past.
+func liveUpdateHorizonStart(now time.Time) time.Time {
+	return now.Add(-updateHorizonSlack)
+}
 
 // syncTransitionReq encapsulates a request for a gossip syncer sync transition.
 type syncTransitionReq struct {
@@ -380,6 +413,12 @@ type GossipSyncer struct {
 	// historical sync. It can be unset if the syncer ever transitions from
 	// PassiveSync to ActiveSync.
 	genHistoricalChanRangeQuery bool
+
+	// historicalSyncNextStart is the first block to request in the next
+	// page of a historical channel range sync. historicalSyncEnd is the
+	// exclusive end height captured when the sync begins.
+	historicalSyncNextStart uint32
+	historicalSyncEnd       uint32
 
 	// gossipMsgs is a channel that all responses to our queries from the
 	// target peer will be sent over, these will be read by the
@@ -602,7 +641,7 @@ func (g *GossipSyncer) handleChanRangeError(err error) bool {
 
 	// The idle state keeps this syncer out of replacement selection and
 	// does not signal that its historical sync completed.
-	g.genHistoricalChanRangeQuery = false
+	g.resetHistoricalSyncState()
 	g.setSyncState(syncerIdle)
 	if g.cfg.historicalSyncFailed != nil {
 		g.cfg.historicalSyncFailed(g, err)
@@ -717,13 +756,8 @@ func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 			}
 
 			// If we're fully synchronized, then we can transition
-			// to our terminal state.
-			g.setSyncState(chansSynced)
-
-			// Ensure that the sync manager becomes aware that the
-			// historical sync completed so synced_to_graph is
-			// updated over rpc.
-			g.cfg.markGraphSynced()
+			// to the next historical page or our terminal state.
+			g.finishChanRangePage()
 
 		// In this state, we've just sent off a new query for channels
 		// that we don't yet know of. We'll remain in this state until
@@ -784,7 +818,8 @@ func (g *GossipSyncer) channelGraphSyncer(ctx context.Context) {
 				syncType.IsActiveSync() {
 
 				err := g.sendGossipTimestampRange(
-					ctx, time.Now(), math.MaxUint32,
+					ctx, liveUpdateHorizonStart(time.Now()),
+					math.MaxUint32,
 				)
 				if err != nil {
 					log.Errorf("Unable to send update "+
@@ -1204,13 +1239,20 @@ func (g *GossipSyncer) bufferChanRangeReply(_ context.Context,
 
 	// If this isn't the last response and we can continue to receive more,
 	// then we can exit as we've already buffered the latest portion of the
-	// streaming reply.
+	// streaming reply. If we reach the reply limit before the peer finishes
+	// the range, abort the stream rather than treating a truncated page as
+	// complete.
 	maxReplies := g.cfg.maxQueryChanRangeReplies
 	switch {
 	// If we're communicating with a legacy node, we'll need to look at the
 	// complete field.
 	case isLegacyReplyChannelRange(g.curQueryRangeMsg, msg):
-		if msg.Complete == 0 && g.numChanRangeRepliesRcvd < maxReplies {
+		if msg.Complete == 0 {
+			if g.numChanRangeRepliesRcvd >= maxReplies {
+				return fmt.Errorf("%w: max replies=%v",
+					errChanRangeReplyTooLarge, maxReplies)
+			}
+
 			return nil
 		}
 
@@ -1222,8 +1264,11 @@ func (g *GossipSyncer) bufferChanRangeReply(_ context.Context,
 		// TODO(wilmer): This might require some padding if the remote
 		// node is not aware of the last height we sent them, i.e., is
 		// behind a few blocks from us.
-		if replyLastHeight < queryLastHeight &&
-			g.numChanRangeRepliesRcvd < maxReplies {
+		if replyLastHeight < queryLastHeight {
+			if g.numChanRangeRepliesRcvd >= maxReplies {
+				return fmt.Errorf("%w: max replies=%v",
+					errChanRangeReplyTooLarge, maxReplies)
+			}
 
 			return nil
 		}
@@ -1242,6 +1287,10 @@ func (g *GossipSyncer) bufferChanRangeReply(_ context.Context,
 		return fmt.Errorf("unable to filter chan ids: %w", err)
 	}
 
+	// Record the next historical page before clearing the query which
+	// defines the page we just completed.
+	g.advanceHistoricalSync()
+
 	// As we've received the entirety of the reply, we no longer need to
 	// hold on to the set of buffered replies or the original query that
 	// prompted the replies, so we'll let that be garbage collected now.
@@ -1253,12 +1302,7 @@ func (g *GossipSyncer) bufferChanRangeReply(_ context.Context,
 		log.Infof("GossipSyncer(%x): remote peer has no new chans",
 			g.cfg.peerPub[:])
 
-		g.setSyncState(chansSynced)
-
-		// Ensure that the sync manager becomes aware that the
-		// historical sync completed so synced_to_graph is updated over
-		// rpc.
-		g.cfg.markGraphSynced()
+		g.finishChanRangePage()
 		return nil
 	}
 
@@ -1271,6 +1315,47 @@ func (g *GossipSyncer) bufferChanRangeReply(_ context.Context,
 		g.cfg.peerPub[:], len(newChans))
 
 	return nil
+}
+
+// advanceHistoricalSync records the first block of the next historical page.
+func (g *GossipSyncer) advanceHistoricalSync() {
+	if !g.genHistoricalChanRangeQuery || g.curQueryRangeMsg == nil {
+		return
+	}
+
+	query := g.curQueryRangeMsg
+	nextStart := uint64(query.FirstBlockHeight) + uint64(query.NumBlocks)
+	if nextStart > math.MaxUint32 {
+		nextStart = math.MaxUint32
+	}
+
+	g.historicalSyncNextStart = uint32(nextStart)
+}
+
+// resetHistoricalSyncState clears the historical range sync flag and
+// pagination cursor.
+func (g *GossipSyncer) resetHistoricalSyncState() {
+	g.genHistoricalChanRangeQuery = false
+	g.historicalSyncNextStart = 0
+	g.historicalSyncEnd = 0
+}
+
+// finishChanRangePage advances a historical sync to its next page, or marks
+// the channel range sync complete when no pages remain.
+func (g *GossipSyncer) finishChanRangePage() {
+	if g.genHistoricalChanRangeQuery &&
+		g.historicalSyncNextStart < g.historicalSyncEnd {
+
+		g.setSyncState(syncingChans)
+		return
+	}
+
+	g.resetHistoricalSyncState()
+	g.setSyncState(chansSynced)
+
+	// Ensure that the sync manager becomes aware that the historical sync
+	// completed so synced_to_graph is updated over rpc.
+	g.cfg.markGraphSynced()
 }
 
 // resetChanRangeReplyState releases all state accumulated while processing a
@@ -1290,35 +1375,51 @@ func (g *GossipSyncer) resetChanRangeReplyState() {
 func (g *GossipSyncer) genChanRangeQuery(ctx context.Context,
 	historicalQuery bool) (*lnwire.QueryChannelRange, error) {
 
-	// First, we'll query our channel graph time series for its highest
-	// known channel ID.
-	newestChan, err := g.cfg.channelSeries.HighestChanID(
-		ctx, g.cfg.chainHash,
-	)
-	if err != nil {
-		return nil, err
-	}
+	bestHeight := g.cfg.bestHeight()
 
 	// Once we have the chan ID of the newest, we'll obtain the block height
 	// of the channel, then subtract our default horizon to ensure we don't
 	// miss any channels. By default, we go back 1 day from the newest
 	// channel, unless we're attempting a historical sync, where we'll
 	// actually start from the genesis block instead.
-	var startHeight uint32
-	switch {
-	case historicalQuery:
-		fallthrough
-	case newestChan.BlockHeight <= chanRangeQueryBuffer:
-		startHeight = 0
-	default:
-		startHeight = newestChan.BlockHeight - chanRangeQueryBuffer
-	}
+	var (
+		startHeight uint32
+		numBlocks   uint32
+	)
+	if historicalQuery {
+		if g.historicalSyncEnd == 0 {
+			g.historicalSyncEnd = bestHeight
+		}
 
-	// Determine the number of blocks to request based on our best height.
-	// We'll take into account any potential underflows and explicitly set
-	// numBlocks to its minimum value of 1 if so.
-	bestHeight := g.cfg.bestHeight()
-	numBlocks := bestHeight - startHeight
+		startHeight = g.historicalSyncNextStart
+		if startHeight < g.historicalSyncEnd {
+			numBlocks = g.historicalSyncEnd - startHeight
+		}
+		if numBlocks > historicalChanRangeQueryBlocks {
+			numBlocks = historicalChanRangeQueryBlocks
+		}
+	} else {
+		// First, we'll query our channel graph time series for its
+		// highest known channel ID.
+		newestChan, err := g.cfg.channelSeries.HighestChanID(
+			ctx, g.cfg.chainHash,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		if newestChan.BlockHeight <= chanRangeQueryBuffer {
+			startHeight = 0
+		} else {
+			startHeight = newestChan.BlockHeight -
+				chanRangeQueryBuffer
+		}
+
+		// Determine the number of blocks to request based on our best
+		// height. We'll take into account any potential underflows and
+		// explicitly set numBlocks to its minimum value of 1 if so.
+		numBlocks = bestHeight - startHeight
+	}
 	if int64(numBlocks) < 1 {
 		numBlocks = 1
 	}
@@ -2035,7 +2136,7 @@ func (g *GossipSyncer) handleSyncTransition(ctx context.Context,
 	// If an active sync has been requested, then we should resume receiving
 	// new graph updates from the remote peer.
 	case ActiveSync, PinnedSync:
-		firstTimestamp = time.Now()
+		firstTimestamp = liveUpdateHorizonStart(time.Now())
 		timestampRange = math.MaxUint32
 
 	// If a PassiveSync transition has been requested, then we should no
@@ -2104,6 +2205,7 @@ func (g *GossipSyncer) handleHistoricalSync(req *historicalSyncReq) {
 	// We'll go back to our initial syncingChans state in order to request
 	// the remote peer to give us all of the channel IDs they know of
 	// starting from the genesis block.
+	g.resetHistoricalSyncState()
 	g.genHistoricalChanRangeQuery = true
 	g.setSyncState(syncingChans)
 	close(req.doneChan)

@@ -3,13 +3,14 @@ package input_test
 import (
 	"testing"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/keychain"
@@ -59,25 +60,25 @@ var (
 func TestTxWeightEstimator(t *testing.T) {
 	netParams := &chaincfg.MainNetParams
 
-	p2pkhAddr, err := btcutil.NewAddressPubKeyHash(
+	p2pkhAddr, err := address.NewAddressPubKeyHash(
 		make([]byte, 20), netParams)
 	require.NoError(t, err, "Failed to generate address")
 	p2pkhScript, err := txscript.PayToAddrScript(p2pkhAddr)
 	require.NoError(t, err, "Failed to generate scriptPubKey")
 
-	p2wkhAddr, err := btcutil.NewAddressWitnessPubKeyHash(
+	p2wkhAddr, err := address.NewAddressWitnessPubKeyHash(
 		make([]byte, 20), netParams)
 	require.NoError(t, err, "Failed to generate address")
 	p2wkhScript, err := txscript.PayToAddrScript(p2wkhAddr)
 	require.NoError(t, err, "Failed to generate scriptPubKey")
 
-	p2wshAddr, err := btcutil.NewAddressWitnessScriptHash(
+	p2wshAddr, err := address.NewAddressWitnessScriptHash(
 		make([]byte, 32), netParams)
 	require.NoError(t, err, "Failed to generate address")
 	p2wshScript, err := txscript.PayToAddrScript(p2wshAddr)
 	require.NoError(t, err, "Failed to generate scriptPubKey")
 
-	p2shAddr, err := btcutil.NewAddressScriptHash([]byte{0}, netParams)
+	p2shAddr, err := address.NewAddressScriptHash([]byte{0}, netParams)
 	require.NoError(t, err, "Failed to generate address")
 	p2shScript, err := txscript.PayToAddrScript(p2shAddr)
 	require.NoError(t, err, "Failed to generate scriptPubKey")
@@ -1579,13 +1580,96 @@ var witnessSizeTests = []witnessSizeTest{
 // aren't under estimating or our transactions could get stuck.
 func TestWitnessSizes(t *testing.T) {
 	for _, test := range witnessSizeTests {
-		test := test
 		t.Run(test.name, func(t *testing.T) {
 			size := test.genWitness(t).SerializeSize()
 			if size != test.expSize {
 				t.Fatalf("size mismatch, want: %v, got: %v",
 					test.expSize, size)
 			}
+		})
+	}
+}
+
+// TestHtlcRevokeSizeUpperBound asserts that the witness generated for the
+// revoked HTLC witness types never exceeds the size reported by
+// SizeUpperBound. The witness types are named from our perspective, while the
+// HTLC script on the remote party's commitment is named from theirs, so an HTLC
+// we offered is spent with the accepted HTLC script and vice versa.
+func TestHtlcRevokeSizeUpperBound(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name        string
+		witnessType input.StandardWitnessType
+		confirmed   bool
+	}{
+		{
+			name:        "offered revoke",
+			witnessType: input.HtlcOfferedRevoke,
+		},
+		{
+			name:        "offered revoke confirmed",
+			witnessType: input.HtlcOfferedRevoke,
+			confirmed:   true,
+		},
+		{
+			name:        "accepted revoke",
+			witnessType: input.HtlcAcceptedRevoke,
+		},
+		{
+			name:        "accepted revoke confirmed",
+			witnessType: input.HtlcAcceptedRevoke,
+			confirmed:   true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// An HTLC we offered is a received HTLC on the remote
+			// party's commitment, and vice versa.
+			var (
+				witScript []byte
+				err       error
+			)
+			switch tc.witnessType {
+			case input.HtlcOfferedRevoke:
+				witScript, err = input.ReceiverHTLCScript(
+					testCLTVExpiry, testPubkey, testPubkey,
+					testPubkey, testHash160, tc.confirmed,
+				)
+
+			case input.HtlcAcceptedRevoke:
+				witScript, err = input.SenderHTLCScript(
+					testPubkey, testPubkey, testPubkey,
+					testHash160, tc.confirmed,
+				)
+			}
+			require.NoError(t, err)
+
+			signDesc := &input.SignDescriptor{
+				WitnessScript: witScript,
+				KeyDesc: keychain.KeyDescriptor{
+					PubKey: testPubkey,
+				},
+				DoubleTweak: testPrivkey,
+				Output:      &wire.TxOut{Value: 1000},
+			}
+
+			genWitness := tc.witnessType.WitnessGenerator(
+				&dummySigner{}, signDesc,
+			)
+			script, err := genWitness(testTx, nil, 0)
+			require.NoError(t, err)
+
+			upperBound, _, err := tc.witnessType.SizeUpperBound()
+			require.NoError(t, err)
+
+			witnessSize := lntypes.WeightUnit(
+				script.Witness.SerializeSize(),
+			)
+			require.LessOrEqual(t, witnessSize, upperBound)
 		})
 	}
 }
@@ -1603,6 +1687,7 @@ func genTimeoutTx(t *testing.T,
 	timeoutTx, err := lnwallet.CreateHtlcTimeoutTx(
 		chanType, false, testOutPoint, testAmt, testCLTVExpiry,
 		testCSVDelay, 0, testPubkey, testPubkey, input.NoneTapLeaf(),
+		false,
 	)
 	require.NoError(t, err)
 
@@ -1671,7 +1756,7 @@ func genSuccessTx(t *testing.T, chanType channeldb.ChannelType) *wire.MsgTx {
 	// Create the unsigned success tx.
 	successTx, err := lnwallet.CreateHtlcSuccessTx(
 		chanType, false, testOutPoint, testAmt, testCSVDelay, 0,
-		testPubkey, testPubkey, input.NoneTapLeaf(),
+		testPubkey, testPubkey, input.NoneTapLeaf(), false,
 	)
 	require.NoError(t, err)
 
@@ -1793,7 +1878,6 @@ var txSizeTests = []txSizeTest{
 // TestTxSizes asserts the correctness of our magic tx size constants.
 func TestTxSizes(t *testing.T) {
 	for _, test := range txSizeTests {
-		test := test
 		t.Run(test.name, func(t *testing.T) {
 			tx := test.genTx(t)
 

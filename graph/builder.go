@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/batch"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/fn/v2"
@@ -108,6 +108,17 @@ type Config struct {
 	// IsAlias returns whether a passed ShortChannelID is an alias. This is
 	// only used for our local channels.
 	IsAlias func(scid lnwire.ShortChannelID) bool
+
+	// IsClosedChannel returns whether one of our own channels has been
+	// closed. The channel is identified by its funding outpoint, which is
+	// the zero outpoint for an edge we learned from gossip with
+	// AssumeChannelValid set, so its short channel ID is passed too. Our
+	// own channels are otherwise never pruned as zombies, so this is what
+	// removes them from the graph once they've closed when spentness isn't
+	// tracked (AssumeChannelValid), and stops us from re-announcing them.
+	// If nil, our own channels are never pruned here.
+	IsClosedChannel func(chanPoint wire.OutPoint,
+		scid lnwire.ShortChannelID) (bool, error)
 }
 
 // Builder builds and maintains a view of the Lightning Network graph.
@@ -646,6 +657,59 @@ func (b *Builder) pruneZombieChans() error {
 		}
 	}
 
+	// Our own channels are exempt from the checks above, as the
+	// sub-system above us keeps their updates fresh. Once one of them has
+	// closed though, nothing else removes it from the graph when we don't
+	// watch for spends, so we prune it here.
+	if b.cfg.IsClosedChannel != nil {
+		// Collect our channels first, and only look up whether they've
+		// closed once the graph traversal is done, so we never open a
+		// second database transaction while the traversal's is still
+		// open.
+		var ourChans []*models.ChannelEdgeInfo
+		err := b.v1Graph.ForEachNodeChannel(
+			context.TODO(), b.cfg.SelfNode,
+			func(info *models.ChannelEdgeInfo, _,
+				_ *models.ChannelEdgePolicy) error {
+
+				ourChans = append(ourChans, info)
+
+				return nil
+			}, func() {
+				ourChans = nil
+			},
+		)
+		if err != nil && !errors.Is(err, graphdb.ErrGraphNoEdgesFound) {
+			return fmt.Errorf("unable to fetch our channels: %w",
+				err)
+		}
+
+		for _, info := range ourChans {
+			chanID := info.ChannelID
+			closed, err := b.cfg.IsClosedChannel(
+				info.ChannelPoint,
+				lnwire.NewShortChanIDFromInt(chanID),
+			)
+			if err != nil {
+				// A failed lookup only skips this channel, so
+				// it can't hold up the rest of the prune.
+				log.Errorf("Unable to check if our "+
+					"ChannelID(%v) is closed: %v", chanID,
+					err)
+
+				continue
+			}
+			if !closed {
+				continue
+			}
+
+			log.Debugf("Our ChannelID(%v) is closed, collecting "+
+				"to prune", chanID)
+
+			chansToPrune[chanID] = struct{}{}
+		}
+	}
+
 	startTime := time.Unix(0, 0)
 	endTime := time.Now().Add(-1 * chanExpiry)
 	oldEdgesIter := b.v1Graph.ChanUpdatesInHorizon(
@@ -1012,7 +1076,7 @@ func (b *Builder) ApplyChannelUpdate(msg *lnwire.ChannelUpdate1) bool {
 	}
 
 	update, err := models.ChanEdgePolicyFromWire(
-		msg.ShortChannelID.ToUint64(), msg,
+		msg.ShortChannelID.ToUint64(), ch.Capacity, msg,
 	)
 	if err != nil {
 		log.Errorf("Unable to parse channel update: %v", err)
@@ -1304,7 +1368,17 @@ func (b *Builder) SyncedHeight() uint32 {
 	return b.bestHeight.Load()
 }
 
-// GetChannelByID return the channel by the channel id.
+// GetChannelByID return the v1 channel by the channel id. The callers, the v1
+// gossiper among them, build v1 channel updates from the returned policies, so
+// the lookup stays on v1 rather than returning the preferred version.
+//
+// TODO(gossip-v2): once lnd can build and sign v2 channel updates, take the
+// gossip version as an argument instead of hardcoding v1, and don't switch to
+// the preferred version: when a channel exists on both versions, each caller
+// needs a specific one. The gossiper should validate a received update against
+// the channel of the update's own version, refresh our own updates on every
+// version the channel is announced on, and fetchLastChanUpdate should use the
+// gossip version the peer speaks.
 //
 // NOTE: This method is part of the ChannelGraphSource interface.
 func (b *Builder) GetChannelByID(chanID lnwire.ShortChannelID) (
@@ -1312,7 +1386,7 @@ func (b *Builder) GetChannelByID(chanID lnwire.ShortChannelID) (
 	*models.ChannelEdgePolicy,
 	*models.ChannelEdgePolicy, error) {
 
-	return b.cfg.Graph.FetchChannelEdgesByID(
+	return b.v1Graph.FetchChannelEdgesByID(
 		context.TODO(), chanID.ToUint64(),
 	)
 }

@@ -6,7 +6,7 @@ import (
 	"io"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/record"
@@ -423,6 +423,13 @@ func (h *Payload) PathID() *chainhash.Hash {
 // payment to the payee.
 func (h *Payload) Metadata() []byte {
 	return h.metadata
+}
+
+// InvoiceEnvelope returns the invoice envelope from the final-hop encrypted
+// data of a BOLT 12 blinded path. Returns nil for BOLT 11 blinded paths or
+// when no envelope is present.
+func (h *Payload) InvoiceEnvelope() []byte {
+	return h.FwdInfo.InvoiceEnvelope
 }
 
 // TotalAmtMsat returns the total amount sent to the final hop, as set by the

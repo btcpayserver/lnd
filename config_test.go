@@ -11,6 +11,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwallet"
 	"github.com/lightningnetwork/lnd/lnwallet/chainfee"
 	"github.com/lightningnetwork/lnd/routing"
+	"github.com/lightningnetwork/lnd/tor"
 	"github.com/stretchr/testify/require"
 )
 
@@ -117,6 +118,55 @@ func TestSupplyEnvValue(t *testing.T) {
 		t.Run(test.description, func(t *testing.T) {
 			result := supplyEnvValue(test.input)
 			require.Equal(t, test.expected, result)
+		})
+	}
+}
+
+// TestNormalizeRemoteSignerListenAddrs makes sure lnd preserves explicitly
+// configured dedicated inbound remote signer listener ports and applies the
+// dedicated default port when none is specified. We keep the default-port case
+// as a unit test because an itest would need to bind the real default port
+// 10019, which becomes flaky under the parallel CI tranche runner where
+// multiple test processes can contend for the same host port. The remote
+// signer itests also covers the end-to-end dedicated listener path, but they
+// do so with explicit dynamically assigned ports instead of the fixed default.
+func TestNormalizeRemoteSignerListenAddrs(t *testing.T) {
+	tests := []struct {
+		name     string
+		listener string
+		expected string
+	}{
+		{
+			name:     "default port",
+			listener: "localhost",
+			expected: "127.0.0.1:10019",
+		},
+		{
+			name:     "explicit port",
+			listener: "localhost:12019",
+			expected: "127.0.0.1:12019",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			inboundCfg := lncfg.InboundWatchOnlyCfg{
+				RPCListeners: []string{
+					test.listener,
+				},
+			}
+
+			cfg := &Config{
+				RemoteSigner: &lncfg.RemoteSigner{
+					InboundWatchOnlyCfg: inboundCfg,
+				},
+				net: &tor.ClearNet{},
+			}
+
+			addrs, err := normalizeRemoteSignerListenAddrs(cfg)
+			require.NoError(t, err)
+			require.Len(t, addrs, 1)
+			require.Equal(t, test.expected, addrs[0].String())
 		})
 	}
 }
@@ -296,4 +346,76 @@ func TestValidateChannelPolicyTimeLockDelta(t *testing.T) {
 		cfg.MaxOutgoingCltvExpiry+1, cfg.MaxOutgoingCltvExpiry,
 	)
 	require.ErrorContains(t, err, "exceeds max-cltv-expiry")
+}
+
+// TestValidateBolt12Offers verifies that the startup check refuses BOLT 12
+// offers on a node that cannot hold their tables or deliver their messages,
+// and accepts them when all rules are met.
+func TestValidateBolt12Offers(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		modify  func(cfg *Config)
+		wantErr string
+	}{
+		{
+			name: "no onion messages",
+			modify: func(cfg *Config) {
+				cfg.ProtocolOptions.NoOnionMessagesOption = true
+			},
+			wantErr: "onion messages",
+		},
+		{
+			name: "no route blinding",
+			modify: func(cfg *Config) {
+				cfg.ProtocolOptions.NoRouteBlindingOption = true
+			},
+			wantErr: "route blinding",
+		},
+		{
+			name: "no native sql",
+			modify: func(cfg *Config) {
+				cfg.DB.UseNativeSQL = false
+			},
+			wantErr: "db.use-native-sql",
+		},
+		{
+			name: "time lock delta above the path limit",
+			modify: func(cfg *Config) {
+				cfg.Bitcoin.TimeLockDelta = math.MaxUint16 -
+					uint32(routing.BlockPadding) + 1
+			},
+			wantErr: "bitcoin.timelockdelta",
+		},
+		{
+			name:   "all rules met",
+			modify: func(*Config) {},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := &Config{
+				ProtocolOptions: &lncfg.ProtocolOptions{},
+				DB:              &lncfg.DB{UseNativeSQL: true},
+				Bitcoin: &lncfg.Chain{
+					TimeLockDelta: chainreg.
+						DefaultBitcoinTimeLockDelta,
+				},
+			}
+			tc.modify(cfg)
+
+			err := validateBolt12Offers(cfg)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+
+				return
+			}
+
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
 }

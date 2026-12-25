@@ -7,9 +7,8 @@ import (
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/wire"
-	sphinx "github.com/lightningnetwork/lightning-onion"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/stretchr/testify/require"
 	"pgregory.net/rapid"
@@ -59,30 +58,48 @@ func RandPubKey(t *rapid.T) *btcec.PublicKey {
 	return pub
 }
 
-// RandBlindedPath generates a random blinded path with 1-5 hops.
-func RandBlindedPath(t *rapid.T) *sphinx.BlindedPath {
-	introKey := RandPubKey(t)
-	blindingKey := RandPubKey(t)
+// RandBlindedPath generates a random blinded path with 1-5 hops, alternating
+// between the pubkey and sciddir introduction-node variants per draw.
+func RandBlindedPath(t *rapid.T) *BlindedPath {
+	useSciddir := rapid.Bool().Draw(t, "introIsSciddir")
+
+	var intro IntroductionNode
+	if useSciddir {
+		var scid [scidLen]byte
+		copy(scid[:], rapid.SliceOfN(
+			rapid.Byte(), scidLen, scidLen,
+		).Draw(t, "introScid"))
+
+		dir := byte(rapid.IntRange(0, 1).Draw(t, "introDir"))
+		sciddir, err := NewSciddirIntro(dir, scid)
+		require.NoError(t, err)
+		intro = sciddir
+	} else {
+		pubkey, err := NewPubkeyIntro(RandPubKey(t))
+		require.NoError(t, err)
+		intro = pubkey
+	}
+
+	blindingPoint := RandPubKey(t)
 
 	numHops := rapid.IntRange(1, 5).Draw(t, "numBlindedHops")
-	hops := make([]*sphinx.BlindedHopInfo, numHops)
+	hops := make([]BlindedHop, numHops)
 	for i := range hops {
 		cipherLen := rapid.IntRange(1, 128).Draw(
 			t, fmt.Sprintf("cipherLen-%d", i),
 		)
 
-		hops[i] = &sphinx.BlindedHopInfo{
-			BlindedNodePub: RandPubKey(t),
-			CipherText: rapid.SliceOfN(
-				rapid.Byte(), cipherLen, cipherLen,
-			).Draw(t, fmt.Sprintf("cipherText-%d", i)),
-		}
+		hops[i].BlindedNodeID = RandPubKey(t)
+
+		hops[i].EncryptedData = rapid.SliceOfN(
+			rapid.Byte(), cipherLen, cipherLen,
+		).Draw(t, fmt.Sprintf("cipherText-%d", i))
 	}
 
-	return &sphinx.BlindedPath{
-		IntroductionPoint: introKey,
-		BlindingPoint:     blindingKey,
-		BlindedHops:       hops,
+	return &BlindedPath{
+		IntroductionNode: intro,
+		BlindingPoint:    blindingPoint,
+		Hops:             hops,
 	}
 }
 
@@ -108,7 +125,7 @@ func RandFeatureVector(t *rapid.T) *RawFeatureVector {
 
 	// Add a random number of random feature bits
 	numFeatures := rapid.IntRange(0, 20).Draw(t, "numFeatures")
-	for i := 0; i < numFeatures; i++ {
+	for i := range numFeatures {
 		bit := FeatureBit(rapid.IntRange(0, 100).Draw(
 			t, fmt.Sprintf("featureBit-%d", i)),
 		)
@@ -201,7 +218,7 @@ func RandNetAddrs(t *rapid.T) []net.Addr {
 	}
 
 	addresses := make([]net.Addr, numAddresses)
-	for i := 0; i < numAddresses; i++ {
+	for i := range numAddresses {
 		addressType := rapid.IntRange(0, 1).Draw(
 			t, fmt.Sprintf("addressType-%d", i),
 		)
@@ -272,7 +289,7 @@ func RandTLVRecords(t *rapid.T, ignoreRecords fn.Set[uint64],
 	rangeStop := rangeStart + 30_000
 
 	ignoreSet := fn.NewSet[uint64]()
-	for i := 0; i < numRecords; i++ {
+	for i := range numRecords {
 		recordType := uint64(
 			rapid.IntRange(rangeStart, rangeStop).
 				Filter(func(i int) bool {

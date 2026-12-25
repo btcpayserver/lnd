@@ -1,10 +1,11 @@
 package lnwallet
 
 import (
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/lntypes"
@@ -55,7 +56,7 @@ type CommitAuxLeaves struct {
 }
 
 // AuxChanState is a struct that holds certain fields of the
-// channeldb.OpenChannel struct that are used by the aux components. The data
+// chanstate.OpenChannel struct that are used by the aux components. The data
 // is copied over to prevent accidental mutation of the original channel state.
 type AuxChanState struct {
 	// ChanType denotes which type of channel this is.
@@ -110,7 +111,7 @@ type AuxChanState struct {
 }
 
 // NewAuxChanState creates a new AuxChanState from the given channel state.
-func NewAuxChanState(chanState *channeldb.OpenChannel) AuxChanState {
+func NewAuxChanState(chanState *chanstate.OpenChannel) AuxChanState {
 	peerPub := chanState.IdentityPub.SerializeCompressed()
 
 	return AuxChanState{
@@ -156,6 +157,15 @@ type CommitDiffAuxInput struct {
 	// KeyRing is the key ring that can be used to derive keys for the
 	// commitment transaction.
 	KeyRing CommitmentKeyRing
+
+	// SigHashDefault states whether the second-level HTLC transactions of
+	// the commitment being built use SigHashDefault. This is decided by
+	// whoever signs the commitment and stated on its commitment_signed,
+	// so the leaf store must take it from here and record it in the new
+	// blob. It must not derive it from the live feature negotiation, which
+	// can differ from what a retransmitted commitment_signed was signed
+	// with.
+	SigHashDefault bool
 }
 
 // CommitDiffAuxResult is the result of computing the diff of the auxiliary
@@ -202,11 +212,11 @@ type AuxLeafStore interface {
 // auxLeavesFromView is used to derive the set of commit aux leaves (if any),
 // that are needed to create a new commitment transaction using the original
 // (unfiltered) htlc view.
-func auxLeavesFromView(leafStore AuxLeafStore, chanState *channeldb.OpenChannel,
+func auxLeavesFromView(leafStore AuxLeafStore, chanState *chanstate.OpenChannel,
 	prevBlob fn.Option[tlv.Blob], originalView *HtlcView,
 	whoseCommit lntypes.ChannelParty, ourBalance,
-	theirBalance lnwire.MilliSatoshi,
-	keyRing CommitmentKeyRing) fn.Result[CommitDiffAuxResult] {
+	theirBalance lnwire.MilliSatoshi, keyRing CommitmentKeyRing,
+	sigHashDefault bool) fn.Result[CommitDiffAuxResult] {
 
 	return fn.MapOptionZ(
 		prevBlob, func(blob tlv.Blob) fn.Result[CommitDiffAuxResult] {
@@ -218,6 +228,7 @@ func auxLeavesFromView(leafStore AuxLeafStore, chanState *channeldb.OpenChannel,
 				OurBalance:     ourBalance,
 				TheirBalance:   theirBalance,
 				KeyRing:        keyRing,
+				SigHashDefault: sigHashDefault,
 			})
 		},
 	)
@@ -225,11 +236,11 @@ func auxLeavesFromView(leafStore AuxLeafStore, chanState *channeldb.OpenChannel,
 
 // updateAuxBlob is a helper function that attempts to update the aux blob
 // given the prior and current state information.
-func updateAuxBlob(leafStore AuxLeafStore, chanState *channeldb.OpenChannel,
+func updateAuxBlob(leafStore AuxLeafStore, chanState *chanstate.OpenChannel,
 	prevBlob fn.Option[tlv.Blob], nextViewUnfiltered *HtlcView,
 	whoseCommit lntypes.ChannelParty, ourBalance,
-	theirBalance lnwire.MilliSatoshi,
-	keyRing CommitmentKeyRing) fn.Result[fn.Option[tlv.Blob]] {
+	theirBalance lnwire.MilliSatoshi, keyRing CommitmentKeyRing,
+	sigHashDefault bool) fn.Result[fn.Option[tlv.Blob]] {
 
 	return fn.MapOptionZ(
 		prevBlob, func(blob tlv.Blob) fn.Result[fn.Option[tlv.Blob]] {
@@ -239,10 +250,11 @@ func updateAuxBlob(leafStore AuxLeafStore, chanState *channeldb.OpenChannel,
 				UnfilteredView: newAuxHtlcView(
 					nextViewUnfiltered,
 				),
-				WhoseCommit:  whoseCommit,
-				OurBalance:   ourBalance,
-				TheirBalance: theirBalance,
-				KeyRing:      keyRing,
+				WhoseCommit:    whoseCommit,
+				OurBalance:     ourBalance,
+				TheirBalance:   theirBalance,
+				KeyRing:        keyRing,
+				SigHashDefault: sigHashDefault,
 			})
 		},
 	)

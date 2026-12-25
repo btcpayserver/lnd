@@ -18,21 +18,24 @@ import (
 	"sort"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/btcutil/hdkeychain"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/btcutil/v2/hdkeychain"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	base "github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wtxmgr"
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/lightningnetwork/lnd/build"
 	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/contractcourt"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/input"
@@ -47,10 +50,41 @@ import (
 	"github.com/lightningnetwork/lnd/macaroons"
 	"github.com/lightningnetwork/lnd/sweep"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
 	"gopkg.in/macaroon-bakery.v2/bakery"
 )
 
 var (
+	// errLeaseSpendConfsUnsupported prevents retired request parameters
+	// from silently choosing timed leases after their fields were removed.
+	errLeaseSpendConfsUnsupported = errors.New(
+		"release_after_spend_confs and " +
+			"input_release_after_spend_confs are no longer " +
+			"supported; use no_expiry or input_lease_no_expiry",
+	)
+
+	// errLeaseLifetimeConflict gives both handlers a stable identity for
+	// no-expiry requests that also select a competing duration.
+	errLeaseLifetimeConflict = errors.New("no-expiry cannot be combined " +
+		"with a duration")
+
+	// errMissingCustomLockID keeps missing-owner rejection independent of
+	// the diagnostic wording returned to RPC clients.
+	errMissingCustomLockID = errors.New("custom lock ID required for " +
+		"no-expiry input leases")
+
+	// errZeroCustomLockID keeps zero-owner rejection identifiable when its
+	// diagnostic wording changes.
+	errZeroCustomLockID = errors.New("custom lock ID must not be all " +
+		"zeros for no-expiry input leases")
+
+	// errReservedCustomLockID gives reserved-owner rejection a stable
+	// identity distinct from missing and zero owner IDs.
+	errReservedCustomLockID = errors.New("reserved custom lock ID cannot " +
+		"be used for no-expiry input leases")
+
 	// macaroonOps are the set of capabilities that our minted macaroon (if
 	// it doesn't already exist) will have.
 	macaroonOps = []bakery.Op{
@@ -474,12 +508,22 @@ func (w *WalletKit) ListUnspent(ctx context.Context,
 // lock's expiration is returned. The expiration of the lock can be extended by
 // successive invocations of this call. Outputs can be unlocked before their
 // expiration through `ReleaseOutput`.
+// NoExpiry instead reserves the unused output without a timeout until owner
+// release or its first confirmed spend.
 //
 // If the output is not known, wtxmgr.ErrUnknownOutput is returned. If the
 // output has already been locked to a different ID, then
 // wtxmgr.ErrOutputAlreadyLocked is returned.
 func (w *WalletKit) LeaseOutput(ctx context.Context,
 	req *LeaseOutputRequest) (*LeaseOutputResponse, error) {
+
+	// Older clients still send reserved field 4 as unknown protobuf data.
+	// Fail before an unsupported policy can fall through to a timed lease.
+	if err := rejectRetiredLeaseSpendConfs(
+		req.ProtoReflect().GetUnknown(), 4,
+	); err != nil {
+		return nil, err
+	}
 
 	if len(req.Id) != 32 {
 		return nil, errors.New("id must be 32 random bytes")
@@ -508,7 +552,16 @@ func (w *WalletKit) LeaseOutput(ctx context.Context,
 	if req.ExpirationSeconds != 0 {
 		duration = time.Duration(req.ExpirationSeconds) * time.Second
 	}
-	releaseAfterSpendConfs := req.ReleaseAfterSpendConfs
+
+	// Only the explicit flag selects the wallet's depth-one no-timeout
+	// lifetime. Reject durations that imply an expiry for this mode.
+	var releaseAfterSpendConfs uint32
+	if req.NoExpiry {
+		if req.ExpirationSeconds != 0 {
+			return nil, errLeaseLifetimeConflict
+		}
+		releaseAfterSpendConfs = btcwallet.NoExpiryLeaseConfs
+	}
 
 	// Acquire the global coin selection lock to ensure there aren't any
 	// other concurrent processes attempting to lease the same UTXO.
@@ -541,28 +594,49 @@ func (w *WalletKit) LeaseOutput(ctx context.Context,
 		return nil, err
 	}
 
-	// A zero-depth same-owner renewal preserves any existing confirmation
-	// depth. Read it after the lease succeeds so this informational field
-	// cannot prevent a legacy lease or extend the coin selection lock.
+	// A same-owner renewal preserves an existing no-expiry lifetime. Read
+	// it after success so informational readback cannot prevent acquisition
+	// or extend the coin selection lock.
 	if releaseAfterSpendConfs == 0 {
 		depth, err := storedLeaseDepth(w.cfg.Wallet, lockID, *op)
 		if err != nil {
-			log.Warnf("Unable to report retained confirmation "+
-				"depth for lease %v: %v", op, err)
+			log.Warnf("Unable to report no-expiry policy "+
+				"for lease %v: %v", op, err)
 		} else {
 			releaseAfterSpendConfs = depth
 		}
 	}
 
 	return &LeaseOutputResponse{
-		Expiration:             uint64(expiration.Unix()),
-		ReleaseAfterSpendConfs: releaseAfterSpendConfs,
+		Expiration: uint64(expiration.Unix()),
+		NoExpiry: releaseAfterSpendConfs ==
+			btcwallet.NoExpiryLeaseConfs,
 	}, nil
 }
 
-// storedLeaseDepth returns the confirmation depth of an existing lease owned
-// by lockID. It lets a zero-depth renewal report the depth that the legacy
-// wallet lease method preserves.
+// rejectRetiredLeaseSpendConfs checks preserved protobuf data for a removed
+// lifetime request so older clients receive an explicit migration error.
+func rejectRetiredLeaseSpendConfs(unknown []byte,
+	retiredField protowire.Number) error {
+
+	// Consume complete encoded fields using the codec's framing rules;
+	// unrelated unknown fields must not select or invalidate a lifetime.
+	for len(unknown) > 0 {
+		number, _, n := protowire.ConsumeField(unknown)
+		if n < 0 {
+			return protowire.ParseError(n)
+		}
+		if number == retiredField {
+			return errLeaseSpendConfsUnsupported
+		}
+		unknown = unknown[n:]
+	}
+
+	return nil
+}
+
+// storedLeaseDepth returns the wallet lifetime of an existing lease owned by
+// lockID so a renewal can acknowledge a preserved no-expiry reservation.
 func storedLeaseDepth(wallet lnwallet.WalletController, lockID wtxmgr.LockID,
 	op wire.OutPoint) (uint32, error) {
 
@@ -1111,19 +1185,7 @@ func validateBumpFeeRequest(in *BumpFeeRequest, estimator chainfee.Estimator) (
 	// Get the specified fee rate if set.
 	satPerKwOpt := fn.None[chainfee.SatPerKWeight]()
 
-	// We only allow using either the deprecated field or the new field.
-	switch {
-	case in.SatPerByte != 0 && in.SatPerVbyte != 0:
-		return satPerKwOpt, false, fmt.Errorf("either SatPerByte or " +
-			"SatPerVbyte should be set, but not both")
-
-	case in.SatPerByte != 0:
-		satPerKw := chainfee.SatPerVByte(
-			in.SatPerByte,
-		).FeePerKWeight()
-		satPerKwOpt = fn.Some(satPerKw)
-
-	case in.SatPerVbyte != 0:
+	if in.SatPerVbyte != 0 {
 		satPerKw := chainfee.SatPerVByte(
 			in.SatPerVbyte,
 		).FeePerKWeight()
@@ -1197,74 +1259,20 @@ func (w *WalletKit) prepareSweepParams(in *BumpFeeRequest,
 			"pending inputs: %w", err)
 	}
 
-	// Find the pending input.
-	//
-	// TODO(yy): act differently based on the state of the input?
-	inp, ok := inputMap[op]
+	_, ok := inputMap[op]
 
-	if !ok {
-		// NOTE: if this input doesn't exist and the new budget is not
-		// specified, the params would have a zero budget.
-		params := sweep.Params{
-			Immediate:       immediate,
-			StartingFeeRate: feeRate,
-			Budget:          btcutil.Amount(in.Budget),
-		}
-
-		if in.DeadlineDelta != 0 {
-			params.DeadlineHeight = fn.Some(
-				int32(in.DeadlineDelta) + currentHeight,
-			)
-		}
-
-		return params, ok, nil
-	}
-
-	// Find the existing budget used for this input. Note that this value
-	// must be greater than zero.
-	budget := inp.Params.Budget
-
-	// Set the new budget if specified. If a new deadline delta is
-	// specified we also require the budget value which is checked in the
-	// validateBumpFeeRequest function.
-	if in.Budget != 0 {
-		budget = btcutil.Amount(in.Budget)
-	}
-
-	// For an existing input, we assign it first, then overwrite it if
-	// a deadline is requested.
-	deadline := inp.Params.DeadlineHeight
-
-	// Set the deadline if it was specified.
-	//
-	// TODO(yy): upgrade `falafel` so we can make this field optional. Atm
-	// we cannot distinguish between user's not setting the field and
-	// setting it to 0.
-	if in.DeadlineDelta != 0 {
-		deadline = fn.Some(int32(in.DeadlineDelta) + currentHeight)
-	}
-
-	startingFeeRate := inp.Params.StartingFeeRate
-
-	// We only set the starting fee rate if it was specified else we keep
-	// the existing one.
-	if feeRate.IsSome() {
-		startingFeeRate = feeRate
-	}
-
-	// Prepare the new sweep params.
-	//
-	// NOTE: if this input doesn't exist and the new budget is not
-	// specified, the params would have a zero budget.
+	// Pass only explicitly supplied preferences. The sweeper merges them
+	// with the latest parameters when it processes an existing input.
 	params := sweep.Params{
 		Immediate:       immediate,
-		DeadlineHeight:  deadline,
-		StartingFeeRate: startingFeeRate,
-		Budget:          budget,
+		StartingFeeRate: feeRate,
+		Budget:          btcutil.Amount(in.Budget),
 	}
-
-	log.Infof("[BumpFee]: bumping fee for existing input=%v, old "+
-		"params=%v, new params=%v", op, inp.Params, params)
+	if in.DeadlineDelta != 0 {
+		params.DeadlineHeight = fn.Some(
+			int32(in.DeadlineDelta) + currentHeight,
+		)
+	}
 
 	return params, ok, nil
 }
@@ -1276,6 +1284,12 @@ func (w *WalletKit) prepareSweepParams(in *BumpFeeRequest,
 // sweep can be checked through the PendingSweeps RPC.
 func (w *WalletKit) BumpFee(ctx context.Context,
 	in *BumpFeeRequest) (*BumpFeeResponse, error) {
+
+	// Reject the removed fee field before querying the chain backend.
+	if in.SatPerByte != 0 {
+		return nil, status.Error(codes.InvalidArgument,
+			lnrpc.ErrSatPerByteRemoved.Error())
+	}
 
 	// Parse the outpoint from the request.
 	op, err := UnmarshallOutPoint(in.Outpoint)
@@ -1327,7 +1341,7 @@ func (w *WalletKit) BumpFee(ctx context.Context,
 // getWaitingCloseChannel returns the waiting close channel in case it does
 // exist in the underlying channel state database.
 func (w *WalletKit) getWaitingCloseChannel(
-	chanPoint wire.OutPoint) (*channeldb.OpenChannel, error) {
+	chanPoint wire.OutPoint) (*chanstate.OpenChannel, error) {
 
 	// Fetch all channels, which still have their commitment transaction not
 	// confirmed (waiting close channels).
@@ -1336,7 +1350,7 @@ func (w *WalletKit) getWaitingCloseChannel(
 		return nil, err
 	}
 
-	channel := fn.Find(chans, func(c *channeldb.OpenChannel) bool {
+	channel := fn.Find(chans, func(c *chanstate.OpenChannel) bool {
 		return c.FundingOutpoint == chanPoint
 	})
 
@@ -1616,7 +1630,7 @@ func (w *WalletKit) ListSweeps(ctx context.Context,
 		return &ListSweepsResponse{
 			Sweeps: &ListSweepsResponse_TransactionDetails{
 				TransactionDetails: lnrpc.RPCTransactionDetails(
-					txDetails, firstIdx, lastIdx,
+					txDetails, firstIdx, lastIdx, false,
 				),
 			},
 		}, nil
@@ -1692,6 +1706,24 @@ func (w *WalletKit) LabelTransaction(ctx context.Context,
 func (w *WalletKit) FundPsbt(_ context.Context,
 	req *FundPsbtRequest) (*FundPsbtResponse, error) {
 
+	// The removed input policy still arrives under field 15 from old
+	// protobuf clients. Reject it before funding can acquire timed leases.
+	if err := rejectRetiredLeaseSpendConfs(
+		req.ProtoReflect().GetUnknown(), 15,
+	); err != nil {
+		return nil, err
+	}
+
+	// Normalize the explicit no-timeout option once so every funding mode
+	// uses the existing capability, owner checks, and acquisition rollback.
+	var releaseAfterSpendConfs uint32
+	if req.InputLeaseNoExpiry {
+		if req.LockExpirationSeconds != 0 {
+			return nil, errLeaseLifetimeConflict
+		}
+		releaseAfterSpendConfs = btcwallet.NoExpiryLeaseConfs
+	}
+
 	var customLockID *wtxmgr.LockID
 	if len(req.CustomLockId) > 0 {
 		lockID := wtxmgr.LockID{}
@@ -1704,23 +1736,16 @@ func (w *WalletKit) FundPsbt(_ context.Context,
 		customLockID = &lockID
 	}
 
-	if req.InputReleaseAfterSpendConfs > 0 {
+	if releaseAfterSpendConfs > 0 {
 		switch {
 		case customLockID == nil:
-			return nil, errors.New("custom lock ID required for " +
-				"confirmation-controlled input leases")
+			return nil, errMissingCustomLockID
 
 		case *customLockID == (wtxmgr.LockID{}):
-			return nil, errors.New(
-				"custom lock ID must not be all zeros for " +
-					"confirmation-controlled input leases",
-			)
+			return nil, errZeroCustomLockID
 
 		case *customLockID == chanfunding.LndInternalLockID:
-			return nil, errors.New(
-				"reserved custom lock ID cannot be used for " +
-					"confirmation-controlled input leases",
-			)
+			return nil, errReservedCustomLockID
 		}
 	}
 
@@ -1807,7 +1832,7 @@ func (w *WalletKit) FundPsbt(_ context.Context,
 			account, keyScopeFromChangeAddressType(req.ChangeType),
 			packet, minConfs, feeSatPerKW, coinSelectionStrategy,
 			customLockID, customLockDuration,
-			req.InputReleaseAfterSpendConfs,
+			releaseAfterSpendConfs,
 		)
 
 	// The template is specified as a PSBT with the intention to perform
@@ -1885,13 +1910,22 @@ func (w *WalletKit) FundPsbt(_ context.Context,
 			maxFeeRatio = req.MaxFeeRatio
 		}
 
+		// A ratio above 1.0 means the caller explicitly allows fees
+		// exceeding the funded outputs' value (legitimate for sweeps
+		// of small asset-bearing outputs). Make that auditable.
+		if maxFeeRatio > 1.0 {
+			log.Warnf("FundPsbt: caller requested max fee ratio "+
+				"%.2f, allowing fees above the total output "+
+				"value", maxFeeRatio)
+		}
+
 		// Run the actual funding process now, using the channel funding
 		// coin selection algorithm.
 		return w.fundPsbtCoinSelect(
 			account, changeIndex, packet, minConfs, changeType,
 			feeSatPerKW, coinSelectionStrategy, maxFeeRatio,
 			customLockID, customLockDuration,
-			req.InputReleaseAfterSpendConfs,
+			releaseAfterSpendConfs,
 		)
 
 	// The template is specified as a RPC message. We need to create a new
@@ -1901,7 +1935,7 @@ func (w *WalletKit) FundPsbt(_ context.Context,
 
 		txOut := make([]*wire.TxOut, 0, len(tpl.Outputs))
 		for addrStr, amt := range tpl.Outputs {
-			addr, err := btcutil.DecodeAddress(
+			addr, err := address.DecodeAddress(
 				addrStr, w.cfg.ChainParams,
 			)
 			if err != nil {
@@ -1950,7 +1984,7 @@ func (w *WalletKit) FundPsbt(_ context.Context,
 			account, keyScopeFromChangeAddressType(req.ChangeType),
 			packet, minConfs, feeSatPerKW, coinSelectionStrategy,
 			customLockID, customLockDuration,
-			req.InputReleaseAfterSpendConfs,
+			releaseAfterSpendConfs,
 		)
 
 	default:
@@ -2020,21 +2054,11 @@ func (w *WalletKit) fundPsbtInternalWallet(account string,
 			}
 		}
 
-		// currentHeight is needed to determine whether the internal
-		// wallet utxo is still unconfirmed.
-		_, currentHeight, err := w.cfg.Chain.GetBestBlock()
-		if err != nil {
-			return fmt.Errorf("unable to retrieve current "+
-				"height: %v", err)
-		}
-
 		// restrictUnstableUtxos is a filter function which disallows
 		// the usage of unconfirmed outputs published (still in use) by
 		// the sweeper.
-		restrictUnstableUtxos := func(utxo wtxmgr.Credit) bool {
-			// Wallet utxos which are unmined have a height
-			// of -1.
-			if utxo.Height != -1 && utxo.Height <= currentHeight {
+		restrictUnstableUtxos := func(utxo base.Utxo) bool {
+			if utxo.Confirmations > 0 {
 				// Confirmed utxos are always allowed.
 				return true
 			}
@@ -2360,11 +2384,12 @@ func (w *WalletKit) lockAndCreateFundingResponse(packet *psbt.Packet,
 		return nil, fmt.Errorf("could not lock inputs: %w", err)
 	}
 
-	// Convert the lock leases to the RPC format.
-	rpcLocks := marshallLeases(locks)
-	for _, lock := range rpcLocks {
+	// Newly acquired results lack the configured depth. Populate it before
+	// marshalling so FundPsbt and ListLeases share one readback path.
+	for _, lock := range locks {
 		lock.ReleaseAfterSpendConfs = releaseAfterSpendConfs
 	}
+	rpcLocks := marshallLeases(locks)
 
 	return &FundPsbtResponse{
 		FundedPsbt:        buf.Bytes(),
@@ -2407,7 +2432,7 @@ func (w *WalletKit) handleChange(packet *psbt.Packet, changeIndex int32,
 	// address, which is required for some protocols (such as Taproot
 	// Assets).
 	pOut := psbt.POutput{}
-	_, isTaprootChangeAddr := changeAddr.(*btcutil.AddressTaproot)
+	_, isTaprootChangeAddr := changeAddr.(*address.AddressTaproot)
 	if isTaprootChangeAddr {
 		changeAddrInfo, err := w.cfg.Wallet.AddressInfo(changeAddr)
 		if err != nil {
@@ -2442,22 +2467,23 @@ func (w *WalletKit) handleChange(packet *psbt.Packet, changeIndex int32,
 	return newChangeIndex, nil
 }
 
-// marshallLeases converts the lock leases to the RPC format.
+// marshallLeases converts lease results to RPC metadata, acknowledging the
+// wallet's first-confirmed-spend lifetime through the no-expiry boolean.
 func marshallLeases(locks []*base.ListLeasedOutputResult) []*UtxoLease {
 	rpcLocks := make([]*UtxoLease, len(locks))
 	for idx, lock := range locks {
-		lock := lock
 
 		rpcLocks[idx] = &UtxoLease{
 			Id: lock.LockID[:],
 			Outpoint: lnrpc.MarshalOutPoint(
 				&lock.Outpoint,
 			),
-			Expiration:             uint64(lock.Expiration.Unix()),
-			PkScript:               lock.PkScript,
-			Value:                  uint64(lock.Value),
-			ReleaseAfterSpendConfs: lock.ReleaseAfterSpendConfs,
-			ConfirmedSpendHeight:   lock.ConfirmedSpendHeight,
+			Expiration:           uint64(lock.Expiration.Unix()),
+			PkScript:             lock.PkScript,
+			Value:                uint64(lock.Value),
+			ConfirmedSpendHeight: lock.ConfirmedSpendHeight,
+			NoExpiry: lock.ReleaseAfterSpendConfs ==
+				btcwallet.NoExpiryLeaseConfs,
 		}
 	}
 
@@ -2619,21 +2645,14 @@ func (w *WalletKit) FinalizePsbt(_ context.Context,
 }
 
 // marshalWalletAccount converts the properties of an account into its RPC
-// representation.
+// representation and returns its sort-order BIP-0032 account index.
 func marshalWalletAccount(internalScope waddrmgr.KeyScope,
-	account *waddrmgr.AccountProperties) (*Account, error) {
+	account *base.AccountInfo) (*Account, uint32, error) {
 
 	var addrType AddressType
 	switch account.KeyScope {
 	case waddrmgr.KeyScopeBIP0049Plus:
-		// No address schema present represents the traditional BIP-0049
-		// address derivation scheme.
-		if account.AddrSchema == nil {
-			addrType = AddressType_HYBRID_NESTED_WITNESS_PUBKEY_HASH
-			break
-		}
-
-		switch *account.AddrSchema {
+		switch account.AddrSchema {
 		case waddrmgr.KeyScopeBIP0049AddrSchema:
 			addrType = AddressType_NESTED_WITNESS_PUBKEY_HASH
 
@@ -2641,8 +2660,8 @@ func marshalWalletAccount(internalScope waddrmgr.KeyScope,
 			addrType = AddressType_HYBRID_NESTED_WITNESS_PUBKEY_HASH
 
 		default:
-			return nil, fmt.Errorf("unsupported address schema %v",
-				*account.AddrSchema)
+			return nil, 0, fmt.Errorf("unsupported address "+
+				"schema %v", account.AddrSchema)
 		}
 
 	case waddrmgr.KeyScopeBIP0084:
@@ -2655,7 +2674,7 @@ func marshalWalletAccount(internalScope waddrmgr.KeyScope,
 		addrType = AddressType_WITNESS_PUBKEY_HASH
 
 	default:
-		return nil, fmt.Errorf("account %v has unsupported "+
+		return nil, 0, fmt.Errorf("account %v has unsupported "+
 			"key scope %v", account.AccountName, account.KeyScope)
 	}
 
@@ -2667,37 +2686,50 @@ func marshalWalletAccount(internalScope waddrmgr.KeyScope,
 		WatchOnly:        account.IsWatchOnly,
 	}
 
-	// The remaining fields can only be done on accounts other than the
-	// default imported one existing within each key scope.
-	if account.AccountName != waddrmgr.ImportedAddrAccountName {
-		nonHardenedIndex := account.AccountPubKey.ChildIndex() -
-			hdkeychain.HardenedKeyStart
-		rpcAccount.ExtendedPublicKey = account.AccountPubKey.String()
-		if account.MasterKeyFingerprint != 0 {
+	// Preserve the reserved imported-account sort slot after numbered
+	// accounts while keeping imported derivation metadata unset.
+	if account.AccountName == waddrmgr.ImportedAddrAccountName {
+		return rpcAccount, waddrmgr.ImportedAddrAccount, nil
+	}
+
+	var acctIdx uint32
+	if account.AccountNumber != nil {
+		acctIdx = uint32(*account.AccountNumber)
+	}
+
+	if len(account.PublicKey) > 0 {
+		rpcAccount.ExtendedPublicKey = string(account.PublicKey)
+		if account.MasterKeyFingerprint != nil &&
+			*account.MasterKeyFingerprint != 0 {
+
 			var mkfp [4]byte
 			binary.BigEndian.PutUint32(
-				mkfp[:], account.MasterKeyFingerprint,
+				mkfp[:], uint32(*account.MasterKeyFingerprint),
 			)
 			rpcAccount.MasterKeyFingerprint = mkfp[:]
 		}
-		rpcAccount.DerivationPath = fmt.Sprintf("%v/%v'",
-			account.KeyScope, nonHardenedIndex)
+		if account.AccountNumber != nil {
+			rpcAccount.DerivationPath = fmt.Sprintf(
+				"%v/%v'", account.KeyScope, acctIdx,
+			)
+		}
 	}
 
-	return rpcAccount, nil
+	return rpcAccount, acctIdx, nil
 }
 
-// marshalWalletAddressList converts the list of address into its RPC
-// representation.
-func marshalWalletAddressList(w *WalletKit, account *waddrmgr.AccountProperties,
-	addressList []lnwallet.AddressProperty) (*AccountWithAddresses, error) {
+// marshalWalletAddressList converts the list of addresses into its RPC
+// representation along with the resolved BIP-0032 account index for sorting.
+func marshalWalletAddressList(w *WalletKit, account *base.AccountInfo,
+	addressList []lnwallet.AddressProperty) (*AccountWithAddresses,
+	uint32, error) {
 
 	// Get the RPC representation of account.
-	rpcAccount, err := marshalWalletAccount(
+	rpcAccount, acctIdx, err := marshalWalletAccount(
 		w.internalScope(), account,
 	)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	addresses := make([]*AddressProperty, len(addressList))
@@ -2722,7 +2754,7 @@ func marshalWalletAddressList(w *WalletKit, account *waddrmgr.AccountProperties,
 		Addresses:      addresses,
 	}
 
-	return rpcAddressList, nil
+	return rpcAddressList, acctIdx, nil
 }
 
 // ListAccounts retrieves all accounts belonging to the wallet by default. A
@@ -2771,7 +2803,7 @@ func (w *WalletKit) ListAccounts(ctx context.Context,
 			continue
 		}
 
-		rpcAccount, err := marshalWalletAccount(
+		rpcAccount, _, err := marshalWalletAccount(
 			w.internalScope(), account,
 		)
 		if err != nil {
@@ -2780,7 +2812,28 @@ func (w *WalletKit) ListAccounts(ctx context.Context,
 		rpcAccounts = append(rpcAccounts, rpcAccount)
 	}
 
-	return &ListAccountsResponse{Accounts: rpcAccounts}, nil
+	// The accounts above are extended public keys, which say nothing about
+	// when they were created. We return the wallet's birthday along with
+	// them so that a watch-only wallet importing this response doesn't have
+	// to rescan the chain from lnd's default birthday.
+	//
+	// A wallet that somehow has no birthday at all reports zero rather than
+	// the nonsense a uint64 cast of a pre-epoch time would produce, since
+	// zero is what the InitWallet request already reads as "unknown".
+	//
+	// The comparison has to stay a positivity check and not become an
+	// IsZero one: a non-zero time before 1970 has a negative Unix value,
+	// which is exactly what the cast below would turn into a timestamp
+	// somewhere past the year 292 billion.
+	var birthdayTimestamp uint64
+	if birthday := w.cfg.Wallet.Birthday(); birthday.Unix() > 0 {
+		birthdayTimestamp = uint64(birthday.Unix())
+	}
+
+	return &ListAccountsResponse{
+		Accounts:                   rpcAccounts,
+		MasterKeyBirthdayTimestamp: birthdayTimestamp,
+	}, nil
 }
 
 // errAccountCreationNotAcked is returned on a release build when the caller
@@ -2864,7 +2917,7 @@ func (w *WalletKit) XCreateAccount(_ context.Context,
 		return nil, err
 	}
 
-	rpcAccount, err := marshalWalletAccount(w.internalScope(), account)
+	rpcAccount, _, err := marshalWalletAccount(w.internalScope(), account)
 	if err != nil {
 		return nil, err
 	}
@@ -2907,21 +2960,44 @@ func (w *WalletKit) ListAddresses(ctx context.Context,
 		return nil, err
 	}
 
-	// Create a slice of accounts from addressLists map.
-	accounts := make([]*waddrmgr.AccountProperties, 0, len(addressLists))
-	for account := range addressLists {
-		accounts = append(accounts, account)
+	type accountAddressEntry struct {
+		scope   waddrmgr.KeyScope
+		acctNum uint32
+		entry   *AccountWithAddresses
+	}
+
+	entries := make([]accountAddressEntry, 0, len(addressLists))
+	for account, addressList := range addressLists {
+		rpcAddressList, acctNum, err := marshalWalletAddressList(
+			w, account, addressList,
+		)
+		if err != nil {
+			return nil, err
+		}
+
+		entries = append(entries, accountAddressEntry{
+			scope:   account.KeyScope,
+			acctNum: acctNum,
+			entry:   rpcAddressList,
+		})
 	}
 
 	// Sort the accounts by derivation path.
-	sort.Slice(accounts, func(i, j int) bool {
-		scopeI := accounts[i].KeyScope
-		scopeJ := accounts[j].KeyScope
+	sort.Slice(entries, func(i, j int) bool {
+		scopeI := entries[i].scope
+		scopeJ := entries[j].scope
 		if scopeI.Purpose == scopeJ.Purpose {
 			if scopeI.Coin == scopeJ.Coin {
-				acntNumI := accounts[i].AccountNumber
-				acntNumJ := accounts[j].AccountNumber
-				return acntNumI < acntNumJ
+				// Break ties by account name so accounts that
+				// share a key scope and account number are
+				// ordered deterministically instead of
+				// depending on Go map iteration order.
+				if entries[i].acctNum == entries[j].acctNum {
+					return entries[i].entry.Name <
+						entries[j].entry.Name
+				}
+
+				return entries[i].acctNum < entries[j].acctNum
 			}
 
 			return scopeI.Coin < scopeJ.Coin
@@ -2930,17 +3006,9 @@ func (w *WalletKit) ListAddresses(ctx context.Context,
 		return scopeI.Purpose < scopeJ.Purpose
 	})
 
-	rpcAddressLists := make([]*AccountWithAddresses, 0, len(addressLists))
-	for _, account := range accounts {
-		addressList := addressLists[account]
-		rpcAddressList, err := marshalWalletAddressList(
-			w, account, addressList,
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		rpcAddressLists = append(rpcAddressLists, rpcAddressList)
+	rpcAddressLists := make([]*AccountWithAddresses, 0, len(entries))
+	for _, entry := range entries {
+		rpcAddressLists = append(rpcAddressLists, entry.entry)
 	}
 
 	return &ListAddressesResponse{
@@ -2987,12 +3055,29 @@ func parseAddrType(addrType AddressType,
 // follows the same standard as bitcoin core and btcd.
 const msgSignaturePrefix = "Bitcoin Signed Message:\n"
 
+// errAddressMessageSigningUnsupported is returned when the underlying wallet
+// controller does not expose the compact address-signing capability.
+var errAddressMessageSigningUnsupported = errors.New(
+	"wallet does not support signing messages with addresses",
+)
+
+// addressMessageSigner is an optional wallet capability for signing a 32-byte
+// digest in compact recoverable ECDSA format using the private key backing a
+// wallet-managed address.
+type addressMessageSigner interface {
+	SignCompactWithAddr(addr address.Address, digest []byte) ([]byte, error)
+}
+
+// Compile-time assertion ensuring BtcWallet satisfies addressMessageSigner so
+// signature drift cannot silently disable SignMessageWithAddr.
+var _ addressMessageSigner = (*btcwallet.BtcWallet)(nil)
+
 // SignMessageWithAddr signs a message with the private key of the provided
 // address. The address needs to belong to the lnd wallet.
 func (w *WalletKit) SignMessageWithAddr(_ context.Context,
 	req *SignMessageWithAddrRequest) (*SignMessageWithAddrResponse, error) {
 
-	addr, err := btcutil.DecodeAddress(req.Addr, w.cfg.ChainParams)
+	addr, err := address.DecodeAddress(req.Addr, w.cfg.ChainParams)
 	if err != nil {
 		return nil, fmt.Errorf("unable to decode address: %w", err)
 	}
@@ -3002,39 +3087,28 @@ func (w *WalletKit) SignMessageWithAddr(_ context.Context,
 			"the wrong network %s", req.Addr)
 	}
 
-	// Fetch address infos from own wallet and check whether it belongs
-	// to the lnd wallet.
-	managedAddr, err := w.cfg.Wallet.AddressInfo(addr)
-	if err != nil {
-		return nil, fmt.Errorf("address could not be found in the "+
-			"wallet database: %w", err)
-	}
-
-	// Verifying by checking the interface type that the wallet knows about
-	// the public and private keys so it can sign the message with the
-	// private key of this address.
-	pubKey, ok := managedAddr.(waddrmgr.ManagedPubKeyAddress)
-	if !ok {
-		return nil, fmt.Errorf("private key to address is unknown")
-	}
-
+	// Compute the Bitcoin Signed Message double-SHA256 digest before
+	// delegating compact ECDSA signing to the wallet capability.
 	digest, err := doubleHashMessage(msgSignaturePrefix, string(req.Msg))
 	if err != nil {
 		return nil, err
 	}
 
-	// For all address types (P2WKH, NP2WKH,P2TR) the ECDSA compact signing
-	// algorithm is used. For P2TR addresses this represents a special case.
-	// ECDSA is used to create a compact signature which makes the public
-	// key of the signature recoverable. For Schnorr no known compact
-	// signing algorithm exists yet.
-	privKey, err := pubKey.PrivKey()
-	if err != nil {
-		return nil, fmt.Errorf("no private key could be "+
-			"fetched from wallet database: %w", err)
+	// Resolve the optional compact-signing capability across any wallet
+	// wrapper adapters so WalletKit never casts managed addresses directly.
+	msgSigner, ok := lnwallet.ResolveWalletCapability[addressMessageSigner](
+		w.cfg.Wallet,
+	)
+	if !ok {
+		return nil, errAddressMessageSigningUnsupported
 	}
 
-	sigBytes := ecdsa.SignCompact(privKey, digest, pubKey.Compressed())
+	// For all address types (P2WKH, NP2WKH, P2TR) the ECDSA compact
+	// signing algorithm is used so that the public key is recoverable.
+	sigBytes, err := msgSigner.SignCompactWithAddr(addr, digest)
+	if err != nil {
+		return nil, err
+	}
 
 	// Bitcoin signatures are base64 encoded (being compatible with
 	// bitcoin-core and btcd).
@@ -3079,65 +3153,65 @@ func (w *WalletKit) VerifyMessageWithAddr(_ context.Context,
 		serializedPubkey = pk.SerializeUncompressed()
 	}
 
-	addr, err := btcutil.DecodeAddress(req.Addr, w.cfg.ChainParams)
+	decodedAddr, err := address.DecodeAddress(req.Addr, w.cfg.ChainParams)
 	if err != nil {
 		return nil, fmt.Errorf("unable to decode address: %w", err)
 	}
 
-	if !addr.IsForNet(w.cfg.ChainParams) {
+	if !decodedAddr.IsForNet(w.cfg.ChainParams) {
 		return nil, fmt.Errorf("encoded address is for"+
 			"the wrong network %s", req.Addr)
 	}
 
 	var (
-		address    btcutil.Address
-		pubKeyHash = btcutil.Hash160(serializedPubkey)
+		addr       address.Address
+		pubKeyHash = address.Hash160(serializedPubkey)
 	)
 
 	// Ensure the address is one of the supported types.
-	switch addr.(type) {
-	case *btcutil.AddressPubKeyHash:
-		address, err = btcutil.NewAddressPubKeyHash(
+	switch decodedAddr.(type) {
+	case *address.AddressPubKeyHash:
+		addr, err = address.NewAddressPubKeyHash(
 			pubKeyHash, w.cfg.ChainParams,
 		)
 		if err != nil {
 			return nil, err
 		}
 
-	case *btcutil.AddressWitnessPubKeyHash:
-		address, err = btcutil.NewAddressWitnessPubKeyHash(
+	case *address.AddressWitnessPubKeyHash:
+		addr, err = address.NewAddressWitnessPubKeyHash(
 			pubKeyHash, w.cfg.ChainParams,
 		)
 		if err != nil {
 			return nil, err
 		}
 
-	case *btcutil.AddressScriptHash:
+	case *address.AddressScriptHash:
 		// Check if address is a Nested P2WKH (NP2WKH).
-		address, err = btcutil.NewAddressWitnessPubKeyHash(
+		addr, err = address.NewAddressWitnessPubKeyHash(
 			pubKeyHash, w.cfg.ChainParams,
 		)
 		if err != nil {
 			return nil, err
 		}
 
-		witnessScript, err := txscript.PayToAddrScript(address)
+		witnessScript, err := txscript.PayToAddrScript(addr)
 		if err != nil {
 			return nil, err
 		}
 
-		address, err = btcutil.NewAddressScriptHashFromHash(
-			btcutil.Hash160(witnessScript), w.cfg.ChainParams,
+		addr, err = address.NewAddressScriptHashFromHash(
+			address.Hash160(witnessScript), w.cfg.ChainParams,
 		)
 		if err != nil {
 			return nil, err
 		}
 
-	case *btcutil.AddressTaproot:
+	case *address.AddressTaproot:
 		// Only addresses without a tapscript are allowed because
 		// the verification is using the internal key.
 		tapKey := txscript.ComputeTaprootKeyNoScript(pk)
-		address, err = btcutil.NewAddressTaproot(
+		addr, err = address.NewAddressTaproot(
 			schnorr.SerializePubKey(tapKey),
 			w.cfg.ChainParams,
 		)
@@ -3150,9 +3224,47 @@ func (w *WalletKit) VerifyMessageWithAddr(_ context.Context,
 	}
 
 	return &VerifyMessageWithAddrResponse{
-		Valid:  req.Addr == address.EncodeAddress(),
+		Valid:  req.Addr == addr.EncodeAddress(),
 		Pubkey: serializedPubkey,
 	}, nil
+}
+
+// normalizeHybridBIP49PubKey rewrites a BIP-0044-versioned extended public key
+// onto its network's SLIP-0132 BIP-0049 version when importing a hybrid
+// BIP-0049Plus account so ImportAccount selects KeyScopeBIP0049Plus.
+func normalizeHybridBIP49PubKey(pubKey *hdkeychain.ExtendedKey,
+	chainParams *chaincfg.Params) (*hdkeychain.ExtendedKey, error) {
+
+	// Leave extended private keys and keys whose BIP-0044 version does not
+	// match the configured network untouched so btcwallet preserves its
+	// own private-key and network-mismatch rejection errors.
+	if pubKey.IsPrivate() || !pubKey.IsForNet(chainParams) {
+		return pubKey, nil
+	}
+
+	// Map each network's BIP-0044 extended public key version to its
+	// corresponding SLIP-0132 BIP-0049 version (simnet shares mainnet
+	// BIP-0049 version bytes in btcwallet).
+	var targetVersion waddrmgr.HDVersion
+	switch waddrmgr.HDVersion(binary.BigEndian.Uint32(pubKey.Version())) {
+	case waddrmgr.HDVersionMainNetBIP0044,
+		waddrmgr.HDVersionSimNetBIP0044:
+
+		targetVersion = waddrmgr.HDVersionMainNetBIP0049
+
+	case waddrmgr.HDVersionTestNetBIP0044:
+		targetVersion = waddrmgr.HDVersionTestNetBIP0049
+
+	default:
+		return pubKey, nil
+	}
+
+	// Encode the target HD version in big-endian and clone the extended
+	// key with that prefix while preserving all key material and depth.
+	var verBytes [4]byte
+	binary.BigEndian.PutUint32(verBytes[:], uint32(targetVersion))
+
+	return pubKey.CloneWithVersion(verBytes[:])
 }
 
 // ImportAccount imports an account backed by an account extended public key.
@@ -3200,6 +3312,19 @@ func (w *WalletKit) ImportAccount(_ context.Context,
 		return nil, err
 	}
 
+	// Normalize BIP-0044 public keys matching the configured network to
+	// SLIP-0132 BIP-0049 for hybrid imports because parseAddrType maps
+	// hybrid BIP-0049 to WitnessPubKey, which btcwallet otherwise resolves
+	// to KeyScopeBIP0084 on BIP-0044 prefixes.
+	if req.AddressType == AddressType_HYBRID_NESTED_WITNESS_PUBKEY_HASH {
+		accountPubKey, err = normalizeHybridBIP49PubKey(
+			accountPubKey, w.cfg.ChainParams,
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	accountProps, extAddrs, intAddrs, err := w.cfg.Wallet.ImportAccount(
 		req.Name, accountPubKey, mkfp, addrType, req.DryRun,
 	)
@@ -3207,7 +3332,9 @@ func (w *WalletKit) ImportAccount(_ context.Context,
 		return nil, err
 	}
 
-	rpcAccount, err := marshalWalletAccount(w.internalScope(), accountProps)
+	rpcAccount, _, err := marshalWalletAccount(
+		w.internalScope(), accountProps,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -3338,14 +3465,13 @@ func (w *WalletKit) ImportTapscript(_ context.Context,
 		return nil, fmt.Errorf("invalid script")
 	}
 
-	taprootScope := waddrmgr.KeyScopeBIP0086
-	addr, err := w.cfg.Wallet.ImportTaprootScript(taprootScope, tapscript)
+	addr, err := w.cfg.Wallet.ImportTaprootScript(tapscript)
 	if err != nil {
 		return nil, fmt.Errorf("error importing script into wallet: %w",
 			err)
 	}
 
 	return &ImportTapscriptResponse{
-		P2TrAddress: addr.Address().String(),
+		P2TrAddress: addr.Addr.String(),
 	}, nil
 }

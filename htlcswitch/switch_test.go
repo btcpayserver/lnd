@@ -1,9 +1,11 @@
 package htlcswitch
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -11,10 +13,13 @@ import (
 	mrand "math/rand"
 	"reflect"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/davecgh/go-spew/spew"
+	sphinx "github.com/lightningnetwork/lightning-onion"
 	"github.com/lightningnetwork/lnd/actor"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/channeldb"
@@ -444,7 +449,6 @@ func TestSwitchForwardMapping(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			testSwitchForwardMapping(
@@ -664,7 +668,6 @@ func TestSwitchSendHTLCMapping(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			testSwitchSendHtlcMapping(
@@ -801,7 +804,7 @@ func TestSwitchUpdateScid(t *testing.T) {
 	link.realScid = realScid
 	link.confirmedZC = true
 
-	err = s.UpdateShortChanID(chanID)
+	err = s.UpdateShortChanID(chanID, realScid)
 	require.NoError(t, err)
 
 	// Assert that aliasToReal is populated and there is an entry in
@@ -1920,7 +1923,6 @@ func TestCircularForwards(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -2035,7 +2037,7 @@ func TestNodeIDNonStrictRouting(t *testing.T) {
 	// Forward many HTLCs so that random selection would almost certainly
 	// land on the incoming channel, which will be sorted out by the switch.
 	const numHTLCs = 20
-	for i := 0; i < numHTLCs; i++ {
+	for i := range numHTLCs {
 		var hash [sha256.Size]byte
 		hash[0] = byte(i)
 
@@ -2235,7 +2237,6 @@ func TestCheckCircularForward(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
 
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -2319,7 +2320,6 @@ func TestSkipIneligibleLinksMultiHopForward(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
 		t.Run(test.name, func(t *testing.T) {
 			testSkipIneligibleLinksMultiHopForward(t, &test)
 		})
@@ -3242,7 +3242,7 @@ func TestSwitchGetAttemptResult(t *testing.T) {
 		isResolution: true,
 	}
 
-	err = s.networkResults.storeResult(paymentID, n)
+	err = s.attemptStore.StoreResult(paymentID, n)
 	require.NoError(t, err, "unable to store result")
 
 	// The result should be available.
@@ -3291,6 +3291,103 @@ func TestSwitchGetAttemptResult(t *testing.T) {
 
 	case <-time.After(1 * time.Second):
 		t.Fatalf("result not received")
+	}
+}
+
+// TestSwitchGetPersistedPaddingFailure verifies that a failure which only
+// authenticates under the fixed-work padding key remains unreadable after the
+// network result is stored and the switch restarts.
+func TestSwitchGetPersistedPaddingFailure(t *testing.T) {
+	t.Parallel()
+
+	const (
+		attemptID  = uint64(123)
+		failureHex = "bb14913391f8ae53b5766d8a812600c19810ab62" +
+			"fc4f7655cd36e1da226bdf15c0d1df1529de09b425c92ea5" +
+			"50a9940f" +
+			"3e48474e3b1abea126161f002eb02921d1101b36144758b3" +
+			"3c83698c0" +
+			"12159f20502cf9316b99c7a18604ad1a310fe3f02d31136d" +
+			"cb6e81d" +
+			"c4430fcc48de0a4ee5e919ad5e7df592ada9d0e37d3d1451" +
+			"d116092" +
+			"29238fa9c9abe078fd7a53587c7b0331da3edac3ac4e5784" +
+			"3896f2f" +
+			"35119c4750d66b897ab3e01541c52438022db8cd54e7ca34" +
+			"415a400" +
+			"cad7281e6b84aa48fa56631be48428f5d405e649c7cb98c7" +
+			"2ff28834" +
+			"b8c74cf9fdb6dff345ec78382ba1ec358a079253bc422ba5" +
+			"12dd299d" +
+			"62b2175032e6f40515b58247eb0c09cb9abd16254427a149" +
+			"4c7518b" +
+			"00bba691fec40555dd2dcad57f7039a799d72714cc85"
+	)
+
+	reason, err := hex.DecodeString(failureHex)
+	require.NoError(t, err)
+
+	dbPath := t.TempDir()
+	t.Run("persist result", func(t *testing.T) {
+		db := channeldb.OpenForTesting(t, dbPath)
+		s, err := initSwitchWithDB(testStartingHeight, db)
+		require.NoError(t, err)
+		require.NoError(t, s.Start())
+		t.Cleanup(func() {
+			require.NoError(t, s.Stop())
+		})
+
+		err = s.attemptStore.StoreResult(attemptID, &networkResult{
+			msg: &lnwire.UpdateFailHTLC{
+				Reason: reason,
+			},
+		})
+		require.NoError(t, err)
+	})
+
+	// Reopen the same database so the result must be deserialized from the
+	// durable store rather than delivered from an in-memory subscriber.
+	db := channeldb.OpenForTesting(t, dbPath)
+
+	s, err := initSwitchWithDB(testStartingHeight, db)
+	require.NoError(t, err)
+	require.NoError(t, s.Start())
+	t.Cleanup(func() {
+		require.NoError(t, s.Stop())
+	})
+
+	storedResult, err := s.attemptStore.GetResult(attemptID)
+	require.NoError(t, err)
+	storedFailure, ok := storedResult.msg.(*lnwire.UpdateFailHTLC)
+	require.True(t, ok)
+	require.Equal(t, lnwire.OpaqueReason(reason), storedFailure.Reason)
+
+	routeKeyBytes := make([]byte, 32)
+	routeKeyBytes[31] = 1
+	_, routeKey := btcec.PrivKeyFromBytes(routeKeyBytes)
+	sessionKey, _ := btcec.PrivKeyFromBytes(
+		bytes.Repeat([]byte{'A'}, 32),
+	)
+
+	decrypter := &SphinxErrorDecrypter{
+		OnionErrorDecrypter: sphinx.NewOnionErrorDecrypter(
+			&sphinx.Circuit{
+				SessionKey:  sessionKey,
+				PaymentPath: []*btcec.PublicKey{routeKey},
+			},
+		),
+	}
+	resultChan, err := s.GetAttemptResult(
+		attemptID, lntypes.Hash{}, decrypter,
+	)
+	require.NoError(t, err)
+
+	select {
+	case result := <-resultChan:
+		require.ErrorIs(t, result.Error, ErrUnreadableFailureMessage)
+
+	case <-time.After(time.Second):
+		t.Fatal("result not received")
 	}
 }
 
@@ -3507,7 +3604,6 @@ func TestHtlcNotifier(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
 
 		t.Run(test.name, func(t *testing.T) {
 			testHtcNotifier(
@@ -3843,7 +3939,12 @@ type mockForwardInterceptor struct {
 func (m *mockForwardInterceptor) InterceptForwardHtlc(
 	intercepted InterceptedPacket) error {
 
-	m.interceptedChan <- intercepted
+	// Give up once the test is over, so that a test that fails before it
+	// reads the packet doesn't leave the interceptable switch blocked.
+	select {
+	case m.interceptedChan <- intercepted:
+	case <-m.t.Context().Done():
+	}
 
 	return nil
 }
@@ -4050,8 +4151,32 @@ func (c *interceptableSwitchTestContext) createSettlePacket(
 func TestSwitchHoldForward(t *testing.T) {
 	t.Parallel()
 
+	// The test asserts on packet delivery with fixed one second waits.
+	// Inside a synctest bubble those waits use the fake clock, which only
+	// advances once every goroutine of the test is blocked. So a positive
+	// wait can't time out while the switch is still busy with a database
+	// commit on a loaded runner, and a negative wait costs no real time.
+	synctest.Test(t, testSwitchHoldForward)
+}
+
+func testSwitchHoldForward(t *testing.T) {
 	c := newInterceptableSwitchTestContext(t)
 	defer c.finish()
+
+	// The mock peers each own a switch that is never started, so nothing
+	// stops its tickers. We stop them here, as no goroutine may outlive the
+	// synctest bubble.
+	for _, link := range []*mockChannelLink{
+		c.aliceChannelLink, c.bobChannelLink,
+	} {
+		server, ok := link.peer.(*mockServer)
+		require.True(t, ok)
+
+		cfg := server.htlcSwitch.cfg
+		t.Cleanup(cfg.FwdEventTicker.Stop)
+		t.Cleanup(cfg.LogEventTicker.Stop)
+		t.Cleanup(cfg.AckEventTicker.Stop)
+	}
 
 	notifier := &mock.ChainNotifier{
 		EpochChan: make(chan *chainntnfs.BlockEpoch, 1),
@@ -4069,8 +4194,15 @@ func TestSwitchHoldForward(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, switchForwardInterceptor.Start())
 
+	// Stop the interceptable switch even if an assertion fails, as no
+	// goroutine may outlive the synctest bubble. Stopping it twice only
+	// returns an error.
+	interceptor := switchForwardInterceptor
+	t.Cleanup(func() { _ = interceptor.Stop() })
+
 	switchForwardInterceptor.SetInterceptor(c.forwardInterceptor.InterceptForwardHtlc)
 	linkQuit := make(chan struct{})
+	t.Cleanup(func() { close(linkQuit) })
 
 	// Test a forward that expires too soon.
 	packet := c.createTestPacket()
@@ -4272,6 +4404,8 @@ func TestSwitchHoldForward(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.NoError(t, switchForwardInterceptor.Start())
+	requireInterceptor := switchForwardInterceptor
+	t.Cleanup(func() { _ = requireInterceptor.Stop() })
 
 	// Forward a fresh packet. It is expected to be failed immediately,
 	// because there is no interceptor registered.
@@ -4286,7 +4420,7 @@ func TestSwitchHoldForward(t *testing.T) {
 	// Forward a replayed packet. It is expected to be held until the
 	// interceptor connects. To continue the test, it needs to be ran in a
 	// goroutine.
-	errChan := make(chan error)
+	errChan := make(chan error, 1)
 	go func() {
 		errChan <- switchForwardInterceptor.ForwardPackets(
 			linkQuit, true, c.createTestPacket(),
@@ -4714,6 +4848,8 @@ func TestInterceptableSwitchExpiryTooFar(t *testing.T) {
 // TestSwitchDustForwarding tests that the switch properly fails HTLC's which
 // have incoming or outgoing links that breach their fee thresholds.
 func TestSwitchDustForwarding(t *testing.T) {
+	requireDevBuild(t)
+
 	t.Parallel()
 
 	// We'll create a three-hop network:
@@ -5339,7 +5475,6 @@ func TestSwitchForwardFailAlias(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
 
 		t.Run(test.name, func(t *testing.T) {
 			testSwitchForwardFailAlias(t, test.zeroConf)
@@ -5549,7 +5684,6 @@ func TestSwitchAliasFailAdd(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
 
 		t.Run(test.name, func(t *testing.T) {
 			testSwitchAliasFailAdd(
@@ -5738,7 +5872,6 @@ func TestSwitchHandlePacketForward(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
 
 		t.Run(test.name, func(t *testing.T) {
 			testSwitchHandlePacketForward(
@@ -5895,7 +6028,6 @@ func TestSwitchAliasInterceptFail(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
 
 		t.Run(test.name, func(t *testing.T) {
 			testSwitchAliasInterceptFail(t, test.zeroConf)
@@ -6144,4 +6276,593 @@ func TestChanCloseErrChan(t *testing.T) {
 		case <-time.After(shortTimeout):
 		}
 	})
+}
+
+// TestSwitchFailOrphanedAttempt demonstrates that a caller to GetAttemptResult
+// will hang if an attempt is orphaned in a state where it has been initialized
+// but not actually dispatched. We then verify that a this scenario is resolved
+// via FailPendingAttempt storing a final failed result, thereby unblocking the
+// GetAttemptResult subscriber.
+func TestSwitchFailOrphanedAttempt(t *testing.T) {
+	t.Parallel()
+
+	s, err := initSwitchWithTempDB(t, 0)
+	require.NoError(t, err)
+	require.NoError(t, s.Start())
+	t.Cleanup(func() { require.NoError(t, s.Stop()) })
+
+	// Manually initialize an attempt in the store. This simulates the "bad"
+	// state where an attempt is pending but has no corresponding circuit.
+	attemptID := uint64(1)
+	err = s.attemptStore.InitAttempt(attemptID)
+	require.NoError(t, err, "unable to initialize attempt")
+
+	// Now, call GetAttemptResult. This function returns a channel that will
+	// deliver the result.
+	resChan, err := s.GetAttemptResult(
+		attemptID, lntypes.Hash{}, nil,
+	)
+	require.NoError(t, err)
+
+	// We expect the call to hang. We'll use a timeout to verify that no
+	// result is received from the channel.
+	select {
+	case <-resChan:
+		t.Fatalf("received result unexpectedly, should have hung")
+	case <-time.After(100 * time.Millisecond):
+		// This is the expected path, the call has "hung" for 100ms.
+	}
+
+	// Now, simulate the fix by manually calling FailPendingAttempt.
+	err = s.attemptStore.FailPendingAttempt(attemptID, NewLinkError(
+		&lnwire.FailTemporaryNodeFailure{}),
+	)
+	require.NoError(t, err, "unable to fail attempt")
+
+	// The channel should now un-block and deliver the final failed
+	// result.
+	select {
+	case result := <-resChan:
+		// We expect a result with an error, indicating failure.
+		require.Error(t, result.Error, "expected a failed result")
+	case <-time.After(1 * time.Second):
+		t.Fatalf("did not receive result after manual failure")
+	}
+}
+
+// TestSwitchOrphanCleanup tests that the switch's startup procedure will
+// correctly identify and clean up any orphaned attempts. This includes both
+// simple pending orphans (from a crash after InitAttempt) and "half-open"
+// circuit orphans (from a crash after CommitCircuits).
+func TestSwitchOrphanCleanup(t *testing.T) {
+	t.Parallel()
+
+	const attemptID = uint64(1)
+
+	testCases := []struct {
+		name        string
+		setupOrphan func(t *testing.T, s *Switch, cdb *channeldb.DB)
+	}{
+		{
+			name: "pre-commit orphan",
+			setupOrphan: func(t *testing.T, s *Switch,
+				_ *channeldb.DB) {
+
+				// Manually initialize an attempt to simulate
+				// the state of the database if the node crashed
+				// after InitAttempt but before CommitCircuits.
+				err := s.attemptStore.InitAttempt(attemptID)
+				require.NoError(t, err, "unable to init")
+			},
+		},
+		{
+			name: "half-open circuit orphan",
+			setupOrphan: func(t *testing.T, s *Switch,
+				_ *channeldb.DB) {
+
+				// Manually initialize an attempt and commit a
+				// circuit to simulate the state of the database
+				// if the node crashed after CommitCircuits but
+				// before the packet was handed off to the link.
+				err := s.attemptStore.InitAttempt(attemptID)
+				require.NoError(t, err, "unable to init")
+
+				htlc := &lnwire.UpdateAddHTLC{
+					PaymentHash: lntypes.Hash{0x01},
+				}
+
+				// We'll create a dummy outgoing channel ID to
+				// attach to the circuit. The existence of an
+				// outgoingChanID is what makes this a
+				// "half-open" orphan, as the switch knows it
+				// was intended to be forwarded somewhere.
+				const outgoingChanID = 123
+				packet := &htlcPacket{
+					incomingChanID: hop.Source,
+					incomingHTLCID: attemptID,
+					outgoingChanID: lnwire.
+						NewShortChanIDFromInt(
+							outgoingChanID,
+						),
+					htlc:   htlc,
+					amount: htlc.Amount,
+				}
+
+				circuit := newPaymentCircuit(
+					&htlc.PaymentHash, packet,
+				)
+				_, err = s.circuits.CommitCircuits(circuit)
+				require.NoError(t, err, "commit failed")
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Create a temporary database path that will persist
+			// across restarts.
+			tempPath := t.TempDir()
+
+			// First, we'll create a database and a switch
+			// instance.
+			cdb1 := channeldb.OpenForTesting(t, tempPath)
+			s1, err := initSwitchWithDB(0, cdb1)
+			require.NoError(t, err)
+			require.NoError(t, s1.Start())
+
+			// Call the specific setup function for this test case
+			// to create the desired orphan state.
+			tc.setupOrphan(t, s1, cdb1)
+
+			// We must stop the switch and close its database to
+			// ensure the state is flushed to disk at tempPath.
+			require.NoError(t, s1.Stop())
+			require.NoError(t, cdb1.Close())
+
+			// Now, we'll create a new database instance from the
+			// same path and a new switch. This simulates a node
+			// restart.
+			cdb2 := channeldb.OpenForTesting(t, tempPath)
+			t.Cleanup(func() { cdb2.Close() })
+
+			s2, err := initSwitchWithDB(0, cdb2)
+			require.NoError(t, err)
+			require.NoError(t, s2.Start())
+			t.Cleanup(func() { require.NoError(t, s2.Stop()) })
+
+			// After startup, we query the store for our orphaned
+			// attempt ID. We expect to find a final FAILED
+			// result, as the janitor should have cleaned it up.
+			result, err := s2.attemptStore.GetResult(attemptID)
+			require.NoError(t, err, "expected final result")
+			require.NotNil(t, result, "result should not be nil")
+
+			// The result should be a failure message.
+			failMsg, ok := result.msg.(*lnwire.UpdateFailHTLC)
+			require.True(t, ok, "expected fail message")
+
+			// The cleanup routine uses a generic failure reason.
+			require.True(t, result.unencrypted, "unencrypted")
+			reason, err := lnwire.DecodeFailure(
+				bytes.NewReader(failMsg.Reason), 0,
+			)
+			require.NoError(t, err, "unable to decode failure")
+
+			// We expect a FailTemporaryNodeFailure.
+			_, ok = reason.(*lnwire.FailTemporaryNodeFailure)
+			require.True(t, ok, "expected temp node failure")
+		})
+	}
+}
+
+// TestExtractResult is a unit test for the extractResult function. It verifies
+// that the function correctly processes network results under various
+// conditions.
+func TestExtractResult(t *testing.T) {
+	t.Parallel()
+
+	// Define mock data to be used across test cases.
+	preimage := lntypes.Preimage{1}
+	hash := preimage.Hash()
+	attemptID := uint64(42)
+	encryptedReason := []byte("encrypted reason")
+
+	// Create a mock deobfuscator that will successfully "decrypt" the
+	// reason.
+	decryptedFailure := NewLinkError(
+		lnwire.NewTemporaryChannelFailure(nil),
+	)
+	mockDeobfuscator := &mockErrorDecryptor{
+		result: &ForwardingError{
+			msg: decryptedFailure.WireMessage(),
+		},
+	}
+
+	// Create a mock unencrypted failure message.
+	var unencryptedReasonBytes bytes.Buffer
+	unencryptedFailure := lnwire.NewTemporaryChannelFailure(nil)
+	err := lnwire.EncodeFailure(&unencryptedReasonBytes,
+		unencryptedFailure, 0,
+	)
+	require.NoError(t, err)
+
+	//nolint:ll
+	tests := []struct {
+		name           string
+		deobfuscator   ErrorDecrypter
+		networkResult  *networkResult
+		expectedResult *PaymentResult
+		expectedErr    bool
+	}{
+		//  1. A successful payment (UpdateFulfillHTLC) correctly
+		//     returns the preimage.
+		{
+			name:         "success with preimage",
+			deobfuscator: nil,
+			networkResult: &networkResult{
+				msg: &lnwire.UpdateFulfillHTLC{
+					PaymentPreimage: preimage,
+				},
+			},
+			expectedResult: &PaymentResult{
+				Preimage: preimage,
+			},
+		},
+		//  2. A failed payment (UpdateFailHTLC) with no deobfuscator
+		//     correctly returns the opaque, encrypted error reason.
+		{
+			name:         "fail with no deobfuscator",
+			deobfuscator: nil,
+			networkResult: &networkResult{
+				msg: &lnwire.UpdateFailHTLC{
+					Reason: encryptedReason,
+				},
+			},
+			expectedResult: &PaymentResult{
+				EncryptedError: encryptedReason,
+			},
+		},
+		//  3. A failed payment with a deobfuscator correctly decrypts
+		//     and returns the underlying failure message.
+		{
+			name:         "fail with deobfuscator",
+			deobfuscator: mockDeobfuscator,
+			networkResult: &networkResult{
+				msg: &lnwire.UpdateFailHTLC{
+					Reason: encryptedReason,
+				},
+			},
+			expectedResult: &PaymentResult{
+				Error: NewForwardingError(
+					decryptedFailure.WireMessage(), 0,
+				),
+			},
+		},
+		//  4. An unencrypted, local failure is correctly decoded and
+		//     returned.
+		{
+			name:         "unencrypted local failure",
+			deobfuscator: nil,
+			networkResult: &networkResult{
+				msg: &lnwire.UpdateFailHTLC{
+					Reason: unencryptedReasonBytes.Bytes(),
+				},
+				unencrypted: true,
+			},
+			expectedResult: &PaymentResult{
+				Error: NewLinkError(unencryptedFailure),
+			},
+		},
+		//  5. An unencrypted, local failure is correctly decoded and
+		//     returned.
+		{
+			name:         "unencrypted local failure no reason",
+			deobfuscator: nil,
+			networkResult: &networkResult{
+				msg: &lnwire.UpdateFailHTLC{
+					Reason: []byte{},
+				},
+				unencrypted: true,
+			},
+			expectedResult: &PaymentResult{
+				Error: &LinkError{
+					msg:           unencryptedFailure,
+					FailureDetail: OutgoingFailureDecodeError,
+				},
+			},
+		},
+		//  6. An on-chain resolution failure is correctly identified
+		//     and returned.
+		{
+			name:         "on-chain resolution failure",
+			deobfuscator: nil,
+			networkResult: &networkResult{
+				msg: &lnwire.UpdateFailHTLC{
+					Reason: nil,
+				},
+				isResolution: true,
+			},
+			expectedResult: &PaymentResult{
+				Error: NewDetailedLinkError(
+					&lnwire.FailPermanentChannelFailure{},
+					OutgoingFailureOnChainTimeout,
+				),
+			},
+		},
+		//  7. An unknown message type results in an error.
+		{
+			name:          "unknown message type",
+			deobfuscator:  nil,
+			networkResult: &networkResult{msg: &lnwire.UpdateAddHTLC{}},
+			expectedErr:   true,
+		},
+	}
+
+	// Initialize a bare-bones switch. It's only needed for context,
+	// the functions under test have no side effects on it.
+	s, err := initSwitchWithTempDB(t, testStartingHeight)
+	require.NoError(t, err)
+	err = s.Start()
+	require.NoError(t, err)
+	defer func() {
+		err := s.Stop()
+		require.NoError(t, err)
+	}()
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			result, err := s.extractResult(
+				tt.deobfuscator, tt.networkResult,
+				attemptID, hash,
+			)
+
+			if tt.expectedErr {
+				require.Error(t, err)
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tt.expectedResult, result)
+		})
+	}
+}
+
+// TestOnChainResolutionFailure verifies that an on-chain resolution failure
+// read back from the result store is classified as a permanent on-chain
+// channel failure, rather than being misclassified as an unreadable failure.
+//
+// The result must travel through the store: the lnwire codec turns a nil
+// reason into a non-nil empty slice, and only the persisted (disk-fetch) path
+// exercises that transformation. The in-memory path is covered by
+// TestExtractResult.
+func TestOnChainResolutionFailure(t *testing.T) {
+	t.Parallel()
+
+	s, err := initSwitchWithTempDB(t, testStartingHeight)
+	require.NoError(t, err, "unable to init switch")
+	require.NoError(t, s.Start(), "unable to start switch")
+	defer func() {
+		require.NoError(t, s.Stop(), "unable to stop switch")
+	}()
+
+	// rhash is only cosmetic here: parseFailedPayment uses the payment hash
+	// solely for log lines, not for result lookup (that is keyed by attempt
+	// ID).
+	rhash := lntypes.Hash{1}
+
+	// onChainTimeout is the error the resolution branch produces for an
+	// on-chain HTLC timeout.
+	onChainTimeout := NewDetailedLinkError(
+		&lnwire.FailPermanentChannelFailure{},
+		OutgoingFailureOnChainTimeout,
+	)
+
+	tests := []struct {
+		name         string
+		isResolution bool
+		reason       lnwire.OpaqueReason
+		wantErr      error
+	}{
+		// An on-chain resolution with a nil reason round-trips to a
+		// non-nil empty slice. This is the case the fix addresses.
+		{
+			name:         "on-chain resolution, empty reason",
+			isResolution: true,
+			reason:       nil,
+			wantErr:      onChainTimeout,
+		},
+
+		// A resolution carrying a real reason must still decrypt, so
+		// the widened predicate cannot swallow populated reasons.
+		{
+			name:         "on-chain resolution, non-empty reason",
+			isResolution: true,
+			reason:       lnwire.OpaqueReason{1, 2, 3},
+			wantErr:      ErrUnreadableFailureMessage,
+		},
+	}
+
+	for i, tt := range tests {
+		attemptID := uint64(i + 1)
+
+		t.Run(tt.name, func(t *testing.T) {
+			// A deobfuscator that fails to decrypt, standing in for
+			// an empty/invalid reason. If the resolution branch is
+			// wrongly skipped, this surfaces as
+			// ErrUnreadableFailureMessage.
+			deobfuscator := &mockErrorDecryptor{
+				err: ErrUnreadableFailureMessage,
+			}
+
+			// Store the result, which serializes the reason and
+			// transforms a nil reason into a non-nil empty slice on
+			// read-back.
+			storedResult := &networkResult{
+				msg: &lnwire.UpdateFailHTLC{
+					Reason: tt.reason,
+				},
+				isResolution: tt.isResolution,
+			}
+			err := s.attemptStore.StoreResult(
+				attemptID, storedResult,
+			)
+			require.NoError(t, err, "unable to store result")
+
+			// Fetch the result through the normal path and confirm
+			// it is classified as expected.
+			resultChan, err := s.GetAttemptResult(
+				attemptID, rhash, deobfuscator,
+			)
+			require.NoError(t, err, "unable to get result")
+
+			// We expect a result immediately since it is already in
+			// the store.
+			select {
+			case res := <-resultChan:
+				require.NotNil(t, res.Error,
+					"expected error for failed result")
+				require.Equal(t, tt.wantErr, res.Error)
+
+			case <-time.After(1 * time.Second):
+				t.Fatalf("result not received")
+			}
+		})
+	}
+}
+
+// TestInterceptableSwitchNoOpForwardRequiresAuth verifies that an incoming
+// NoOp forward never creates an outgoing circuit without an explicit
+// interceptor resolution, even when interception is optional. Ordinary
+// forwards keep the optional-interceptor behavior.
+func TestInterceptableSwitchNoOpForwardRequiresAuth(t *testing.T) {
+	t.Parallel()
+
+	c := newInterceptableSwitchTestContext(t)
+	defer c.finish()
+
+	notifier := &mock.ChainNotifier{
+		EpochChan: make(chan *chainntnfs.BlockEpoch, 1),
+	}
+	notifier.EpochChan <- &chainntnfs.BlockEpoch{
+		Height: testStartingHeight,
+	}
+
+	interceptSwitch, err := NewInterceptableSwitch(
+		&InterceptableSwitchConfig{
+			Switch:             c.s,
+			CltvRejectDelta:    c.cltvRejectDelta,
+			CltvInterceptDelta: c.cltvInterceptDelta,
+			Notifier:           notifier,
+		},
+	)
+	require.NoError(t, err)
+	require.NoError(t, interceptSwitch.Start())
+	defer func() {
+		require.NoError(t, interceptSwitch.Stop())
+	}()
+
+	linkQuit := make(chan struct{})
+
+	newNoOpPacket := func() *htlcPacket {
+		packet := c.createTestPacket()
+		packet.incomingNoOp = true
+
+		return packet
+	}
+
+	// Without an interceptor, an ordinary forward is processed normally.
+	require.NoError(t, interceptSwitch.ForwardPackets(
+		linkQuit, false, c.createTestPacket(),
+	))
+	receivedPkt := assertOutgoingLinkReceive(t, c.bobChannelLink, true)
+	assertNumCircuits(t, c.s, 1, 1)
+
+	require.NoError(t, interceptSwitch.ForwardPackets(
+		linkQuit, false,
+		c.createSettlePacket(receivedPkt.outgoingHTLCID),
+	))
+	assertOutgoingLinkReceive(t, c.aliceChannelLink, true)
+	assertNumCircuits(t, c.s, 0, 0)
+
+	// A new NoOp forward without an interceptor is failed back instead of
+	// being forwarded.
+	require.NoError(t, interceptSwitch.ForwardPackets(
+		linkQuit, false, newNoOpPacket(),
+	))
+	assertOutgoingLinkReceive(t, c.bobChannelLink, false)
+	assertOutgoingLinkReceive(t, c.aliceChannelLink, true)
+	assertNumCircuits(t, c.s, 0, 0)
+
+	// A replayed NoOp forward without a known circuit is held until an
+	// interceptor connects.
+	require.NoError(t, interceptSwitch.ForwardPackets(
+		linkQuit, true, newNoOpPacket(),
+	))
+	assertOutgoingLinkReceive(t, c.bobChannelLink, false)
+	assertOutgoingLinkReceive(t, c.aliceChannelLink, false)
+	assertNumCircuits(t, c.s, 0, 0)
+
+	interceptSwitch.SetInterceptor(
+		c.forwardInterceptor.InterceptForwardHtlc,
+	)
+	intercepted := c.forwardInterceptor.getIntercepted()
+
+	// Disconnecting the optional interceptor must not release the held
+	// NoOp forward into the switch.
+	interceptSwitch.SetInterceptor(nil)
+	assertOutgoingLinkReceive(t, c.bobChannelLink, false)
+	assertNumCircuits(t, c.s, 0, 0)
+
+	// Once the interceptor reconnects, the held forward is replayed and an
+	// explicit resume authorizes it.
+	interceptSwitch.SetInterceptor(
+		c.forwardInterceptor.InterceptForwardHtlc,
+	)
+	require.Equal(
+		t, intercepted.IncomingCircuit,
+		c.forwardInterceptor.getIntercepted().IncomingCircuit,
+	)
+
+	require.NoError(t, interceptSwitch.Resolve(&FwdResolution{
+		Action: FwdActionResume,
+		Key:    intercepted.IncomingCircuit,
+	}))
+	receivedPkt = assertOutgoingLinkReceive(t, c.bobChannelLink, true)
+	assertNumCircuits(t, c.s, 1, 1)
+
+	require.NoError(t, interceptSwitch.ForwardPackets(
+		linkQuit, false,
+		c.createSettlePacket(receivedPkt.outgoingHTLCID),
+	))
+	assertOutgoingLinkReceive(t, c.aliceChannelLink, true)
+	assertNumCircuits(t, c.s, 0, 0)
+
+	// A NoOp forward offered to a connected interceptor is retained when
+	// the interceptor disconnects and is failed back once its auto-fail
+	// height is reached.
+	require.NoError(t, interceptSwitch.ForwardPackets(
+		linkQuit, false, newNoOpPacket(),
+	))
+	intercepted = c.forwardInterceptor.getIntercepted()
+
+	interceptSwitch.SetInterceptor(nil)
+	assertOutgoingLinkReceive(t, c.bobChannelLink, false)
+	assertOutgoingLinkReceive(t, c.aliceChannelLink, false)
+	assertNumCircuits(t, c.s, 0, 0)
+
+	autoFailHeight, err := intercepted.Deadline.LeftToSome().UnwrapOrErr(
+		errInvalidHeldDeadlineType,
+	)
+	require.NoError(t, err)
+
+	notifier.EpochChan <- &chainntnfs.BlockEpoch{
+		Height: int32(autoFailHeight),
+	}
+	assertOutgoingLinkReceive(t, c.aliceChannelLink, true)
+	assertOutgoingLinkReceive(t, c.bobChannelLink, false)
+	assertNumCircuits(t, c.s, 0, 0)
 }

@@ -10,12 +10,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/davecgh/go-spew/spew"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/keychain"
@@ -69,7 +70,7 @@ func TestPsbtIntent(t *testing.T) {
 	)
 	require.NoError(t, err, "error calculating script")
 	witnessScriptHash := sha256.Sum256(script)
-	addr, err := btcutil.NewAddressWitnessScriptHash(
+	addr, err := address.NewAddressWitnessScriptHash(
 		witnessScriptHash[:], &params,
 	)
 	require.NoError(t, err, "unable to encode address")
@@ -190,7 +191,7 @@ func TestPsbtIntentBasePsbt(t *testing.T) {
 	)
 	require.NoError(t, err, "error calculating script")
 	witnessScriptHash := sha256.Sum256(script)
-	addr, err := btcutil.NewAddressWitnessScriptHash(
+	addr, err := address.NewAddressWitnessScriptHash(
 		witnessScriptHash[:], &params,
 	)
 	require.NoError(t, err, "unable to encode address")
@@ -456,7 +457,6 @@ func TestPsbtVerify(t *testing.T) {
 
 	// Loop through all our test cases.
 	for _, tc := range testCases {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			// Reset the state from a previous test and create a new
 			// pending PSBT that we can manipulate.
@@ -622,7 +622,6 @@ func TestPsbtFinalize(t *testing.T) {
 
 	// Loop through all our test cases.
 	for _, tc := range testCases {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			// Reset the state from a previous test and create a new
 			// pending PSBT that we can manipulate.
@@ -739,7 +738,6 @@ func TestVerifyAllInputsSegWit(t *testing.T) {
 	}}
 
 	for _, tc := range testCases {
-		tc := tc
 
 		t.Run(tc.name, func(t *testing.T) {
 			r := strings.NewReader(tc.packet)

@@ -7,10 +7,10 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 )
 
 const (
@@ -103,11 +103,10 @@ const (
 )
 
 // confNtfnSet holds all known, registered confirmation notifications for a
-// txid/output script. If duplicates notifications are requested, only one
-// historical dispatch will be spawned to ensure redundant scans are not
-// permitted. A single conf detail will be constructed and dispatched to all
-// interested
-// clients.
+// txid/output script. Duplicate notifications share historical scan results.
+// If a later notification has an earlier height hint than the set's coverage,
+// only the previously uncovered prefix is scanned. A single conf detail will
+// be constructed and dispatched to all interested clients.
 type confNtfnSet struct {
 	// ntfns keeps tracks of all the active client notification requests for
 	// a transaction/output script
@@ -116,6 +115,24 @@ type confNtfnSet struct {
 	// rescanStatus represents the current rescan state for the
 	// transaction/output script.
 	rescanStatus rescanState
+
+	// coverageStart is the earliest height from which every block is
+	// known, or is being scanned, not to include the request. It combines
+	// the origin of a cached hint, the historical scans dispatched for
+	// this set, and tip notifications. An outstanding script scan can lower
+	// this boundary before it is safe to persist as a hint origin.
+	coverageStart uint32
+
+	// pendingRescans is the number of historical scans whose results have
+	// not yet been reported. The set cannot safely advance its height hint
+	// until all of them complete without finding the transaction.
+	//
+	// A backend that fails a scan never reports its result, so the count
+	// stays above zero. A restart can retry the prefix from an earlier
+	// subscriber's hint unless an error prevented an unsafe cached hint
+	// from being removed. Details found by any scan or at tip are still
+	// dispatched.
+	pendingRescans uint32
 
 	// details serves as a cache of the confirmation details of a
 	// transaction that we'll use to determine if a transaction/output
@@ -126,12 +143,35 @@ type confNtfnSet struct {
 	details *TxConfirmation
 }
 
+// scriptScanPending reports whether an outstanding scan can still find a
+// different transaction paying this script. A known txid identifies a single
+// transaction, so its match height can be used immediately.
+func (s *confNtfnSet) scriptScanPending(request ConfRequest) bool {
+	return request.TxID == ZeroHash && s.pendingRescans > 0
+}
+
 // newConfNtfnSet constructs a fresh confNtfnSet for a group of clients
 // interested in a notification for a particular txid.
 func newConfNtfnSet() *confNtfnSet {
 	return &confNtfnSet{
 		ntfns:        make(map[uint64]*ConfNtfn),
 		rescanStatus: rescanNotStarted,
+	}
+}
+
+// notifyHistoricalConfDone signals that a confirmation notification no longer
+// has a historical scan in flight.
+func notifyHistoricalConfDone(ntfn *ConfNtfn) {
+	select {
+	case ntfn.Event.HistoricalScanDone <- struct{}{}:
+	default:
+	}
+}
+
+// notifyHistoricalConfSetDone signals every subscriber in a confirmation set.
+func notifyHistoricalConfSetDone(confSet *confNtfnSet) {
+	for _, ntfn := range confSet.ntfns {
+		notifyHistoricalConfDone(ntfn)
 	}
 }
 
@@ -148,10 +188,36 @@ type spendNtfnSet struct {
 	// request (outpoint/output script).
 	rescanStatus rescanState
 
+	// coverageStart is the earliest height from which every block is
+	// known, or is being scanned, not to include the request. It combines
+	// the origin of a cached hint, the historical scans dispatched for
+	// this set, and tip notifications. An outstanding script scan can lower
+	// this boundary before it is safe to persist as a hint origin.
+	coverageStart uint32
+
+	// pendingRescans is the number of historical scans whose results have
+	// not yet been reported. The set cannot safely advance its height hint
+	// until all of them complete without finding a spend.
+	//
+	// A backend that fails a scan never reports its result, so the count
+	// stays above zero. A restart can retry the prefix from an earlier
+	// subscriber's hint unless an error prevented an unsafe legacy hint
+	// from being removed. Details found by any scan or at tip are still
+	// dispatched.
+	pendingRescans uint32
+
 	// details serves as a cache of the spend details for an outpoint/output
 	// script that we'll use to determine if it has already been spent at
 	// the time of registration.
 	details *SpendDetail
+}
+
+// scriptScanPending reports whether an outstanding scan can still find a
+// different transaction spending this script. A known outpoint can only be
+// spent once on the active chain, so its match height can be used
+// immediately.
+func (s *spendNtfnSet) scriptScanPending(request SpendRequest) bool {
+	return request.OutPoint == ZeroOutPoint && s.pendingRescans > 0
 }
 
 // newSpendNtfnSet constructs a new spend notification set.
@@ -280,6 +346,11 @@ type HistoricalConfDispatch struct {
 	// EndHeight specifies the last block height (inclusive) that the
 	// historical scan should consider.
 	EndHeight uint32
+
+	// Supplemental is true if this dispatch scans only the prefix below a
+	// range that an earlier dispatch or tip notifications already cover.
+	// Its EndHeight is a fixed boundary rather than the current tip.
+	Supplemental bool
 }
 
 // ConfRegistration encompasses all of the information required for callers to
@@ -453,6 +524,27 @@ type HistoricalSpendDispatch struct {
 	// EndHeight specifies the last block height (inclusive) that the
 	// historical rescan should consider.
 	EndHeight uint32
+
+	// Supplemental is true if this dispatch scans only the prefix below a
+	// range that an earlier dispatch or tip notifications already cover.
+	// Its EndHeight is a fixed boundary rather than the current tip.
+	Supplemental bool
+
+	// origin is the earliest height covered once this scan completes,
+	// including any cached progress it resumes from.
+	origin uint32
+}
+
+// ProgressHints returns the spend hints a backend persists once this scan has
+// processed every block up to the given height without finding a spend. They
+// carry the scan's origin, so they only apply to later registrations whose
+// own hint is covered by it.
+func (d *HistoricalSpendDispatch) ProgressHints(
+	height uint32) SpendHints {
+
+	return SpendHints{
+		d.SpendRequest: {Height: height, Origin: d.origin},
+	}
 }
 
 // SpendRegistration encompasses all of the information required for callers to
@@ -609,6 +701,30 @@ func (n *TxNotifier) newConfNtfn(txid *chainhash.Hash,
 	}, nil
 }
 
+// cachedScanStart returns the height at which the first historical scan for a
+// request must begin, along with the earliest height that the scan and the
+// cached hint cover together. A cached hint only applies if the subscriber's
+// own hint is not below the hint's origin, since the cache says nothing about
+// blocks below it. A legacy hint without an origin is trusted only for the
+// first subscriber, as before origins were persisted.
+func cachedScanStart(heightHint uint32, cached HeightHint,
+	found bool) (uint32, uint32) {
+
+	if !found {
+		return heightHint, heightHint
+	}
+
+	origin := cached.Origin
+	if origin == 0 {
+		origin = heightHint
+	}
+	if heightHint < origin || cached.Height <= heightHint {
+		return heightHint, heightHint
+	}
+
+	return cached.Height, origin
+}
+
 // RegisterConf handles a new confirmation notification request. The client will
 // be notified when the transaction/output script gets a sufficient number of
 // confirmations in the blockchain.
@@ -638,28 +754,6 @@ func (n *TxNotifier) RegisterConf(txid *chainhash.Hash, pkScript []byte,
 		return nil, err
 	}
 
-	// Before proceeding to register the notification, we'll query our
-	// height hint cache to determine whether a better one exists.
-	//
-	// TODO(conner): verify that all submitted height hints are identical.
-	startHeight := ntfn.HeightHint
-	hint, err := n.confirmHintCache.QueryConfirmHint(ntfn.ConfRequest)
-	if err == nil {
-		if hint > startHeight {
-			Log.Debugf("Using height hint %d retrieved from cache "+
-				"for %v instead of %d for conf subscription",
-				hint, ntfn.ConfRequest, startHeight)
-			startHeight = hint
-		}
-	} else if err != ErrConfirmHintNotFound {
-		Log.Errorf("Unable to query confirm hint for %v: %v",
-			ntfn.ConfRequest, err)
-	}
-
-	Log.Infof("New confirmation subscription: conf_id=%d, %v, "+
-		"num_confs=%v height_hint=%d", ntfn.ConfID, ntfn.ConfRequest,
-		numConfs, startHeight)
-
 	n.Lock()
 	defer n.Unlock()
 
@@ -672,11 +766,50 @@ func (n *TxNotifier) RegisterConf(txid *chainhash.Hash, pkScript []byte,
 	}
 	confSet.ntfns[ntfn.ConfID] = ntfn
 
+	// The first registration queries our height hint cache to determine
+	// whether a better starting height exists. We hold the lock so that
+	// updateHints cannot change the hint underneath us.
+	startHeight := ntfn.HeightHint
+	initialRescan := confSet.rescanStatus == rescanNotStarted
+	if initialRescan {
+		hint, err := QueryConfirmHintWithOrigin(
+			n.confirmHintCache, ntfn.ConfRequest,
+		)
+		if err != nil && !errors.Is(err, ErrConfirmHintNotFound) {
+			Log.Errorf("Unable to query confirm hint for %v: %v",
+				ntfn.ConfRequest, err)
+		}
+
+		startHeight, confSet.coverageStart = cachedScanStart(
+			ntfn.HeightHint, hint, err == nil,
+		)
+		if startHeight != ntfn.HeightHint {
+			Log.Debugf("Using height hint %d retrieved from cache "+
+				"for %v instead of %d for conf subscription",
+				startHeight, ntfn.ConfRequest, ntfn.HeightHint)
+		}
+	}
+
+	Log.Infof("New confirmation subscription: conf_id=%d, %v, "+
+		"num_confs=%v height_hint=%d", ntfn.ConfID, ntfn.ConfRequest,
+		numConfs, startHeight)
+
+	// A later subscriber can provide an earlier height hint than the
+	// set's coverage. Unless the confirmation is already known, the prefix
+	// below the covered range must then be scanned.
+	scanPrefix := !initialRescan && confSet.details == nil &&
+		ntfn.HeightHint < confSet.coverageStart
+
 	switch confSet.rescanStatus {
 
 	// A prior rescan has already completed and we are actively watching at
 	// tip for this request.
 	case rescanComplete:
+		// Continue below and scan the previously uncovered prefix.
+		if scanPrefix {
+			break
+		}
+
 		// If the confirmation details for this set of notifications has
 		// already been found, we'll attempt to deliver them immediately
 		// to this client.
@@ -704,6 +837,7 @@ func (n *TxNotifier) RegisterConf(txid *chainhash.Hash, pkScript []byte,
 				return nil, err
 			}
 		}
+		notifyHistoricalConfDone(ntfn)
 
 		return &ConfRegistration{
 			Event:              ntfn.Event,
@@ -715,6 +849,12 @@ func (n *TxNotifier) RegisterConf(txid *chainhash.Hash, pkScript []byte,
 	// another. When the rescan returns, this notification's details will be
 	// updated as well.
 	case rescanPending:
+		// The pending scan does not cover this subscriber's complete
+		// historical range, so scan the uncovered prefix as well.
+		if scanPrefix {
+			break
+		}
+
 		Log.Debugf("Waiting for pending rescan to finish before "+
 			"notifying %v at tip", ntfn.ConfRequest)
 
@@ -728,6 +868,35 @@ func (n *TxNotifier) RegisterConf(txid *chainhash.Hash, pkScript []byte,
 	case rescanNotStarted:
 	}
 
+	endHeight := n.currentHeight
+	if scanPrefix {
+		// Only a visible legacy height above the requested start can
+		// skip this prefix on restart. Disabled queries return zero.
+		// If the cache fails, still serve the live subscription.
+		hint, err := QueryConfirmHintWithOrigin(
+			n.confirmHintCache, ntfn.ConfRequest,
+		)
+		if err == nil && hint.Origin == 0 && hint.Height > heightHint {
+			err = n.confirmHintCache.PurgeConfirmHint(
+				ntfn.ConfRequest,
+			)
+		}
+		if err != nil && !errors.Is(err, ErrConfirmHintNotFound) {
+			Log.Errorf("Unable to invalidate legacy confirm hint "+
+				"for %v: %v", ntfn.ConfRequest, err)
+		}
+
+		// Bound the uncovered prefix by the current tip. Higher
+		// blocks will be seen when they reconnect after a reorg.
+		startHeight = ntfn.HeightHint
+		endHeight = min(confSet.coverageStart-1, n.currentHeight)
+		confSet.coverageStart = startHeight
+
+		Log.Debugf("Extending historical confirmation rescan for %v "+
+			"to include range %d-%d", ntfn.ConfRequest,
+			startHeight, endHeight)
+	}
+
 	// If the provided or cached height hint indicates that the
 	// transaction with the given txid/output script is to be confirmed at a
 	// height greater than the notifier's current height, we'll refrain from
@@ -737,10 +906,12 @@ func (n *TxNotifier) RegisterConf(txid *chainhash.Hash, pkScript []byte,
 			"dispatching historical confirmation rescan for %v",
 			ntfn.ConfRequest)
 
-		// Set the rescan status to complete, which will allow the
-		// notifier to start delivering messages for this set
-		// immediately.
-		confSet.rescanStatus = rescanComplete
+		// If no other scan is pending, mark the set complete so the
+		// notifier can start delivering messages for it immediately.
+		if confSet.pendingRescans == 0 {
+			confSet.rescanStatus = rescanComplete
+			notifyHistoricalConfDone(ntfn)
+		}
 		return &ConfRegistration{
 			Event:              ntfn.Event,
 			HistoricalDispatch: nil,
@@ -756,14 +927,16 @@ func (n *TxNotifier) RegisterConf(txid *chainhash.Hash, pkScript []byte,
 	// current height. The notifier will begin also watching for
 	// confirmations at tip starting with the next block.
 	dispatch := &HistoricalConfDispatch{
-		ConfRequest: ntfn.ConfRequest,
-		StartHeight: startHeight,
-		EndHeight:   n.currentHeight,
+		ConfRequest:  ntfn.ConfRequest,
+		StartHeight:  startHeight,
+		EndHeight:    endHeight,
+		Supplemental: scanPrefix,
 	}
 
 	// Set this confSet's status to pending, ensuring subsequent
 	// registrations don't also attempt a dispatch.
 	confSet.rescanStatus = rescanPending
+	confSet.pendingRescans++
 
 	return &ConfRegistration{
 		Event:              ntfn.Event,
@@ -845,24 +1018,46 @@ func (n *TxNotifier) UpdateConfDetails(confRequest ConfRequest,
 			confRequest)
 	}
 
-	// If the confirmation details were already found at tip, all existing
-	// notifications will have been dispatched or queued for dispatch. We
-	// can exit early to avoid sending too many notifications on the
-	// buffered channels.
-	if confSet.details != nil {
-		return nil
+	if confSet.pendingRescans > 0 {
+		confSet.pendingRescans--
 	}
 
-	// The historical dispatch has been completed for this confSet. We'll
-	// update the rescan status and cache any details that were found. If
-	// the details are nil, that implies we did not find them and will
-	// continue to watch for them at tip.
-	confSet.rescanStatus = rescanComplete
+	if confSet.pendingRescans == 0 {
+		defer notifyHistoricalConfSetDone(confSet)
+	}
+
+	// Keep the active confirmation. If this scan found an older payment
+	// to the same script, the ascending scan stopped at that earlier
+	// match, so some blocks below active.BlockHeight may never have been
+	// scanned. The active height is a safe upper bound for that range, so
+	// raise coverageStart to it to keep the range scannable on restart.
+	if active := confSet.details; active != nil {
+		if confRequest.TxID == ZeroHash && details != nil &&
+			details.BlockHeight < active.BlockHeight {
+
+			confSet.coverageStart = max(
+				confSet.coverageStart, active.BlockHeight,
+			)
+		}
+
+		return nil
+	}
 
 	// The notifier has yet to reach the height at which the
 	// transaction/output script was included in a block, so we should defer
 	// until handling it then within ConnectTip.
 	if details == nil {
+		// Another scan is still checking an earlier range. An empty
+		// result cannot advance the shared height hint until all scans
+		// finish.
+		if confSet.pendingRescans > 0 {
+			return nil
+		}
+
+		// Every historical scan has completed for this confSet without
+		// finding the details, so we'll watch for them at tip.
+		confSet.rescanStatus = rescanComplete
+
 		Log.Debugf("Confirmation details for %v not found during "+
 			"historical dispatch, waiting to dispatch at tip",
 			confRequest)
@@ -870,8 +1065,8 @@ func (n *TxNotifier) UpdateConfDetails(confRequest ConfRequest,
 		// We'll commit the current height as the confirm hint to
 		// prevent another potentially long rescan if we restart before
 		// a new block comes in.
-		err := n.confirmHintCache.CommitConfirmHint(
-			n.currentHeight, confRequest,
+		err := n.commitConfirmHint(
+			confRequest, confSet, n.currentHeight,
 		)
 		if err != nil {
 			// The error is not fatal as this is an optimistic
@@ -884,6 +1079,10 @@ func (n *TxNotifier) UpdateConfDetails(confRequest ConfRequest,
 	}
 
 	if details.BlockHeight > n.currentHeight {
+		if confSet.pendingRescans == 0 {
+			confSet.rescanStatus = rescanComplete
+		}
+
 		Log.Debugf("Confirmation details for %v found above current "+
 			"height, waiting to dispatch at tip", confRequest)
 
@@ -891,13 +1090,12 @@ func (n *TxNotifier) UpdateConfDetails(confRequest ConfRequest,
 	}
 
 	Log.Debugf("Updating confirmation details for %v", confRequest)
+	confSet.rescanStatus = rescanComplete
 
-	err := n.confirmHintCache.CommitConfirmHint(
-		details.BlockHeight, confRequest,
-	)
+	err := n.commitConfirmHint(confRequest, confSet, details.BlockHeight)
 	if err != nil {
-		// The error is not fatal, so we should not return an error to
-		// the caller.
+		// The cache is optional. Deliver the match even if its hint
+		// could not be stored or invalidated.
 		Log.Errorf("Unable to update confirm hint to %d for %v: %v",
 			details.BlockHeight, confRequest, err)
 	}
@@ -922,6 +1120,29 @@ func (n *TxNotifier) UpdateConfDetails(confRequest ConfRequest,
 	}
 
 	return nil
+}
+
+// commitConfirmHint persists the height from which a new scan for the request
+// must begin, or removes the hint if a script scan is still outstanding.
+// The caller must hold the TxNotifier's lock.
+func (n *TxNotifier) commitConfirmHint(confRequest ConfRequest,
+	confSet *confNtfnSet, height uint32) error {
+
+	// Neither the new match nor a cached height from before a reorg can
+	// rule out an earlier payment in the outstanding range.
+	if confSet.scriptScanPending(confRequest) {
+		return n.confirmHintCache.PurgeConfirmHint(confRequest)
+	}
+
+	return CommitConfirmHints(
+		n.confirmHintCache,
+		ConfirmHints{
+			confRequest: {
+				Height: height,
+				Origin: confSet.coverageStart,
+			},
+		},
+	)
 }
 
 // dispatchConfDetails attempts to cache and dispatch details to a particular
@@ -1072,27 +1293,8 @@ func (n *TxNotifier) RegisterSpend(outpoint *wire.OutPoint, pkScript []byte,
 		return nil, err
 	}
 
-	// Before proceeding to register the notification, we'll query our spend
-	// hint cache to determine whether a better one exists.
-	startHeight := ntfn.HeightHint
-	hint, err := n.spendHintCache.QuerySpendHint(ntfn.SpendRequest)
-	if err == nil {
-		if hint > startHeight {
-			Log.Debugf("Using height hint %d retrieved from cache "+
-				"for %v instead of %d for spend subscription",
-				hint, ntfn.SpendRequest, startHeight)
-			startHeight = hint
-		}
-	} else if err != ErrSpendHintNotFound {
-		Log.Errorf("Unable to query spend hint for %v: %v",
-			ntfn.SpendRequest, err)
-	}
-
 	n.Lock()
 	defer n.Unlock()
-
-	Log.Debugf("New spend subscription: spend_id=%d, %v, height_hint=%d",
-		ntfn.SpendID, ntfn.SpendRequest, startHeight)
 
 	// Keep track of the notification request so that we can properly
 	// dispatch a spend notification later on.
@@ -1105,6 +1307,39 @@ func (n *TxNotifier) RegisterSpend(outpoint *wire.OutPoint, pkScript []byte,
 	}
 	spendSet.ntfns[ntfn.SpendID] = ntfn
 
+	// The first registration queries our spend hint cache to determine
+	// whether a better starting height exists. We hold the lock so that
+	// updateHints cannot change the hint underneath us.
+	startHeight := ntfn.HeightHint
+	initialRescan := spendSet.rescanStatus == rescanNotStarted
+	if initialRescan {
+		hint, err := QuerySpendHintWithOrigin(
+			n.spendHintCache, ntfn.SpendRequest,
+		)
+		if err != nil && !errors.Is(err, ErrSpendHintNotFound) {
+			Log.Errorf("Unable to query spend hint for %v: %v",
+				ntfn.SpendRequest, err)
+		}
+
+		startHeight, spendSet.coverageStart = cachedScanStart(
+			ntfn.HeightHint, hint, err == nil,
+		)
+		if startHeight != ntfn.HeightHint {
+			Log.Debugf("Using height hint %d retrieved from cache "+
+				"for %v instead of %d for spend subscription",
+				startHeight, ntfn.SpendRequest, ntfn.HeightHint)
+		}
+	}
+
+	Log.Debugf("New spend subscription: spend_id=%d, %v, height_hint=%d",
+		ntfn.SpendID, ntfn.SpendRequest, startHeight)
+
+	// A later subscriber can provide an earlier height hint than the
+	// set's coverage. Unless the spend is already known, the prefix below
+	// the covered range must then be scanned.
+	scanPrefix := !initialRescan && spendSet.details == nil &&
+		ntfn.HeightHint < spendSet.coverageStart
+
 	// We'll now let the caller know whether a historical rescan is needed
 	// depending on the current rescan status.
 	switch spendSet.rescanStatus {
@@ -1113,6 +1348,11 @@ func (n *TxNotifier) RegisterSpend(outpoint *wire.OutPoint, pkScript []byte,
 	// and cached, then we can use them to immediately dispatch the spend
 	// notification to the client.
 	case rescanComplete:
+		// Continue below and scan the previously uncovered prefix.
+		if scanPrefix {
+			break
+		}
+
 		Log.Debugf("Attempting to dispatch spend for %v on "+
 			"registration since rescan has finished",
 			ntfn.SpendRequest)
@@ -1131,6 +1371,12 @@ func (n *TxNotifier) RegisterSpend(outpoint *wire.OutPoint, pkScript []byte,
 	// If there is an active rescan to determine whether the request has
 	// been spent, then we won't trigger another one.
 	case rescanPending:
+		// The pending scan does not cover this subscriber's complete
+		// historical range, so scan the uncovered prefix as well.
+		if scanPrefix {
+			break
+		}
+
 		Log.Debugf("Waiting for pending rescan to finish before "+
 			"notifying %v at tip", ntfn.SpendRequest)
 
@@ -1146,6 +1392,35 @@ func (n *TxNotifier) RegisterSpend(outpoint *wire.OutPoint, pkScript []byte,
 	case rescanNotStarted:
 	}
 
+	endHeight := n.currentHeight
+	if scanPrefix {
+		// Only a visible legacy height above the requested start can
+		// skip this prefix on restart. Disabled queries return zero.
+		// If the cache fails, still serve the live subscription.
+		hint, err := QuerySpendHintWithOrigin(
+			n.spendHintCache, ntfn.SpendRequest,
+		)
+		if err == nil && hint.Origin == 0 && hint.Height > heightHint {
+			err = n.spendHintCache.PurgeSpendHint(
+				ntfn.SpendRequest,
+			)
+		}
+		if err != nil && !errors.Is(err, ErrSpendHintNotFound) {
+			Log.Errorf("Unable to invalidate legacy spend hint "+
+				"for %v: %v", ntfn.SpendRequest, err)
+		}
+
+		// Bound the uncovered prefix by the current tip. Higher
+		// blocks will be seen when they reconnect after a reorg.
+		startHeight = ntfn.HeightHint
+		endHeight = min(spendSet.coverageStart-1, n.currentHeight)
+		spendSet.coverageStart = startHeight
+
+		Log.Debugf("Extending historical spend rescan for %v to "+
+			"include range %d-%d", ntfn.SpendRequest, startHeight,
+			endHeight)
+	}
+
 	// However, if the spend hint, either provided by the caller or
 	// retrieved from the cache, is found to be at a later height than the
 	// TxNotifier is aware of, then we'll refrain from dispatching a
@@ -1154,10 +1429,11 @@ func (n *TxNotifier) RegisterSpend(outpoint *wire.OutPoint, pkScript []byte,
 		Log.Debugf("Spend hint of %d for %v is above current height %d",
 			startHeight, ntfn.SpendRequest, n.currentHeight)
 
-		// We'll also set the rescan status as complete to ensure that
-		// spend hints for this request get updated upon
-		// connected/disconnected blocks.
-		spendSet.rescanStatus = rescanComplete
+		// If no other scan is pending, mark the set complete so spend
+		// hints for it are updated upon connected/disconnected blocks.
+		if spendSet.pendingRescans == 0 {
+			spendSet.rescanStatus = rescanComplete
+		}
 		return &SpendRegistration{
 			Event:              ntfn.Event,
 			HistoricalDispatch: nil,
@@ -1168,16 +1444,19 @@ func (n *TxNotifier) RegisterSpend(outpoint *wire.OutPoint, pkScript []byte,
 	// We'll set the rescan status to pending to ensure subsequent
 	// notifications don't also attempt a historical dispatch.
 	spendSet.rescanStatus = rescanPending
+	spendSet.pendingRescans++
 
 	Log.Debugf("Dispatching historical spend rescan for %v, start=%d, "+
-		"end=%d", ntfn.SpendRequest, startHeight, n.currentHeight)
+		"end=%d", ntfn.SpendRequest, startHeight, endHeight)
 
 	return &SpendRegistration{
 		Event: ntfn.Event,
 		HistoricalDispatch: &HistoricalSpendDispatch{
 			SpendRequest: ntfn.SpendRequest,
 			StartHeight:  startHeight,
-			EndHeight:    n.currentHeight,
+			EndHeight:    endHeight,
+			Supplemental: scanPrefix,
+			origin:       spendSet.coverageStart,
 		},
 		Height: n.currentHeight,
 	}, nil
@@ -1281,6 +1560,14 @@ func (n *TxNotifier) UpdateSpendDetails(spendRequest SpendRequest,
 	n.Lock()
 	defer n.Unlock()
 
+	// Only the historical callback completes a dispatched scan. Relevant
+	// transactions can arrive through updateSpendDetails while that
+	// callback is still outstanding.
+	spendSet, ok := n.spendNotifications[spendRequest]
+	if ok && spendSet.pendingRescans > 0 {
+		spendSet.pendingRescans--
+	}
+
 	return n.updateSpendDetails(spendRequest, details)
 }
 
@@ -1301,27 +1588,45 @@ func (n *TxNotifier) updateSpendDetails(spendRequest SpendRequest,
 			spendRequest)
 	}
 
-	// If the spend details have already been found either at tip, then the
-	// notifications should have already been dispatched, so we can exit
-	// early to prevent sending duplicate notifications.
-	if spendSet.details != nil {
+	// Keep the active spend. If this scan found an older spend of the same
+	// script, the ascending scan stopped at that earlier match, so some
+	// blocks below active.SpendingHeight may never have been scanned. The
+	// active height is a safe upper bound for that range, so raise
+	// coverageStart to it to keep the range scannable on restart.
+	if active := spendSet.details; active != nil {
+		if spendRequest.OutPoint == ZeroOutPoint && details != nil &&
+			details.SpendingHeight < active.SpendingHeight {
+
+			spendSet.coverageStart = max(
+				spendSet.coverageStart,
+				uint32(active.SpendingHeight),
+			)
+		}
+
 		return nil
 	}
-
-	// Since the historical rescan has completed for this request, we'll
-	// mark its rescan status as complete in order to ensure that the
-	// TxNotifier can properly update its spend hints upon
-	// connected/disconnected blocks.
-	spendSet.rescanStatus = rescanComplete
 
 	// If the historical rescan was not able to find a spending transaction
 	// for this request, then we can track the spend at tip.
 	if details == nil {
+		// Another scan is still checking an earlier range. An empty
+		// result cannot advance the shared height hint until all scans
+		// finish.
+		if spendSet.pendingRescans > 0 {
+			return nil
+		}
+
+		// Since the historical rescans have completed for this
+		// request, we'll mark its rescan status as complete in order
+		// to ensure that the TxNotifier can properly update its spend
+		// hints upon connected/disconnected blocks.
+		spendSet.rescanStatus = rescanComplete
+
 		// We'll commit the current height as the spend hint to prevent
 		// another potentially long rescan if we restart before a new
 		// block comes in.
-		err := n.spendHintCache.CommitSpendHint(
-			n.currentHeight, spendRequest,
+		err := n.commitSpendHint(
+			spendRequest, spendSet, n.currentHeight,
 		)
 		if err != nil {
 			// The error is not fatal as this is an optimistic
@@ -1351,24 +1656,36 @@ func (n *TxNotifier) updateSpendDetails(spendRequest SpendRequest,
 	// defer handling the notification until the notifier has caught up to
 	// such height.
 	if uint32(details.SpendingHeight) > n.currentHeight {
+		if spendSet.pendingRescans == 0 {
+			spendSet.rescanStatus = rescanComplete
+		}
+
 		return nil
 	}
+	spendSet.rescanStatus = rescanComplete
 
 	// Now that we've determined the request has been spent, we'll commit
 	// its spending height as its hint in the cache and dispatch
 	// notifications to all of its respective clients.
-	err := n.spendHintCache.CommitSpendHint(
-		uint32(details.SpendingHeight), spendRequest,
+	err := n.commitSpendHint(
+		spendRequest, spendSet, uint32(details.SpendingHeight),
 	)
-	if err != nil {
+	switch {
+	case err != nil:
 		// The error is not fatal as this is an optimistic optimization,
 		// so we'll avoid returning an error.
 		Log.Debugf("Unable to update spend hint to %d for %v: %v",
 			details.SpendingHeight, spendRequest, err)
-	}
 
-	Log.Debugf("Updated spend hint to height=%v for confirmed spend "+
-		"request %v", details.SpendingHeight, spendRequest)
+	case spendSet.scriptScanPending(spendRequest):
+		Log.Debugf("Purged spend hint for spend request %v while a "+
+			"script scan is pending", spendRequest)
+
+	default:
+		Log.Debugf("Updated spend hint to height=%v for confirmed "+
+			"spend request %v", details.SpendingHeight,
+			spendRequest)
+	}
 
 	spendSet.details = details
 	for _, ntfn := range spendSet.ntfns {
@@ -1379,6 +1696,23 @@ func (n *TxNotifier) updateSpendDetails(spendRequest SpendRequest,
 	}
 
 	return nil
+}
+
+// commitSpendHint persists the height from which a new scan for the request
+// must begin, or removes the hint if a script scan is still outstanding. The
+// caller must hold the TxNotifier's lock.
+func (n *TxNotifier) commitSpendHint(spendRequest SpendRequest,
+	spendSet *spendNtfnSet, height uint32) error {
+
+	// Neither the new match nor a cached height from before a reorg can
+	// rule out an earlier spend in the outstanding range.
+	if spendSet.scriptScanPending(spendRequest) {
+		return n.spendHintCache.PurgeSpendHint(spendRequest)
+	}
+
+	return CommitSpendHints(n.spendHintCache, SpendHints{
+		spendRequest: {Height: height, Origin: spendSet.coverageStart},
+	})
 }
 
 // dispatchSpendDetails dispatches a spend notification to the client.
@@ -1703,6 +2037,15 @@ func (n *TxNotifier) handleSpendDetailsAtTip(spendRequest SpendRequest,
 
 	// TODO(wilmer): cancel pending historical rescans if any?
 	spendSet := n.spendNotifications[spendRequest]
+
+	// If we already have details for this request, don't overwrite them
+	// when the same script is spent again at tip.
+	if spendSet.details != nil {
+		Log.Warnf("Ignoring address reuse spend for %s at height %d.",
+			spendRequest, details.SpendingHeight)
+		return
+	}
+
 	spendSet.rescanStatus = rescanComplete
 	spendSet.details = details
 
@@ -1866,6 +2209,12 @@ func (n *TxNotifier) DisconnectTip(blockHeight uint32) error {
 			confSet := n.confNotifications[txHash]
 			if initialHeight == blockHeight {
 				confSet.details = nil
+
+				// Once the match disconnects, resume waiting
+				// for the scan before advancing hints at tip.
+				if confSet.scriptScanPending(txHash) {
+					confSet.rescanStatus = rescanPending
+				}
 			}
 
 			for _, ntfn := range confSet.ntfns {
@@ -1911,6 +2260,12 @@ func (n *TxNotifier) DisconnectTip(blockHeight uint32) error {
 		spendSet := n.spendNotifications[op]
 		spendSet.details = nil
 
+		// Once the match disconnects, resume waiting for the scan
+		// before advancing hints at tip.
+		if spendSet.scriptScanPending(op) {
+			spendSet.rescanStatus = rescanPending
+		}
+
 		// For all requests which have had a spend notification
 		// dispatched, we'll attempt to drain it and send a reorg
 		// notification instead.
@@ -1939,19 +2294,41 @@ func (n *TxNotifier) DisconnectTip(blockHeight uint32) error {
 // NOTE: This must be called with the TxNotifier's lock held and after its
 // height has already been reflected by a block being connected/disconnected.
 func (n *TxNotifier) updateHints(height uint32) {
-	// TODO(wilmer): update under one database transaction.
-	//
 	// To update the height hint for all the required confirmation requests
 	// under one database transaction, we'll gather the set of unconfirmed
 	// requests along with the ones that confirmed at the height being
 	// connected/disconnected.
 	confRequests := n.unconfirmedRequests()
+	var purgeRequests []ConfRequest
 	for confRequest := range n.confsByInitialHeight[height] {
+		// A match is indexed here during connect and disconnect.
+		// Neither update certifies a pending script scan.
+		confSet := n.confNotifications[confRequest]
+		if confSet.scriptScanPending(confRequest) {
+			purgeRequests = append(purgeRequests, confRequest)
+			continue
+		}
 		confRequests = append(confRequests, confRequest)
 	}
-	err := n.confirmHintCache.CommitConfirmHint(
-		n.currentHeight, confRequests...,
-	)
+
+	// Invalidate these hints together. A hint verified on the old chain
+	// can otherwise skip a lower payment on the replacement chain.
+	if len(purgeRequests) > 0 {
+		err := n.confirmHintCache.PurgeConfirmHint(purgeRequests...)
+		if err != nil {
+			Log.Debugf("Unable to purge confirm hints for %v: %v",
+				purgeRequests, err)
+		}
+	}
+
+	confHints := make(ConfirmHints, len(confRequests))
+	for _, confRequest := range confRequests {
+		confHints[confRequest] = HeightHint{
+			Height: n.currentHeight,
+			Origin: n.confNotifications[confRequest].coverageStart,
+		}
+	}
+	err := CommitConfirmHints(n.confirmHintCache, confHints)
 	if err != nil {
 		// The error is not fatal as this is an optimistic optimization,
 		// so we'll avoid returning an error.
@@ -1964,10 +2341,39 @@ func (n *TxNotifier) updateHints(height uint32) {
 	// unspent requests along with the ones that were spent at the height
 	// being connected/disconnected.
 	spendRequests := n.unspentRequests()
+	var purgeSpendRequests []SpendRequest
 	for spendRequest := range n.spendsByHeight[height] {
+		// A match is indexed here during connect and disconnect.
+		// Neither update certifies a pending script scan.
+		spendSet := n.spendNotifications[spendRequest]
+		if spendSet.scriptScanPending(spendRequest) {
+			purgeSpendRequests = append(
+				purgeSpendRequests, spendRequest,
+			)
+
+			continue
+		}
 		spendRequests = append(spendRequests, spendRequest)
 	}
-	err = n.spendHintCache.CommitSpendHint(n.currentHeight, spendRequests...)
+
+	// Invalidate these hints together. A hint verified on the old chain can
+	// otherwise skip a lower spend on the replacement chain.
+	if len(purgeSpendRequests) > 0 {
+		err := n.spendHintCache.PurgeSpendHint(purgeSpendRequests...)
+		if err != nil {
+			Log.Debugf("Unable to purge spend hints for %v: %v",
+				purgeSpendRequests, err)
+		}
+	}
+	spendHints := make(SpendHints, len(spendRequests))
+	for _, spendRequest := range spendRequests {
+		spendSet := n.spendNotifications[spendRequest]
+		spendHints[spendRequest] = HeightHint{
+			Height: n.currentHeight,
+			Origin: spendSet.coverageStart,
+		}
+	}
+	err = CommitSpendHints(n.spendHintCache, spendHints)
 	if err != nil {
 		// The error is not fatal as this is an optimistic optimization,
 		// so we'll avoid returning an error.

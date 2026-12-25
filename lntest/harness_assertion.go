@@ -8,16 +8,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/davecgh/go-spew/spew"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/lnrpc"
@@ -58,6 +61,67 @@ func (h *HarnessTest) WaitForBlockchainSync(hn *node.HarnessNode) {
 	}, DefaultTimeout)
 
 	require.NoError(h, err, "timeout waiting for blockchain sync")
+}
+
+// AssertNodeLogContains waits until the node's lnd.log contains the given
+// substring, failing the test if it does not appear within DefaultTimeout.
+// Logs flush asynchronously, so the file is polled. This is used to assert on
+// log-only subsystem behaviour (e.g. the read-only reputation subsystem) that
+// is not otherwise exposed over RPC.
+func (h *HarnessTest) AssertNodeLogContains(hn *node.HarnessNode,
+	substr string) {
+
+	h.AssertNodeLogCountAtLeast(hn, substr, 1)
+}
+
+// AssertNodeLogCountAtLeast waits until the node's lnd.log contains at least
+// count occurrences of the given substring, failing the test if that many do
+// not appear within DefaultTimeout. This distinguishes a line logged again from
+// one that was already present earlier in the test.
+func (h *HarnessTest) AssertNodeLogCountAtLeast(hn *node.HarnessNode,
+	substr string, count int) {
+
+	err := wait.NoError(func() error {
+		got := h.CountNodeLogOccurrences(hn, substr)
+		if got >= count {
+			return nil
+		}
+
+		return fmt.Errorf("%s log contains %d occurrences of %q, "+
+			"want at least %d", hn.Name(), got, substr, count)
+	}, DefaultTimeout)
+
+	require.NoError(h, err, "timeout waiting for %d occurrences of log "+
+		"substring %q", count, substr)
+}
+
+// CountNodeLogOccurrences returns the total number of occurrences of substr
+// across the node's lnd.log files. It is useful for asserting that a line was
+// logged *again*, by comparing counts around an action.
+func (h *HarnessTest) CountNodeLogOccurrences(hn *node.HarnessNode,
+	substr string) int {
+
+	var total int
+
+	_ = filepath.WalkDir(hn.Cfg.LogDir, func(path string, d os.DirEntry,
+		err error) error {
+
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if filepath.Base(path) != "lnd.log" {
+			return nil
+		}
+
+		data, readErr := os.ReadFile(path)
+		if readErr == nil {
+			total += strings.Count(string(data), substr)
+		}
+
+		return nil
+	})
+
+	return total
 }
 
 // WaitForBlockchainSyncTo waits until the node is synced to bestBlock.
@@ -296,6 +360,37 @@ func (h *HarnessTest) AssertNumEdges(hn *node.HarnessNode,
 	require.NoError(h, err, "timeout while checking for edges")
 
 	return edges
+}
+
+// AssertNodeAddrsInGraph waits until the channel graph of the given node holds
+// at least one announced address for each of the peers passed in. A channel
+// edge is stored before the node announcements of its two ends, so an edge
+// showing up in the graph doesn't yet mean the node knows how to reach either
+// of them.
+func (h *HarnessTest) AssertNodeAddrsInGraph(hn *node.HarnessNode,
+	peers ...*node.HarnessNode) {
+
+	err := wait.NoError(func() error {
+		resp := hn.RPC.DescribeGraph(&lnrpc.ChannelGraphRequest{})
+
+		hasAddr := make(map[string]struct{}, len(resp.Nodes))
+		for _, graphNode := range resp.Nodes {
+			if len(graphNode.Addresses) > 0 {
+				hasAddr[graphNode.PubKey] = struct{}{}
+			}
+		}
+
+		for _, peer := range peers {
+			if _, ok := hasAddr[peer.PubKeyStr]; !ok {
+				return fmt.Errorf("%s: no address for %s in "+
+					"graph", hn.Name(), peer.Name())
+			}
+		}
+
+		return nil
+	}, DefaultTimeout)
+
+	require.NoError(h, err, "timeout while checking for node addresses")
 }
 
 // ReceiveOpenChannelUpdate waits until a message is received on the stream or
@@ -957,8 +1052,8 @@ func (h *HarnessTest) RandomPreimage() lntypes.Preimage {
 }
 
 // DecodeAddress decodes a given address and asserts there's no error.
-func (h *HarnessTest) DecodeAddress(addr string) btcutil.Address {
-	resp, err := btcutil.DecodeAddress(addr, miner.HarnessNetParams)
+func (h *HarnessTest) DecodeAddress(addr string) address.Address {
+	resp, err := address.DecodeAddress(addr, miner.HarnessNetParams)
 	require.NoError(h, err, "DecodeAddress failed")
 
 	return resp
@@ -966,7 +1061,7 @@ func (h *HarnessTest) DecodeAddress(addr string) btcutil.Address {
 
 // PayToAddrScript creates a new script from the given address and asserts
 // there's no error.
-func (h *HarnessTest) PayToAddrScript(addr btcutil.Address) []byte {
+func (h *HarnessTest) PayToAddrScript(addr address.Address) []byte {
 	addrScript, err := txscript.PayToAddrScript(addr)
 	require.NoError(h, err, "PayToAddrScript failed")
 
@@ -2181,7 +2276,7 @@ func (h *HarnessTest) AssertNumChannelUpdates(hn *node.HarnessNode,
 
 // CreateBurnAddr creates a random burn address of the given type.
 func (h *HarnessTest) CreateBurnAddr(addrType lnrpc.AddressType) ([]byte,
-	btcutil.Address) {
+	address.Address) {
 
 	randomPrivKey, err := btcec.NewPrivateKey()
 	require.NoError(h, err)
@@ -2189,29 +2284,29 @@ func (h *HarnessTest) CreateBurnAddr(addrType lnrpc.AddressType) ([]byte,
 	randomKeyBytes := randomPrivKey.PubKey().SerializeCompressed()
 	harnessNetParams := miner.HarnessNetParams
 
-	var addr btcutil.Address
+	var addr address.Address
 	switch addrType {
 	case lnrpc.AddressType_WITNESS_PUBKEY_HASH:
-		addr, err = btcutil.NewAddressWitnessPubKeyHash(
-			btcutil.Hash160(randomKeyBytes), harnessNetParams,
+		addr, err = address.NewAddressWitnessPubKeyHash(
+			address.Hash160(randomKeyBytes), harnessNetParams,
 		)
 
 	case lnrpc.AddressType_TAPROOT_PUBKEY:
 		taprootKey := txscript.ComputeTaprootKeyNoScript(
 			randomPrivKey.PubKey(),
 		)
-		addr, err = btcutil.NewAddressPubKey(
+		addr, err = address.NewAddressPubKey(
 			schnorr.SerializePubKey(taprootKey), harnessNetParams,
 		)
 
 	case lnrpc.AddressType_NESTED_PUBKEY_HASH:
-		var witnessAddr btcutil.Address
-		witnessAddr, err = btcutil.NewAddressWitnessPubKeyHash(
-			btcutil.Hash160(randomKeyBytes), harnessNetParams,
+		var witnessAddr address.Address
+		witnessAddr, err = address.NewAddressWitnessPubKeyHash(
+			address.Hash160(randomKeyBytes), harnessNetParams,
 		)
 		require.NoError(h, err)
 
-		addr, err = btcutil.NewAddressScriptHash(
+		addr, err = address.NewAddressScriptHash(
 			h.PayToAddrScript(witnessAddr), harnessNetParams,
 		)
 

@@ -15,6 +15,10 @@ var allTestCases = []*lntest.TestCase{
 		TestFunc: testLinkFailureForceClose,
 	},
 	{
+		Name:     "local reputation log only",
+		TestFunc: testLocalReputationLogOnly,
+	},
+	{
 		Name:     "update channel status",
 		TestFunc: testUpdateChanStatus,
 	},
@@ -171,6 +175,10 @@ var allTestCases = []*lntest.TestCase{
 		TestFunc: testUpdateChannelPolicyFeeRateAccuracy,
 	},
 	{
+		Name:     "update channel policy partial",
+		TestFunc: testUpdateChannelPolicyPartial,
+	},
+	{
 		Name:     "unannounced channels",
 		TestFunc: testUnannouncedChannels,
 	},
@@ -267,6 +275,10 @@ var allTestCases = []*lntest.TestCase{
 		TestFunc: testMaxChannelSize,
 	},
 	{
+		Name:     "reject absurd commit feerate",
+		TestFunc: testRejectAbsurdCommitFeerate,
+	},
+	{
 		Name:     "wumbo channels",
 		TestFunc: testWumboChannels,
 	},
@@ -319,8 +331,8 @@ var allTestCases = []*lntest.TestCase{
 		TestFunc: testFundPsbtCustomLock,
 	},
 	{
-		Name:     "fund psbt confirmation lease",
-		TestFunc: testFundPsbtConfirmationLease,
+		Name:     "fund psbt no expiry lease",
+		TestFunc: testFundPsbtNoExpiryLease,
 	},
 	{
 		Name:     "resolution handoff",
@@ -342,6 +354,10 @@ var allTestCases = []*lntest.TestCase{
 	{
 		Name:     "revoked uncooperative close retribution remote hodl",
 		TestFunc: testRevokedCloseRetributionRemoteHodl,
+	},
+	{
+		Name:     "revoked uncooperative close retribution fee bump",
+		TestFunc: testRevokedCloseRetributionFeeBump,
 	},
 	{
 		Name:     "multi-hop send to route",
@@ -434,6 +450,14 @@ var allTestCases = []*lntest.TestCase{
 	{
 		Name:     "send multi path payment",
 		TestFunc: testSendMultiPathPayment,
+	},
+	{
+		Name:     "MPP released sibling restart",
+		TestFunc: testMPPReleasedSiblingRestart,
+	},
+	{
+		Name:     "invoice pending settle compat",
+		TestFunc: testInvoicePendingSettleCompat,
 	},
 	{
 		Name:     "sendpayment amp invoice",
@@ -568,6 +592,10 @@ var allTestCases = []*lntest.TestCase{
 		TestFunc: testAsyncPayments,
 	},
 	{
+		Name:     "outbound remote signer macaroon enforcement",
+		TestFunc: testOutboundRSMacaroonEnforcement,
+	},
+	{
 		Name:     "taproot coop close",
 		TestFunc: testTaprootCoopClose,
 	},
@@ -590,6 +618,38 @@ var allTestCases = []*lntest.TestCase{
 	{
 		Name:     "onion message forwarding",
 		TestFunc: testOnionMessageForwarding,
+	},
+	{
+		Name:     "bolt12 create offer",
+		TestFunc: testCreateOffer,
+	},
+	{
+		Name:     "bolt12 invoice request",
+		TestFunc: testBolt12InvoiceRequest,
+	},
+	{
+		Name:     "bolt12 receive and settle",
+		TestFunc: testBolt12ReceiveSettle,
+	},
+	{
+		Name:     "bolt12 receive over multi-hop paths",
+		TestFunc: testBolt12ReceiveMultiHop,
+	},
+	{
+		Name:     "bolt12 receive with a blinded offer",
+		TestFunc: testBolt12ReceiveBlindedOffer,
+	},
+	{
+		Name:     "bolt12 offer management",
+		TestFunc: testBolt12OfferManagement,
+	},
+	{
+		Name:     "bolt12 multi-part settle",
+		TestFunc: testBolt12MultiPartSettle,
+	},
+	{
+		Name:     "bolt12 cancel held set",
+		TestFunc: testBolt12CancelHeldSet,
 	},
 	{
 		Name:     "sign verify message with addr",
@@ -846,6 +906,22 @@ var allTestCases = []*lntest.TestCase{
 	{
 		Name:     "postgres network separation",
 		TestFunc: testPostgresNetworkSeparation,
+	},
+	{
+		Name:     "send onion",
+		TestFunc: testSendOnion,
+	},
+	{
+		Name:     "send onion twice",
+		TestFunc: testSendOnionTwice,
+	},
+	{
+		Name:     "send onion concurrency",
+		TestFunc: testSendOnionConcurrency,
+	},
+	{
+		Name:     "track onion",
+		TestFunc: testTrackOnion,
 	},
 }
 

@@ -3,7 +3,7 @@ package itest
 import (
 	"time"
 
-	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/lightningnetwork/lnd/lntest"
 	"github.com/lightningnetwork/lnd/lntest/wait"
 	"github.com/stretchr/testify/require"
@@ -44,6 +44,13 @@ func testPeerBootstrapping(ht *lntest.HarnessTest) {
 	// Now, connect Dave to Alice and wait for gossip sync to complete.
 	ht.EnsureConnected(dave, alice)
 	ht.AssertNumEdges(dave, 2, false)
+
+	// The edges are stored before the node announcements that carry the
+	// addresses of their ends. If Dave is restarted before those are
+	// written, the writes are cancelled and the bootstrapper later finds
+	// a graph with no addresses to dial. So we also wait until Dave knows
+	// an address for each of the three nodes.
+	ht.AssertNodeAddrsInGraph(dave, alice, bob, carol)
 
 	// Disconnect Dave from Alice and restart Dave. Since Alice and Dave
 	// did not have channels between them, the nodes should not reconnect

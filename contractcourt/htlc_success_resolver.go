@@ -8,12 +8,13 @@ import (
 	"io"
 	"sync"
 
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/input"
@@ -409,6 +410,7 @@ func (h *htlcSuccessResolver) Stop() {
 	defer h.log.Debugf("stopped")
 
 	close(h.quit)
+	h.wg.Wait()
 }
 
 // report returns a report on the resolution state of the contract.
@@ -537,6 +539,17 @@ func newSuccessResolverFromReader(r io.Reader, resCfg ResolverConfig) (
 // NOTE: Part of the htlcContractResolver interface.
 func (h *htlcSuccessResolver) Supplement(htlc channeldb.HTLC) {
 	h.htlc = htlc
+
+	// Direct remote-commit resolvers are decoded before the full HTLC is
+	// supplemented, so refresh the amount that was unavailable on disk.
+	if h.htlcResolution.SignedSuccessTx == nil {
+		amount := htlc.Amt.ToSatoshis()
+
+		h.reportLock.Lock()
+		h.currentReport.Amount = amount
+		h.currentReport.LimboBalance = amount
+		h.reportLock.Unlock()
+	}
 }
 
 // HtlcPoint returns the htlc's outpoint on the commitment tx.
@@ -552,7 +565,7 @@ func (h *htlcSuccessResolver) HtlcPoint() wire.OutPoint {
 // production taproot channels after restart.
 //
 // NOTE: Part of the ContractResolver interface.
-func (h *htlcSuccessResolver) SupplementState(state *channeldb.OpenChannel) {
+func (h *htlcSuccessResolver) SupplementState(state *chanstate.OpenChannel) {
 	h.htlcLeaseResolver.SupplementState(state)
 	h.chanType = state.ChanType
 }
@@ -584,6 +597,55 @@ func (h *htlcSuccessResolver) isZeroFeeOutput() bool {
 	// attach fees at will.
 	return h.htlcResolution.SignedSuccessTx != nil &&
 		h.htlcResolution.SignDetails != nil
+}
+
+// isSigHashDefault returns true when the second-level HTLC transaction
+// was signed with SigHashDefault. See isSecondLevelSigHashDefault.
+func (h *htlcSuccessResolver) isSigHashDefault() bool {
+	return isSecondLevelSigHashDefault(
+		h.htlcResolution.SignDetails, h.chanType,
+	)
+}
+
+// publishSuccessTx directly broadcasts the pre-signed second-level HTLC
+// success transaction. This is used when the transaction was signed with
+// SigHashDefault (baked-in fees), where the sweeper's normal tx-rebuilding
+// flow would invalidate the peer's signature. The anchor output appended
+// to the second-level tx is handed over alongside it so the sweeper can
+// CPFP the parent once it is in the mempool.
+func (h *htlcSuccessResolver) publishSuccessTx() error {
+	parentTx := h.htlcResolution.SignedSuccessTx
+	h.log.Infof("publishing pre-signed 2nd-level HTLC success tx=%v "+
+		"(SigHashDefault, baked-in fees)", parentTx.TxHash())
+
+	// The CPFP anchor at index 1 is the parent's only fee-bumping path.
+	// The deadline is the HTLC's refund timeout so the sweeper prioritises
+	// confirmation before the HTLC expires.
+	anchor, budget, err := secondLevelAnchorInput(
+		parentTx, h.htlcResolution.SweepSignDesc,
+		preSignedTxFee(parentTx, h.htlcResolution.SignDetails),
+		h.broadcastHeight, h.Budget, h.log,
+	)
+	if err != nil {
+		return err
+	}
+
+	// The sweeper watches the commitment HTLC output the tx spends: a
+	// confirmed spend of it is what tells it the tx confirmed, or that
+	// it never will.
+	return h.publishPreSignedHtlcTx(sweep.PreSignedTxRequest{
+		Tx: parentTx,
+		SpentOutputs: []*wire.TxOut{
+			h.htlcResolution.SignDetails.SignDesc.Output,
+		},
+		HeightHint: h.broadcastHeight,
+		Label: labels.MakeLabel(
+			labels.LabelTypeChannelClose, &h.ShortChanID,
+		),
+		Anchor:         anchor,
+		Budget:         budget,
+		DeadlineHeight: fn.Some(int32(h.htlc.RefundTimeout)),
+	})
 }
 
 // isTaproot returns true if the resolver is for a taproot output.
@@ -873,12 +935,15 @@ func (h *htlcSuccessResolver) sweepSuccessTxOutput() error {
 	default:
 		witType = input.HtlcAcceptedSuccessSecondLevel
 	}
+
+	resolutionBlob := h.htlcResolution.ResolutionBlob
+
 	inp := h.makeSweepInput(
 		&secondLevelOutpoint, witType,
 		input.LeaseHtlcAcceptedSuccessSecondLevel,
 		&h.htlcResolution.SweepSignDesc,
 		h.htlcResolution.CsvDelay, uint32(commitSpend.SpendingHeight),
-		h.htlc.RHash, h.htlcResolution.ResolutionBlob,
+		h.htlc.RHash, resolutionBlob,
 	)
 
 	// Calculate the budget for this sweep.
@@ -1041,14 +1106,18 @@ func (h *htlcSuccessResolver) resolveSuccessTxOutput(op wire.OutPoint) error {
 
 // Launch creates an input based on the details of the incoming htlc resolution
 // and offers it to the sweeper.
-func (h *htlcSuccessResolver) Launch() error {
-	if h.isLaunched() {
+func (h *htlcSuccessResolver) Launch() (err error) {
+	if !h.tryMarkLaunched() {
 		h.log.Tracef("already launched")
 		return nil
 	}
+	defer func() {
+		if err != nil {
+			h.resetLaunched()
+		}
+	}()
 
 	h.log.Debugf("launching resolver...")
-	h.markLaunched()
 
 	switch {
 	// If we're already resolved, then we can exit early.
@@ -1069,6 +1138,24 @@ func (h *htlcSuccessResolver) Launch() error {
 		// output to the sweeper.
 		if h.outputIncubating {
 			return h.sweepSuccessTxOutput()
+		}
+
+		// When the peer signed with SigHashDefault the pre-signed
+		// second-level tx has baked-in fees and cannot be modified
+		// (adding wallet inputs would invalidate the signature).
+		// Publish it directly instead of going through the sweeper.
+		if h.isSigHashDefault() {
+			// A synchronous failure here means the sweeper did
+			// not accept the request, so nothing is tracking the
+			// tx and no other component retries. Clear the
+			// launched flag so the next Launch attempt can retry
+			// instead of no-op'ing until restart.
+			err := h.publishSuccessTx()
+			if err != nil {
+				h.clearLaunched()
+			}
+
+			return err
 		}
 
 		// Otherwise, sweep the second level tx.

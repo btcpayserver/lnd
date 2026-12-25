@@ -14,8 +14,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
-	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/jedib0t/go-pretty/v6/table"
 	"github.com/jedib0t/go-pretty/v6/text"
 	"github.com/lightningnetwork/lnd/lnrpc"
@@ -295,9 +296,23 @@ func retrieveFeeLimit(ctx *cli.Context, amt int64) (int64, error) {
 	return int64(limitMsat.ToSatoshis()), nil
 }
 
+// paymentDisplayText keeps printable text readable and quotes untrusted
+// text containing terminal controls, line breaks or formatting characters.
+// Only escape at display time so the signed data stays intact.
+func paymentDisplayText(s string) string {
+	for _, r := range s {
+		if !unicode.IsPrint(r) {
+			return strconv.Quote(s)
+		}
+	}
+
+	return s
+}
+
 func confirmPayReq(resp *lnrpc.PayReq, amt, feeLimit int64) error {
 	fmt.Printf("Payment hash: %v\n", resp.GetPaymentHash())
-	fmt.Printf("Description: %v\n", resp.GetDescription())
+	description := paymentDisplayText(resp.GetDescription())
+	fmt.Printf("Description: %s\n", description)
 	fmt.Printf("Amount (in satoshis): %v\n", amt)
 	fmt.Printf("Fee limit (in satoshis): %v\n", feeLimit)
 	fmt.Printf("Destination: %v\n", resp.GetDestination())
@@ -862,7 +877,7 @@ func formatPayment(ctxc context.Context, payment *lnrpc.Payment,
 		hops := []string{}
 		for _, h := range route.Hops {
 			alias := aliases.get(ctxc, h.PubKey)
-			hops = append(hops, alias)
+			hops = append(hops, paymentDisplayText(alias))
 		}
 
 		state := htlc.Status.String()
@@ -2094,6 +2109,15 @@ var estimateRouteFeeCommand = cli.Command{
 				"applicable if pay_req is specified.",
 			Value: paymentTimeout,
 		},
+		cli.StringSliceFlag{
+			Name: "outgoing_chan_id",
+			Usage: "short channel id of the outgoing channel " +
+				"to use for the first hop of the fee " +
+				"estimation; if specified multiple " +
+				"times, only the listed channels are " +
+				"considered for the first hop",
+			Value: &cli.StringSlice{},
+		},
 	},
 }
 
@@ -2138,6 +2162,15 @@ func estimateRouteFee(ctx *cli.Context) error {
 
 	default:
 		return fmt.Errorf("fee estimation arguments missing")
+	}
+
+	var (
+		err        error
+		outChanIDs = ctx.StringSlice("outgoing_chan_id")
+	)
+	req.OutgoingChanIds, err = parseChanIDs(outChanIDs)
+	if err != nil {
+		return fmt.Errorf("unable to decode outgoing_chan_id: %w", err)
 	}
 
 	resp, err := client.EstimateRouteFee(ctxc, req)

@@ -39,7 +39,7 @@ ACTIVE_GO_VERSION_MINOR := $(shell echo $(ACTIVE_GO_VERSION) | cut -d. -f2)
 # GO_VERSION is the Go version used for the release build, docker files, and
 # GitHub Actions. This is the reference version for the project. All other Go
 # versions are checked against this version.
-GO_VERSION = 1.27.3
+GO_VERSION = 1.27.5
 
 GOBUILD := $(GOCC) build -v
 GOINSTALL := $(GOCC) install -v
@@ -75,21 +75,42 @@ ifneq ($(workers),)
 LINT_WORKERS = --concurrency=$(workers)
 endif
 
+# CI sets the checked-out merge's base so only issues on changed lines are
+# reported. Other runs retain the baseline configured in .golangci.yml.
+ifneq ($(LINT_BASE),)
+LINT_DIFF = --new-from-rev=$(LINT_BASE)
+endif
+
 # Docker cache mounting strategy:
 # - CI (GitHub Actions): Use bind mounts to host paths that GA caches persist.
 # - Local: Use Docker named volumes (much faster on macOS/Windows due to
 #   avoiding slow host-syncing overhead).
 # Paths inside container must match GOCACHE/GOMODCACHE in tools/Dockerfile.
 ifdef CI
+# In CI, build the tools image through BuildKit with the GitHub Actions
+# cache backend, so the expensive layer that compiles the custom linter
+# is restored from the cache store instead of being rebuilt on every
+# cold runner. Only the nightly run writes a new snapshot: an exported
+# image is roughly 650 MiB, and exporting from every PR would evict the
+# shared Go build caches. The runner exposes the required credentials;
+# see the lint job in .github/workflows/main.yml. Local builds (no CI)
+# keep the default local layer cache and don't need the flags.
+export DOCKER_BUILD_ARGS = --load --progress=plain --cache-from type=gha
+ifdef LINT_WRITE_CACHE
+# A cache export is only an optimization. If GitHub's cache service is
+# unavailable or rate-limits us, keep the lint result green.
+DOCKER_BUILD_ARGS += --cache-to type=gha,mode=min,ignore-error=true
+endif
 # CI mode: bind mount to host paths that GitHub Actions caches.
 DOCKER_TOOLS_BASE = docker run \
   --rm \
-  -v $${HOME}/.cache/go-build:/tmp/build/.cache \
-  -v $${HOME}/go/pkg/mod:/tmp/build/.modcache \
-  -v $${HOME}/.cache/golangci-lint:/root/.cache/golangci-lint \
-	-v $$(pwd):/build
+  -v "$${HOME}/.cache/go-build:/tmp/build/.cache" \
+  -v "$${HOME}/go/pkg/mod:/tmp/build/.modcache" \
+  -v "$${HOME}/.cache/golangci-lint:/root/.cache/golangci-lint" \
+  -v "$$(pwd):/build"
 DOCKER_TOOLS = $(DOCKER_TOOLS_BASE) lnd-tools
-DOCKER_TOOLS_LINT = $(DOCKER_TOOLS)
+DOCKER_TOOLS_LINT_BASE = $(DOCKER_TOOLS_BASE) -e GOGC
+DOCKER_TOOLS_LINT = $(DOCKER_TOOLS_LINT_BASE) lnd-tools
 else
 # Local mode: Docker named volumes for fast macOS/Windows performance.
 # Detect if we're in a git worktree. Use git rev-parse --git-common-dir to get
@@ -106,9 +127,10 @@ DOCKER_TOOLS_BASE = docker run \
   -v lnd-go-build-cache:/tmp/build/.cache \
   -v lnd-go-mod-cache:/tmp/build/.modcache \
   -v lnd-go-lint-cache:/root/.cache/golangci-lint \
-  -v $$(pwd):/build
+  -v "$$(pwd):/build"
 DOCKER_TOOLS = $(DOCKER_TOOLS_BASE) lnd-tools
-DOCKER_TOOLS_LINT = $(DOCKER_TOOLS_BASE) $(GIT_VOLUME) lnd-tools
+DOCKER_TOOLS_LINT_BASE = $(DOCKER_TOOLS_BASE) $(GIT_VOLUME) -e GOGC
+DOCKER_TOOLS_LINT = $(DOCKER_TOOLS_LINT_BASE) lnd-tools
 endif
 
 GREEN := "\\033[0;32m"
@@ -179,19 +201,30 @@ release-install:
 	env CGO_ENABLED=0 $(GOINSTALL) -v -trimpath -ldflags="$(RELEASE_LDFLAGS)" -tags="$(RELEASE_TAGS)" $(PKG)/cmd/lnd
 	env CGO_ENABLED=0 $(GOINSTALL) -v -trimpath -ldflags="$(RELEASE_LDFLAGS)" -tags="$(RELEASE_TAGS)" $(PKG)/cmd/lncli
 
-#? cross-release-install: Build lnd and lncli release binaries for single/all supported platforms to /tmp (useful for checking cross compilation or priming release build cache).
+# Default output directory for cross-release-install. CI overrides this to
+# $RUNNER_TEMP so large cross-compiled binaries do not fill Ubuntu's /tmp tmpfs.
+CROSS_OUT_DIR ?= /tmp
+
+#? cross-release-install: Build lnd and lncli release binaries for single/all supported platforms to $(CROSS_OUT_DIR) (default /tmp, useful for checking cross compilation or priming release build cache).
+# The loop enables set -e so the first failing platform fails CI immediately
+# instead of being masked by later iterations, and sets GOOS/GOARCH/GOARM per
+# command so GOARM resets cleanly across mixed ARMv6, ARMv7, and non-ARM runs.
 cross-release-install:
 	@$(call print, "Cross compiling release lnd and lncli.")
+	set -e; \
+	mkdir -p "$(CROSS_OUT_DIR)"; \
 	for sys in $(BUILD_SYSTEM); do \
 		echo "Building lnd and lncli for $$sys"; \
-		export CGO_ENABLED=0 GOOS=$$(echo $$sys | cut -d- -f1) GOARCH=$$(echo $$sys | cut -d- -f2); \
-		if [ "$$GOARCH" = "armv6" ]; then \
-			export GOARCH=arm; GOARM=6; \
-		elif [ "$$GOARCH" = "armv7" ]; then \
-			export GOARCH=arm; GOARM=7; \
+		os=$$(echo $$sys | cut -d- -f1); \
+		arch=$$(echo $$sys | cut -d- -f2); \
+		arm=""; \
+		if [ "$$arch" = "armv6" ]; then \
+			arch=arm; arm=6; \
+		elif [ "$$arch" = "armv7" ]; then \
+			arch=arm; arm=7; \
 		fi; \
-		$(GOBUILD) -trimpath -ldflags="$(RELEASE_LDFLAGS)" -tags="$(RELEASE_TAGS)" -o /tmp/lnd-$$sys $(PKG)/cmd/lnd; \
-		$(GOBUILD) -trimpath -ldflags="$(RELEASE_LDFLAGS)" -tags="$(RELEASE_TAGS)" -o /tmp/lncli-$$sys $(PKG)/cmd/lncli; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch GOARM=$$arm $(GOBUILD) -trimpath -ldflags="$(RELEASE_LDFLAGS)" -tags="$(RELEASE_TAGS)" -o "$(CROSS_OUT_DIR)/lnd-$$sys" $(PKG)/cmd/lnd; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch GOARM=$$arm $(GOBUILD) -trimpath -ldflags="$(RELEASE_LDFLAGS)" -tags="$(RELEASE_TAGS)" -o "$(CROSS_OUT_DIR)/lncli-$$sys" $(PKG)/cmd/lncli; \
 		echo; \
 	done
 
@@ -214,11 +247,17 @@ docker-release: docker-release-cache
 
 	# Run the actual compilation inside the docker image. We pass in all flags
 	# that we might want to overwrite in manual tests.
-	$(DOCKER_RELEASE_HELPER) make release tag="$(tag)" sys="$(sys)" COMMIT="$(COMMIT)" 
+	$(DOCKER_RELEASE_HELPER) make release tag="$(tag)" sys="$(sys)" COMMIT="$(COMMIT)"
+
+#? release-notes: Fold the release note fragments into the release notes of version=<major>.<minor>.<patch>, listing the contributors since from=<tag> (defaults to the newest release tag below version)
+release-notes:
+	@$(call print, "Folding release note fragments.")
+	if [ "$(version)" = "" ]; then echo "Must specify version=<major>.<minor>.<patch>!"; exit 1; fi
+	$(GOCC) run ./scripts/release-notes "$(version)" $(from)
 
 docker-tools:
 	@$(call print, "Building tools docker image.")
-	docker build -q -t lnd-tools $(TOOLS_DIR)
+	docker build -t lnd-tools $(DOCKER_BUILD_ARGS) $(TOOLS_DIR)
 
 scratch: build
 
@@ -305,7 +344,7 @@ unit-cover: $(BTCD_BIN)
 #? unit-race: Run unit tests in race detector mode
 unit-race: $(BTCD_BIN)
 	@$(call print, "Running unit race tests.")
-	env CGO_ENABLED=1 GORACE="history_size=7 halt_on_errors=1" $(UNIT_RACE)
+	export CGO_ENABLED=1 GORACE="history_size=7 halt_on_errors=1"; $(UNIT_RACE)
 
 #? unit-bench: Run benchmark tests
 unit-bench: $(BTCD_BIN)
@@ -382,7 +421,7 @@ check-go-version: check-go-version-dockerfile check-go-version-yaml
 #? lint-source: Run static code analysis
 lint-source: docker-tools
 	@$(call print, "Linting source.")
-	$(DOCKER_TOOLS_LINT) custom-gcl run -v $(LINT_WORKERS)
+	$(DOCKER_TOOLS_LINT) custom-gcl run -v $(LINT_WORKERS) $(LINT_DIFF)
 
 #? lint-config-check: Verify that the lint config is up to date
 #  We use the official linter here not our custom one because for checking the
@@ -399,11 +438,55 @@ build-native-linter:
 	@$(call print, "Building custom linter natively.")
 	cd tools && CGO_ENABLED=0 $(GOCC) tool $(GOLINT_PKG) custom
 
+# The native lint targets below (lint-config-check-native, lint-source-native,
+# and lint-module-native) intentionally omit a build-native-linter prerequisite
+# and invoke ./tools/custom-gcl directly. Callers such as CI restore the cached
+# binary or run `make build-native-linter` on a cold checkout first, then invoke
+# these targets separately so a cache hit avoids recompiling custom-gcl.
+
+#? lint-config-check-native: Verify that the lint config is up to date using the prebuilt native custom linter
+lint-config-check-native:
+	@$(call print, "Checking lint config is up to date (native).")
+	./tools/custom-gcl config verify -v
+
+#? lint-source-native: Run static code analysis natively using the prebuilt custom linter
+lint-source-native:
+	@$(call print, "Linting source (native).")
+	GOWORK=off ./tools/custom-gcl run -v $(LINT_WORKERS) $(LINT_DIFF)
+
 #? lint-native: Run static code analysis without Docker (faster on macOS)
 lint-native: check-go-version lint-config-check build-native-linter
-	@$(call print, "Linting source (native).")
-	GOWORK=off ./tools/custom-gcl run -v $(LINT_WORKERS) \
-	  --new-from-rev=$$(git merge-base HEAD master)
+	$(MAKE) lint-source-native
+
+#? lint-module: Run static code analysis on all submodules (or specify module=<name> for a specific one)
+lint-module: docker-tools
+	@$(call print, "Linting submodules.")
+	LINT_MODULE_MAKE="$(MAKE)" LINT_MODULE_WORKERS="$(workers)" \
+		scripts/lint_modules.sh "$(module)"
+
+# lint-module-run runs the linter for one module. It is called by
+# scripts/lint_modules.sh so all lint targets share the Docker cache and Git
+# worktree mounts defined above.
+lint-module-run:
+	$(DOCKER_TOOLS_LINT_BASE) \
+		--workdir "/build/$(module)" \
+		lnd-tools custom-gcl run -v $(LINT_WORKERS) $(LINT_DIFF) \
+		-c "$(lint_config)"
+
+#? lint-module-native: Run static code analysis natively on all submodules (or specify module=<name>)
+lint-module-native:
+	@$(call print, "Linting submodules (native).")
+	LINT_MODULE_MAKE="$(MAKE)" LINT_MODULE_WORKERS="$(workers)" \
+		LINT_MODULE_TARGET=lint-module-native-run \
+		LINT_CONFIG_ROOT="$(CURDIR)" \
+		scripts/lint_modules.sh "$(module)"
+
+# lint-module-native-run runs the native custom linter for one submodule,
+# reusing the host Go toolchain and build cache.
+lint-module-native-run:
+	cd "$(module)" && \
+		GOWORK=off "$(CURDIR)/tools/custom-gcl" run -v $(LINT_WORKERS) $(LINT_DIFF) \
+		-c "$(lint_config)"
 
 #? protolint: Lint proto files using protolint
 protolint:
@@ -546,6 +629,12 @@ clean-docker-volumes:
 	flake-unit \
 	fmt \
 	lint \
+	lint-config-check-native \
+	lint-source-native \
+	lint-module \
+	lint-module-run \
+	lint-module-native \
+	lint-module-native-run \
 	lint-native \
 	list \
 	rpc \

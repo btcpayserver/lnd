@@ -7,13 +7,14 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/walletdb"
 	"github.com/lightningnetwork/lnd/chainio"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/clock"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/graph/db/models"
@@ -118,7 +119,7 @@ type ChainArbitratorConfig struct {
 	// IsOurAddress is a function that returns true if the passed address
 	// is known to the underlying wallet. Otherwise, false should be
 	// returned.
-	IsOurAddress func(btcutil.Address) bool
+	IsOurAddress func(address.Address) bool
 
 	// IncubateOutputs sends either an incoming HTLC, an outgoing HTLC, or
 	// both to the utxo nursery. Once this function returns, the nursery
@@ -331,7 +332,7 @@ var _ chainio.Consumer = (*ChainArbitrator)(nil)
 // interact with.
 type arbChannel struct {
 	// channel is the in-memory channel state.
-	channel *channeldb.OpenChannel
+	channel *chanstate.OpenChannel
 
 	// c references the chain arbitrator and is used by arbChannel
 	// internally.
@@ -452,7 +453,7 @@ func shouldSuppressClosedChannelNotify(closeType channeldb.ClosureType,
 
 // newActiveChannelArbitrator creates a new instance of an active channel
 // arbitrator given the state of the target channel.
-func newActiveChannelArbitrator(channel *channeldb.OpenChannel,
+func newActiveChannelArbitrator(channel *chanstate.OpenChannel,
 	c *ChainArbitrator, chanEvents *ChainEventSubscription) (*ChannelArbitrator, error) {
 
 	// TODO(roasbeef): fetch best height (or pass in) so can ensure block
@@ -461,6 +462,10 @@ func newActiveChannelArbitrator(channel *channeldb.OpenChannel,
 	chanPoint := channel.FundingOutpoint
 
 	log.Tracef("Creating ChannelArbitrator for ChannelPoint(%v)", chanPoint)
+
+	// These callbacks run on the attendant after construction. Use its
+	// current SCID so link updates are visible to deadline and close paths.
+	var channelArb *ChannelArbitrator
 
 	// Next we'll create the matching configuration struct that contains
 	// all interfaces and methods the arbitrator needs to do its job.
@@ -473,10 +478,18 @@ func newActiveChannelArbitrator(channel *channeldb.OpenChannel,
 		MarkChannelClosed: func(summary *channeldb.ChannelCloseSummary,
 			statuses ...channeldb.ChannelStatus) error {
 
-			err := channel.CloseChannel(summary, statuses...)
+			// Other subscribers may still be reading the watcher
+			// event.
+			closed := *summary
+			scid := channelArb.cfg.ShortChanID
+			if !scid.IsDefault() {
+				closed.ShortChanID = scid
+			}
+			err := channel.CloseChannel(&closed, statuses...)
 			if err != nil {
 				return err
 			}
+			channelArb.updateShortChanID(closed.ShortChanID)
 
 			// In the async multi-conf path the chain watcher
 			// already fires a preliminary CLOSED_CHANNEL event
@@ -518,16 +531,19 @@ func newActiveChannelArbitrator(channel *channeldb.OpenChannel,
 				tx, c.cfg.ChainHash, &chanPoint, report,
 			)
 		},
-		FetchHistoricalChannel: func() (*channeldb.OpenChannel, error) {
+		FetchHistoricalChannel: func() (*chanstate.OpenChannel, error) {
 			chanStateDB := c.chanSource.ChannelStateDB()
 			return chanStateDB.FetchHistoricalChannel(&chanPoint)
 		},
 		FindOutgoingHTLCDeadline: func(
 			htlc channeldb.HTLC) fn.Option[int32] {
 
-			return c.FindOutgoingHTLCDeadline(
-				channel.ShortChanID(), htlc,
-			)
+			scid := channelArb.cfg.ShortChanID
+			if scid.IsDefault() {
+				scid = channel.ShortChanID()
+			}
+
+			return c.FindOutgoingHTLCDeadline(scid, htlc)
 		},
 		NotifyChannelResolved: func() {
 			c.notifyChannelResolved(chanPoint)
@@ -563,14 +579,14 @@ func newActiveChannelArbitrator(channel *channeldb.OpenChannel,
 		)
 	}
 
-	return NewChannelArbitrator(
-		arbCfg, htlcSets, chanLog,
-	), nil
+	channelArb = NewChannelArbitrator(arbCfg, htlcSets, chanLog)
+
+	return channelArb, nil
 }
 
 // getArbChannel returns an open channel wrapper for use by channel arbitrators.
 func (c *ChainArbitrator) getArbChannel(
-	channel *channeldb.OpenChannel) *arbChannel {
+	channel *chanstate.OpenChannel) *arbChannel {
 
 	return &arbChannel{
 		channel: channel,
@@ -878,7 +894,7 @@ func (c *ChainArbitrator) notifyChannelResolved(cp wire.OutPoint) {
 // transactions and republish them. This helps ensure propagation of the
 // transactions in the event that prior publications failed.
 func (c *ChainArbitrator) republishClosingTxs(
-	channel *channeldb.OpenChannel) error {
+	channel *chanstate.OpenChannel) error {
 
 	// If the channel has had its unilateral close broadcasted already,
 	// republish it in case it didn't propagate.
@@ -910,7 +926,7 @@ func (c *ChainArbitrator) republishClosingTxs(
 //
 // NOTE: There is no risk to calling this method if the channel isn't in either
 // CommitmentBroadcasted or CoopBroadcasted, but the logs will be misleading.
-func (c *ChainArbitrator) rebroadcast(channel *channeldb.OpenChannel,
+func (c *ChainArbitrator) rebroadcast(channel *chanstate.OpenChannel,
 	state channeldb.ChannelStatus) error {
 
 	chanPoint := channel.FundingOutpoint
@@ -1169,7 +1185,9 @@ func (c *ChainArbitrator) ForceCloseContract(chanPoint wire.OutPoint) (*wire.Msg
 // ChannelArbitrator tasked with watching over a new channel. Once a new
 // channel has finished its final funding flow, it should be registered with
 // the ChainArbitrator so we can properly react to any on-chain events.
-func (c *ChainArbitrator) WatchNewChannel(newChan *channeldb.OpenChannel) error {
+func (c *ChainArbitrator) WatchNewChannel(
+	newChan *chanstate.OpenChannel) error {
+
 	c.Lock()
 	defer c.Unlock()
 
@@ -1202,6 +1220,7 @@ func (c *ChainArbitrator) WatchNewChannel(newChan *channeldb.OpenChannel) error 
 			extractStateNumHint:  lnwallet.GetStateNumHint,
 			auxLeafStore:         c.cfg.AuxLeafStore,
 			auxResolver:          c.cfg.AuxResolver,
+			auxSigner:            c.cfg.AuxSigner,
 			auxCloser:            c.cfg.AuxCloser,
 			chanCloseConfs:       c.cfg.ChannelCloseConfs,
 			notifyEarlyCoopClose: c.cfg.NotifyEarlyClosedChannel,
@@ -1301,31 +1320,15 @@ func (c *ChainArbitrator) FindOutgoingHTLCDeadline(scid lnwire.ShortChannelID,
 	// Iterate over all active channels to find the incoming HTLC specified
 	// by its circuit key.
 	for cp, channelArb := range c.activeChannels {
-		// Skip if the SCID doesn't match.
-		if channelArb.cfg.ShortChanID != incomingCircuit.ChanID {
-			continue
-		}
+		deadline := channelArb.incomingHTLCDeadline(*incomingCircuit)
+		if deadline.IsSome() {
+			log.Debugf(
+				"ChannelArbitrator(%v): found incoming HTLC "+
+					"in channel=%v for rHash=%x",
+				scid, cp, rHash,
+			)
 
-		// Make sure the channel arbitrator has the latest view of its
-		// active HTLCs.
-		channelArb.updateActiveHTLCs()
-
-		// Iterate all the known HTLCs to find the targeted incoming
-		// HTLC.
-		for _, htlcs := range channelArb.activeHTLCs {
-			for _, htlc := range htlcs.incomingHTLCs {
-				// Skip if the index doesn't match.
-				if htlc.HtlcIndex != incomingCircuit.HtlcID {
-					continue
-				}
-
-				log.Debugf("ChannelArbitrator(%v): found "+
-					"incoming HTLC in channel=%v using "+
-					"rHash=%x, refundTimeout=%v", scid,
-					cp, rHash, htlc.RefundTimeout)
-
-				return fn.Some(int32(htlc.RefundTimeout))
-			}
+			return deadline
 		}
 	}
 
@@ -1364,7 +1367,6 @@ func (c *ChainArbitrator) loadOpenChannels() error {
 	// ChannelArbitrator.
 	for _, channel := range openChannels {
 		chanPoint := channel.FundingOutpoint
-		channel := channel
 
 		// First, we'll create an active chainWatcher for this channel
 		// to ensure that we detect any relevant on chain events.
@@ -1383,6 +1385,7 @@ func (c *ChainArbitrator) loadOpenChannels() error {
 				extractStateNumHint:  lnwallet.GetStateNumHint,
 				auxLeafStore:         c.cfg.AuxLeafStore,
 				auxResolver:          c.cfg.AuxResolver,
+				auxSigner:            c.cfg.AuxSigner,
 				auxCloser:            c.cfg.AuxCloser,
 				chanCloseConfs:       c.cfg.ChannelCloseConfs,
 				notifyEarlyCoopClose: notifyEarlyClose,
@@ -1440,9 +1443,30 @@ func (c *ChainArbitrator) loadPendingCloseChannels() error {
 		// We can leave off the CloseContract and ForceCloseChan
 		// methods as the channel is already closed at this point.
 		chanPoint := closeChanInfo.ChanPoint
+
+		// Older summaries can lack the SCID even when the archived
+		// channel has one. Recover it before configuring the resolvers.
+		scid := closeChanInfo.ShortChanID
+		if scid.IsDefault() {
+			channel, err := chanStateDB.FetchHistoricalChannel(
+				&chanPoint,
+			)
+			switch {
+			case err == nil:
+				scid = channel.ShortChanID()
+			case errors.Is(err, channeldb.ErrNoHistoricalBucket),
+				errors.Is(err, channeldb.ErrChannelNotFound):
+
+				// Older databases may lack historical state.
+
+			default:
+				return err
+			}
+		}
+
 		arbCfg := ChannelArbitratorConfig{
 			ChanPoint:             chanPoint,
-			ShortChanID:           closeChanInfo.ShortChanID,
+			ShortChanID:           scid,
 			ChainArbitratorConfig: c.cfg,
 			ChainEvents:           &ChainEventSubscription{},
 			IsPendingClose:        true,
@@ -1455,15 +1479,13 @@ func (c *ChainArbitrator) loadPendingCloseChannels() error {
 					tx, c.cfg.ChainHash, &chanPoint, report,
 				)
 			},
-			FetchHistoricalChannel: func() (*channeldb.OpenChannel, error) {
+			FetchHistoricalChannel: func() (*chanstate.OpenChannel, error) {
 				return chanStateDB.FetchHistoricalChannel(&chanPoint)
 			},
 			FindOutgoingHTLCDeadline: func(
 				htlc channeldb.HTLC) fn.Option[int32] {
 
-				return c.FindOutgoingHTLCDeadline(
-					closeChanInfo.ShortChanID, htlc,
-				)
+				return c.FindOutgoingHTLCDeadline(scid, htlc)
 			},
 			NotifyChannelResolved: func() {
 				c.notifyChannelResolved(chanPoint)

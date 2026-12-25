@@ -3,6 +3,7 @@ package channeldb
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"math/rand"
 	"net"
 	"reflect"
@@ -12,9 +13,9 @@ import (
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	_ "github.com/btcsuite/btcwallet/walletdb/bdb"
 	"github.com/davecgh/go-spew/spew"
 	"github.com/lightningnetwork/lnd/clock"
@@ -28,6 +29,7 @@ import (
 	"github.com/lightningnetwork/lnd/lnwire"
 	"github.com/lightningnetwork/lnd/routing/route"
 	"github.com/lightningnetwork/lnd/shachain"
+	"github.com/lightningnetwork/lnd/sqldb"
 	"github.com/lightningnetwork/lnd/tlv"
 	"github.com/stretchr/testify/require"
 )
@@ -416,7 +418,6 @@ func createTestChannelState(t *testing.T, cdb *ChannelStateDB) *OpenChannel {
 		RevocationProducer:      producer,
 		RevocationStore:         store,
 		Db:                      cdb,
-		Packager:                NewChannelPackager(chanID),
 		FundingTxn:              channels.TestFundingTx,
 		ThawHeight:              uint32(defaultPendingHeight),
 		InitialLocalBalance:     lnwire.MilliSatoshi(9000),
@@ -570,7 +571,6 @@ func TestOptionalShutdown(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
 
 		t.Run(test.name, func(t *testing.T) {
 			fullDB, err := MakeTestDB(t)
@@ -884,7 +884,7 @@ func TestChannelStateTransition(t *testing.T) {
 
 	// The state number recovered from the tail of the revocation log
 	// should be identical to this current state.
-	logTailHeight, err := channel.revocationLogTailCommitHeight()
+	logTailHeight, err := cdb.revocationLogTailCommitHeight(channel)
 	require.NoError(t, err, "unable to retrieve log")
 	if logTailHeight != oldRemoteCommit.CommitHeight {
 		t.Fatal("update number doesn't match")
@@ -927,7 +927,7 @@ func TestChannelStateTransition(t *testing.T) {
 
 	// Once again, state number recovered from the tail of the revocation
 	// log should be identical to this current state.
-	logTailHeight, err = channel.revocationLogTailCommitHeight()
+	logTailHeight, err = cdb.revocationLogTailCommitHeight(channel)
 	require.NoError(t, err, "unable to retrieve log")
 	if logTailHeight != oldRemoteCommit.CommitHeight {
 		t.Fatal("update number doesn't match")
@@ -946,7 +946,9 @@ func TestChannelStateTransition(t *testing.T) {
 	)
 
 	// At this point, we should have 2 forwarding packages added.
-	fwdPkgs := loadFwdPkgs(t, cdb.backend, channel.Packager)
+	fwdPkgs := loadFwdPkgs(
+		t, cdb.backend, NewChannelPackager(channel.ShortChanID()),
+	)
 	require.Len(t, fwdPkgs, 2, "wrong number of forwarding packages")
 
 	// Now attempt to delete the channel from the database.
@@ -981,8 +983,79 @@ func TestChannelStateTransition(t *testing.T) {
 	}
 
 	// All forwarding packages of this channel has been deleted too.
-	fwdPkgs = loadFwdPkgs(t, cdb.backend, channel.Packager)
+	fwdPkgs = loadFwdPkgs(
+		t, cdb.backend, NewChannelPackager(channel.ShortChanID()),
+	)
 	require.Empty(t, fwdPkgs, "no forwarding packages should exist")
+}
+
+// TestAdvanceCommitChainTailKeepsUnsignedFeeUpdate tests a channel whose node
+// has never revoked, and so has never written the unsigned acked updates key.
+// The opener of a channel is in this state when its first update is an
+// update_fee: nothing has been received from the peer, so UpdateCommitment has
+// not run. The update must be restorable after a restart, as the peer's next
+// commitment signature covers it.
+func TestAdvanceCommitChainTailKeepsUnsignedFeeUpdate(t *testing.T) {
+	t.Parallel()
+
+	fullDB, err := MakeTestDB(t)
+	require.NoError(t, err, "unable to make test database")
+
+	cdb := fullDB.ChannelStateDB()
+	channel := createTestChannel(t, cdb)
+
+	// A fresh channel has never revoked, so the key must be absent. The
+	// accessor returns nothing for an absent key.
+	acked, err := channel.UnsignedAckedUpdates()
+	require.NoError(t, err)
+	require.Empty(t, acked)
+
+	// We extend the remote commitment with a new state that covers an
+	// update_fee of ours, as SignNextCommitment does.
+	feeUpdate := LogUpdate{
+		LogIndex: 0,
+		UpdateMsg: &lnwire.UpdateFee{
+			FeePerKw:  99,
+			ExtraData: lnwire.ExtraOpaqueData{},
+		},
+	}
+	remoteCommit := channel.RemoteCommitment
+	remoteCommit.CommitHeight = 1
+	remoteCommit.RemoteLogIndex = 0
+	remoteCommit.LocalLogIndex = 1
+
+	commitDiff := &CommitDiff{
+		Commitment: remoteCommit,
+		CommitSig: &lnwire.CommitSig{
+			ChanID:    lnwire.ChannelID(key),
+			CommitSig: wireSig,
+		},
+		LogUpdates:        []LogUpdate{feeUpdate},
+		OpenedCircuitKeys: []models.CircuitKey{},
+		ClosedCircuitKeys: []models.CircuitKey{},
+	}
+	require.NoError(t, channel.AppendRemoteCommitChain(commitDiff))
+
+	// The peer revokes its old state. The update_fee is on their
+	// commitment but not yet on ours, so it is handed to
+	// AdvanceCommitChainTail to be kept until the peer signs for it.
+	nextPoint := channel.RemoteNextRevocation.UnwrapOrFail(t)
+	channel.RemoteCurrentRevocation = &nextPoint
+	newPriv, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	channel.RemoteNextRevocation = fn.Some(*newPriv.PubKey())
+
+	fwdPkg := NewFwdPkg(channel.ShortChanID(), 0, nil, nil)
+	err = channel.AdvanceCommitChainTail(
+		fwdPkg, []LogUpdate{feeUpdate}, dummyLocalOutputIndex,
+		dummyRemoteOutIndex,
+	)
+	require.NoError(t, err)
+
+	// A restart would read the update back from disk.
+	unsigned, err := channel.RemoteUnsignedLocalUpdates()
+	require.NoError(t, err)
+	require.Equal(t, []LogUpdate{feeUpdate}, unsigned)
 }
 
 // TestOpeningChannelTxConfirmation verifies that calling MarkConfirmationHeight
@@ -1384,29 +1457,30 @@ func TestShutdownInfo(t *testing.T) {
 	tests := []struct {
 		name      string
 		localInit bool
+		rbf       bool
 	}{
 		{
 			name:      "local node initiated",
 			localInit: true,
 		},
 		{
-			name:      "remote node initiated",
+			name:      "remote node initiated RBF close",
+			rbf:       true,
 			localInit: false,
 		},
 	}
 
 	for _, test := range tests {
-		test := test
 
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			testShutdownInfo(t, test.localInit)
+			testShutdownInfo(t, test.localInit, test.rbf)
 		})
 	}
 }
 
-func testShutdownInfo(t *testing.T, locallyInitiated bool) {
+func testShutdownInfo(t *testing.T, locallyInitiated, rbf bool) {
 	fullDB, err := MakeTestDB(t)
 	require.NoError(t, err, "unable to make test database")
 
@@ -1417,13 +1491,14 @@ func testShutdownInfo(t *testing.T, locallyInitiated bool) {
 
 	// We haven't persisted any shutdown info for this channel yet.
 	_, err = channel.ShutdownInfo()
-	require.Error(t, err, ErrNoShutdownInfo)
+	require.ErrorIs(t, err, ErrNoShutdownInfo)
 
 	// Construct a new delivery script and create a new ShutdownInfo object.
 	script := []byte{1, 3, 4, 5}
 
 	// Create a ShutdownInfo struct.
 	shutdownInfo := NewShutdownInfo(script, locallyInitiated)
+	shutdownInfo.Rbf.Val = rbf
 
 	// Persist the shutdown info.
 	require.NoError(t, channel.MarkShutdownSent(shutdownInfo))
@@ -1437,6 +1512,7 @@ func testShutdownInfo(t *testing.T, locallyInitiated bool) {
 	info.WhenSome(func(info ShutdownInfo) {
 		require.EqualValues(t, script, info.DeliveryScript.Val)
 		require.Equal(t, locallyInitiated, info.LocalInitiator.Val)
+		require.Equal(t, rbf, info.Rbf.Val)
 	})
 }
 
@@ -1490,16 +1566,6 @@ func TestRefresh(t *testing.T) {
 			"updated before refreshing short_chan_id")
 	}
 
-	// Now that the receiver's short channel id has been updated, check to
-	// ensure that the channel packager's source has been updated as well.
-	// This ensures that the packager will read and write to buckets
-	// corresponding to the new short chan id, instead of the prior.
-	if state.Packager.(*ChannelPackager).source != chanOpenLoc {
-		t.Fatalf("channel packager source was not updated: want %v, "+
-			"got %v", chanOpenLoc,
-			state.Packager.(*ChannelPackager).source)
-	}
-
 	// Now, refresh the state of the pending channel.
 	err = pendingChannel.Refresh()
 	require.NoError(t, err, "unable to refresh short_chan_id")
@@ -1512,21 +1578,16 @@ func TestRefresh(t *testing.T) {
 			pendingChannel.ShortChanID())
 	}
 
-	// Check to ensure that the _other_ OpenChannel channel packager's
-	// source has also been updated after the refresh. This ensures that the
-	// other packagers will read and write to buckets corresponding to the
-	// updated short chan id.
-	if pendingChannel.Packager.(*ChannelPackager).source != chanOpenLoc {
-		t.Fatalf("channel packager source was not updated: want %v, "+
-			"got %v", chanOpenLoc,
-			pendingChannel.Packager.(*ChannelPackager).source)
-	}
-
 	// Check to ensure that this channel is no longer pending and this field
 	// is up to date.
 	if pendingChannel.IsPending {
 		t.Fatalf("channel pending state wasn't updated: want false got true")
 	}
+
+	require.Equal(
+		t, chanOpenLoc,
+		NewChannelPackager(state.ShortChanID()).Source(),
+	)
 }
 
 // TestCloseInitiator tests the setting of close initiator statuses for
@@ -1584,7 +1645,6 @@ func TestCloseInitiator(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
 
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -1625,7 +1685,7 @@ func TestCloseInitiator(t *testing.T) {
 				if !dbChans[0].HasChanStatus(status) {
 					t.Fatalf("expected channel to have "+
 						"status: %v, has status: %v",
-						status, dbChans[0].chanStatus)
+						status, dbChans[0].ChanStatus())
 				}
 			}
 		})
@@ -1705,12 +1765,10 @@ func TestHasChanStatus(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
 
 		t.Run(test.name, func(t *testing.T) {
-			c := &OpenChannel{
-				chanStatus: test.status,
-			}
+			c := &OpenChannel{}
+			c.SetChannelStatusForStore(test.status)
 
 			for status, expHas := range test.expHas {
 				has := c.HasChanStatus(status)
@@ -1814,6 +1872,46 @@ func TestFinalHtlcs(t *testing.T) {
 	require.ErrorIs(t, err, ErrHtlcUnknown)
 }
 
+// TestOnchainFinalHtlcsWithoutOptIn asserts that on-chain final htlc outcomes
+// are stored even if the user did not opt in to storing final resolutions,
+// because the invoice registry relies on them.
+func TestOnchainFinalHtlcsWithoutOptIn(t *testing.T) {
+	t.Parallel()
+
+	// Arrange: Use the default opt-out for final resolution history so
+	// recovery cannot depend on an operator enabling optional records.
+	fullDB, err := MakeTestDB(t)
+	require.NoError(t, err, "unable to make test database")
+
+	cdb := fullDB.ChannelStateDB()
+
+	chanID := lnwire.ShortChannelID{
+		BlockHeight: 1,
+		TxIndex:     2,
+		TxPosition:  3,
+	}
+
+	// Act: Persist both a successful claim and a payer reclaim through
+	// the on-chain path that must retain evidence for invoice recovery.
+	err = cdb.PutOnchainFinalHtlcOutcome(chanID, 1, true)
+	require.NoError(t, err)
+
+	err = cdb.PutOnchainFinalHtlcOutcome(chanID, 2, false)
+	require.NoError(t, err)
+
+	// Assert: Read each outcome back and distinguish its result and
+	// on-chain origin, including the failure that must prevent credit.
+	info, err := cdb.LookupFinalHtlc(chanID, 1)
+	require.NoError(t, err)
+	require.True(t, info.Settled)
+	require.False(t, info.Offchain)
+
+	info, err = cdb.LookupFinalHtlc(chanID, 2)
+	require.NoError(t, err)
+	require.False(t, info.Settled)
+	require.False(t, info.Offchain)
+}
+
 // TestHTLCsExtraData tests serialization and deserialization of HTLCs
 // combined with extra data.
 func TestHTLCsExtraData(t *testing.T) {
@@ -1888,7 +1986,6 @@ func TestHTLCsExtraData(t *testing.T) {
 	}
 
 	for _, testCase := range testCases {
-		testCase := testCase
 
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
@@ -1939,4 +2036,138 @@ func TestOnionBlobIncorrectLength(t *testing.T) {
 
 	_, err := DeserializeHtlcs(&b)
 	require.ErrorIs(t, err, ErrOnionBlobLength)
+}
+
+// failPutBackend wraps a kvdb.Backend and injects an error on bucket Put calls
+// matching shouldFail.
+type failPutBackend struct {
+	kvdb.Backend
+
+	shouldFail func(key []byte) bool
+	failErr    error
+}
+
+// Update wraps the read-write transaction so bucket Put calls can be
+// intercepted.
+func (b *failPutBackend) Update(f func(tx kvdb.RwTx) error,
+	reset func()) error {
+
+	return b.Backend.Update(func(tx kvdb.RwTx) error {
+		return f(&failPutTx{
+			RwTx:       tx,
+			shouldFail: b.shouldFail,
+			failErr:    b.failErr,
+		})
+	}, reset)
+}
+
+type failPutTx struct {
+	kvdb.RwTx
+
+	shouldFail func(key []byte) bool
+	failErr    error
+}
+
+func (t *failPutTx) ReadWriteBucket(key []byte) kvdb.RwBucket {
+	bucket := t.RwTx.ReadWriteBucket(key)
+	if bucket == nil {
+		return nil
+	}
+
+	return &failPutBucket{
+		RwBucket:   bucket,
+		shouldFail: t.shouldFail,
+		failErr:    t.failErr,
+	}
+}
+
+type failPutBucket struct {
+	kvdb.RwBucket
+
+	shouldFail func(key []byte) bool
+	failErr    error
+}
+
+func (b *failPutBucket) NestedReadWriteBucket(key []byte) kvdb.RwBucket {
+	bucket := b.RwBucket.NestedReadWriteBucket(key)
+	if bucket == nil {
+		return nil
+	}
+
+	return &failPutBucket{
+		RwBucket:   bucket,
+		shouldFail: b.shouldFail,
+		failErr:    b.failErr,
+	}
+}
+
+func (b *failPutBucket) Put(key, value []byte) error {
+	if b.shouldFail(key) {
+		return b.failErr
+	}
+
+	return b.RwBucket.Put(key, value)
+}
+
+// TestUpdateChannelCommitmentPreservesDBErrorChain verifies that
+// UpdateChannelCommitment preserves the underlying database error chain via %w
+// so callers can recognize local DB infrastructure errors with
+// sqldb.IsInternalDBError.
+func TestUpdateChannelCommitmentPreservesDBErrorChain(t *testing.T) {
+	t.Parallel()
+
+	dbErr := sqldb.MapSQLError(errors.New("ERROR: could not serialize " +
+		"access due to read/write dependencies among transactions " +
+		"(SQLSTATE 40001)"))
+
+	tests := []struct {
+		name       string
+		shouldFail func(key []byte) bool
+		expSubstr  string
+	}{
+		{
+			name: "putChanCommitment failure preserves error chain",
+			shouldFail: func(key []byte) bool {
+				return bytes.HasPrefix(
+					key, []byte("chan-commitment-key"),
+				)
+			},
+			expSubstr: "unable to store chan revocations",
+		},
+		{
+			name: "unsignedAckedUpdates failure keeps error chain",
+			shouldFail: func(key []byte) bool {
+				return bytes.Equal(key, unsignedAckedUpdatesKey)
+			},
+			expSubstr: "unable to store dangline remote updates",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			fullDB, err := MakeTestDB(t)
+			require.NoError(t, err)
+
+			cdb := fullDB.ChannelStateDB()
+			state := createTestChannel(t, cdb)
+
+			wrappedDB := &ChannelStateDB{
+				backend: &failPutBackend{
+					Backend:    cdb.backend,
+					shouldFail: test.shouldFail,
+					failErr:    dbErr,
+				},
+			}
+
+			_, err = wrappedDB.UpdateChannelCommitment(
+				state, &state.LocalCommitment, nil,
+			)
+			require.Error(t, err)
+			require.ErrorContains(t, err, test.expSubstr)
+			require.ErrorIs(t, err, dbErr)
+			require.True(t, sqldb.IsInternalDBError(err))
+		})
+	}
 }

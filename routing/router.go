@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/btcutil"
+	"github.com/btcsuite/btcd/btcutil/v2"
 	"github.com/lightningnetwork/lnd/amp"
 	"github.com/lightningnetwork/lnd/clock"
 	"github.com/lightningnetwork/lnd/fn/v2"
@@ -185,20 +185,48 @@ type MissionControlQuerier interface {
 		amt lnwire.MilliSatoshi, capacity btcutil.Amount) float64
 }
 
+// ReconcileFunc defines the callback invoked for each in-flight HTLC attempt
+// during startup before result collection begins.
+//
+// When the ChannelRouter runs in a separate process from the Switch, a crash
+// can occur after the router persists an attempt but before the dispatch call
+// is confirmed by the switch. On restart, the router cannot tell whether the
+// HTLC is actually in-flight. This callback resolves that ambiguity by letting
+// the caller re-dispatch the attempt idempotently: the switch either accepts
+// the HTLC (newly dispatched) or returns a duplicate error (already in-flight).
+// Either outcome confirms the attempt is live and result collection can
+// proceed safely.
+//
+// Implementations should handle transient failures internally (e.g. retry with
+// backoff) and only return an error when reconciliation cannot be completed. A
+// returned error causes the lifecycle to skip result collection for that
+// attempt; it will be retried on the next restart.
+type ReconcileFunc func(a paymentsdb.HTLCAttempt) error
+
+// noOpReconcile is the default ReconcileFunc used in standard lnd where the
+// ChannelRouter and Switch run in the same process. Because they share a crash
+// domain — if lnd crashes, both restart together — the dispatch hand-off
+// (RegisterAttempt to CommitCircuits) is synchronous and in-process. On
+// restart, result collection from the Switch unambiguously reveals whether
+// each attempt was dispatched, so no reconciliation is needed.
+func noOpReconcile(_ paymentsdb.HTLCAttempt) error {
+	return nil
+}
+
 // FeeSchema is the set fee configuration for a Lightning Node on the network.
 // Using the coefficients described within the schema, the required fee to
 // forward outgoing payments can be derived.
 type FeeSchema struct {
 	// BaseFee is the base amount of milli-satoshis that will be chained
-	// for ANY payment forwarded.
-	BaseFee lnwire.MilliSatoshi
+	// for ANY payment forwarded. None keeps the current value.
+	BaseFee fn.Option[lnwire.MilliSatoshi]
 
 	// FeeRate is the rate that will be charged for forwarding payments.
 	// This value should be interpreted as the numerator for a fraction
 	// (fixed point arithmetic) whose denominator is 1 million. As a result
 	// the effective fee rate charged per mSAT will be: (amount *
-	// FeeRate/1,000,000).
-	FeeRate uint32
+	// FeeRate/1,000,000). None keeps the current value.
+	FeeRate fn.Option[uint32]
 
 	// InboundFee is the inbound fee schedule that applies to forwards
 	// coming in through a channel to which this FeeSchema pertains.
@@ -213,8 +241,8 @@ type ChannelPolicy struct {
 	FeeSchema
 
 	// TimeLockDelta is the required HTLC timelock delta to be used
-	// when forwarding payments.
-	TimeLockDelta uint32
+	// when forwarding payments. None keeps the current value.
+	TimeLockDelta fn.Option[uint32]
 
 	// MaxHTLC is the maximum HTLC size including fees we are allowed to
 	// forward over this channel.
@@ -299,6 +327,22 @@ type Config struct {
 	// KeepFailedPaymentAttempts indicates whether to keep failed payment
 	// attempts in the database.
 	KeepFailedPaymentAttempts bool
+
+	// ReconcileAttempt is the strategy executed for each in-flight
+	// HTLC attempt during startup before result collection begins.
+	// Callers running the ChannelRouter in a separate process from
+	// the Switch should provide an implementation that idempotently
+	// confirms dispatch status for each attempt (e.g. via SendOnion).
+	// See ReconcileFunc for the full contract.
+	//
+	// Defaults to noOpReconcile when not set, preserving standard
+	// lnd behavior where the router and switch share a crash domain.
+	ReconcileAttempt ReconcileFunc
+
+	// ExternalPaymentLifecycle indicates that the payment lifecycle is
+	// managed by an external entity, and the dispatcher's payment store
+	// should not be cleaned on startup.
+	ExternalPaymentLifecycle bool
 }
 
 // EdgeLocator is a struct used to identify a specific edge.
@@ -342,6 +386,13 @@ type ChannelRouter struct {
 // channel graph is a subset of the UTXO set) set, then the router will proceed
 // to fully sync to the latest state of the UTXO set.
 func New(cfg Config) (*ChannelRouter, error) {
+	// Default to a no-op reconciliation callback, preserving
+	// standard lnd behavior where the router and switch share a
+	// crash domain.
+	if cfg.ReconcileAttempt == nil {
+		cfg.ReconcileAttempt = noOpReconcile
+	}
+
 	return &ChannelRouter{
 		cfg:  &cfg,
 		quit: make(chan struct{}),
@@ -426,6 +477,11 @@ type RouteRequest struct {
 	// parameters used to reach a target node blinded paths. This field is
 	// mutually exclusive with the Target field.
 	BlindedPathSet *BlindedPaymentPathSet
+
+	// Origin is an optional RouteOrigin that determines where the
+	// route can start. When set, it overrides Source for path-finding
+	// termination. When nil, a singleOrigin wrapping Source is used.
+	Origin RouteOrigin
 }
 
 // RouteHints is an alias type for a set of route hints, with the source node
@@ -549,15 +605,20 @@ func (r *ChannelRouter) FindRoute(req *RouteRequest) (*route.Route, float64,
 		return nil, 0, errors.New("time preference out of range")
 	}
 
-	path, probability, err := findPath(
+	origin := RouteOrigin(&singleOrigin{req.Source})
+	if req.Origin != nil {
+		origin = req.Origin
+	}
+
+	source, path, probability, err := findPath(
 		&graphParams{
 			additionalEdges: req.RouteHints,
 			bandwidthHints:  bandwidthHints,
 			graph:           r.cfg.RoutingGraph,
 		},
 		req.Restrictions, &r.cfg.PathFindingConfig,
-		r.cfg.SelfNode, req.Source, req.Target, req.Amount,
-		req.TimePreference, finalHtlcExpiry,
+		r.cfg.SelfNode, origin, req.Target,
+		req.Amount, req.TimePreference, finalHtlcExpiry,
 	)
 	if err != nil {
 		return nil, 0, err
@@ -565,7 +626,7 @@ func (r *ChannelRouter) FindRoute(req *RouteRequest) (*route.Route, float64,
 
 	// Create the route with absolute time lock values.
 	route, err := newRoute(
-		req.Source, path, uint32(currentHeight),
+		source, path, uint32(currentHeight),
 		finalHopParams{
 			amt:       req.Amount,
 			totalAmt:  req.Amount,
@@ -620,6 +681,37 @@ type BlindedPathRestrictions struct {
 	IncomingChainedChannels []uint64
 }
 
+// blindedHopsToRoutes converts raw blindedHop paths into route.Route objects.
+// The first hop of each path is the introduction node.
+func blindedHopsToRoutes(
+	paths [][]blindedHop) ([]*route.Route, error) {
+
+	routes := make([]*route.Route, 0, len(paths))
+	for _, path := range paths {
+		if len(path) < 1 {
+			return nil, fmt.Errorf("a blinded path must have " +
+				"at least one hop")
+		}
+
+		introNode := path[0].vertex
+		hops := make([]*route.Hop, 0, len(path)-1)
+
+		for j := 1; j < len(path); j++ {
+			hops = append(hops, &route.Hop{
+				PubKeyBytes: path[j].vertex,
+				ChannelID:   path[j-1].channelID,
+			})
+		}
+
+		routes = append(routes, &route.Route{
+			SourcePubKey: introNode,
+			Hops:         hops,
+		})
+	}
+
+	return routes, nil
+}
+
 // FindBlindedPaths finds a selection of paths to the destination node that can
 // be used in blinded payment paths.
 func (r *ChannelRouter) FindBlindedPaths(destination route.Vertex,
@@ -636,8 +728,14 @@ func (r *ChannelRouter) FindBlindedPaths(destination route.Vertex,
 			maxNumHops:              restrictions.NumHops,
 			nodeOmissionSet:         restrictions.NodeOmissionSet,
 			incomingChainedChannels: incomingChainedChannels,
+			requiredFeature:         lnwire.RouteBlindingOptional,
 		},
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	allRoutes, err := blindedHopsToRoutes(paths)
 	if err != nil {
 		return nil, err
 	}
@@ -649,89 +747,147 @@ func (r *ChannelRouter) FindBlindedPaths(destination route.Vertex,
 		probability float64
 	}
 
-	// Iterate over all the candidate paths and determine the success
-	// probability of each path given the data we have about forwards
-	// between any two nodes on a path.
-	routes := make([]*routeWithProbability, 0, len(paths))
-	for _, path := range paths {
-		if len(path) < 1 {
-			return nil, fmt.Errorf("a blinded path must have at " +
-				"least one hop")
-		}
+	// Iterate over all the candidate routes and determine the success
+	// probability of each given the data we have about forwards between
+	// any two nodes on a path.
+	scored := make([]*routeWithProbability, 0, len(allRoutes))
+	for i, r := range allRoutes {
+		path := paths[i]
+		prevNode := r.SourcePubKey
+		totalProb := float64(1)
 
-		var (
-			introNode = path[0].vertex
-			prevNode  = introNode
-			hops      = make(
-				[]*route.Hop, 0, len(path)-1,
-			)
-			totalRouteProbability = float64(1)
-		)
-
-		// For each set of hops on the path, get the success probability
-		// of a forward between those two vertices and use that to
-		// update the overall route probability.
 		for j := 1; j < len(path); j++ {
-			probability := probabilitySrc(
+			prob := probabilitySrc(
 				prevNode, path[j].vertex, amt,
 				path[j-1].edgeCapacity,
 			)
 
-			totalRouteProbability *= probability
-
-			hops = append(hops, &route.Hop{
-				PubKeyBytes: path[j].vertex,
-				ChannelID:   path[j-1].channelID,
-			})
-
+			totalProb *= prob
 			prevNode = path[j].vertex
 		}
 
-		routeWithProbability := &routeWithProbability{
-			route: &route.Route{
-				SourcePubKey: introNode,
-				Hops:         hops,
-			},
-			probability: totalRouteProbability,
-		}
-
-		// Don't bother adding a route if its success probability less
-		// minimum that can be assigned to any single pair.
-		if totalRouteProbability <= DefaultMinRouteProbability {
+		// Don't bother adding a route if its success probability
+		// is less than the minimum that can be assigned to any
+		// single pair.
+		if totalProb <= DefaultMinRouteProbability {
 			log.Debugf("Not using route (%v) as a blinded "+
-				"path since it resulted in an low "+
+				"path since it resulted in a low "+
 				"probability path(%.3f)",
-				route.ChanIDString(routeWithProbability.route),
-				routeWithProbability.probability)
+				route.ChanIDString(r), totalProb)
 
 			continue
 		}
 
-		routes = append(routes, routeWithProbability)
+		scored = append(scored, &routeWithProbability{
+			route:       r,
+			probability: totalProb,
+		})
 	}
 
 	// Sort the routes based on probability.
-	sort.Slice(routes, func(i, j int) bool {
-		return routes[i].probability > routes[j].probability
+	sort.Slice(scored, func(i, j int) bool {
+		return scored[i].probability > scored[j].probability
 	})
 
-	// Now just choose the best paths up until the maximum number of allowed
-	// paths.
+	// Keep at most MaxNumPaths routes.
 	bestRoutes := make([]*route.Route, 0, restrictions.MaxNumPaths)
-	for _, route := range routes {
+	for _, s := range scored {
 		if len(bestRoutes) >= int(restrictions.MaxNumPaths) {
 			break
 		}
 
-		bestRoutes = append(bestRoutes, route.route)
+		bestRoutes = append(bestRoutes, s.route)
 	}
 
 	return bestRoutes, nil
 }
 
-// generateNewSessionKey generates a new ephemeral private key to be used for a
+// BlindedMessagePathRestrictions are constraints for selecting blinded paths
+// suitable for onion message routing (reply paths and offer_paths).
+type BlindedMessagePathRestrictions struct {
+	// MinNumHops is the minimum number of real hops in each blinded path.
+	// This doesn't include our node. A value of 0 allows the path that
+	// starts at the destination, which names the destination as the
+	// introduction node.
+	MinNumHops uint8
+
+	// NumHops is the maximum number of hops in each blinded path. This
+	// doesn't include our node, so if the value is 1, the path will
+	// contain our node along with an introduction node hop.
+	NumHops uint8
+
+	// MaxNumPaths is the maximum number of blinded paths to select.
+	MaxNumPaths uint8
+
+	// NodeOmissionSet is a set of nodes that should not be used within
+	// any of the blinded paths.
+	NodeOmissionSet fn.Set[route.Vertex]
+}
+
+// FindBlindedMessagePaths finds a selection of paths to the destination node
+// that can be used in blinded onion message paths. Unlike FindBlindedPaths,
+// this filters by the onion message feature bit instead of the route blinding
+// bit and does not rank by probability, since onion messages have no
+// liquidity requirements.
+func (r *ChannelRouter) FindBlindedMessagePaths(destination route.Vertex,
+	restrictions *BlindedMessagePathRestrictions) ([]*route.Route, error) {
+
+	paths, err := findBlindedPaths(
+		r.cfg.RoutingGraph, destination, &blindedPathRestrictions{
+			minNumHops:      restrictions.MinNumHops,
+			maxNumHops:      restrictions.NumHops,
+			nodeOmissionSet: restrictions.NodeOmissionSet,
+			requiredFeature: lnwire.OnionMessagesOptional,
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	allRoutes, err := blindedHopsToRoutes(paths)
+	if err != nil {
+		return nil, err
+	}
+
+	// Order the candidates by hop count so that the shortest paths are
+	// kept first, regardless of the order the search found them.
+	sort.SliceStable(allRoutes, func(i, j int) bool {
+		return len(allRoutes[i].Hops) < len(allRoutes[j].Hops)
+	})
+
+	// Keep at most one path per peer before us, so that a single well
+	// connected peer cannot fill every slot and two peers that share an
+	// introduction node both stay in the result.
+	bestRoutes := make([]*route.Route, 0, restrictions.MaxNumPaths)
+	prevNodes := make(map[route.Vertex]struct{})
+	for _, candidate := range allRoutes {
+		if len(bestRoutes) >= int(restrictions.MaxNumPaths) {
+			break
+		}
+
+		// The route ends at us, so the last hop before us is the peer
+		// that sends the message. A route with fewer than two hops
+		// starts at a peer or at us, so it keys on its source.
+		prevNode := candidate.SourcePubKey
+		if len(candidate.Hops) >= 2 {
+			prevNode = candidate.Hops[len(candidate.Hops)-2].
+				PubKeyBytes
+		}
+
+		if _, ok := prevNodes[prevNode]; ok {
+			continue
+		}
+
+		prevNodes[prevNode] = struct{}{}
+		bestRoutes = append(bestRoutes, candidate)
+	}
+
+	return bestRoutes, nil
+}
+
+// GenerateNewSessionKey generates a new ephemeral private key to be used for a
 // payment attempt.
-func generateNewSessionKey() (*btcec.PrivateKey, error) {
+func GenerateNewSessionKey() (*btcec.PrivateKey, error) {
 	// Generate a new random session key to ensure that we don't trigger
 	// any replay.
 	//
@@ -1338,15 +1494,18 @@ func (e ErrNoChannel) Error() string {
 		"node index %v", e.position)
 }
 
-// BuildRoute returns a fully specified route based on a list of pubkeys. If
-// amount is nil, the minimum routable amount is used. To force a specific
-// outgoing channel, use the outgoingChan parameter.
-func (r *ChannelRouter) BuildRoute(amt fn.Option[lnwire.MilliSatoshi],
-	hops []route.Vertex, outgoingChan *uint64, finalCltvDelta int32,
+// BuildRoute builds a fully specified route based on a list of pubkeys from
+// the perspective of the provided source node. If amount is nil, the minimum
+// routable amount is used. To force a specific outgoing channel, use the
+// outgoingChan parameter.
+func (r *ChannelRouter) BuildRoute(sourceNode route.Vertex,
+	amt fn.Option[lnwire.MilliSatoshi], hops []route.Vertex,
+	outgoingChan *uint64, finalCltvDelta int32,
 	payAddr fn.Option[[32]byte], firstHopBlob fn.Option[[]byte]) (
 	*route.Route, error) {
 
-	log.Tracef("BuildRoute called: hopsCount=%v, amt=%v", len(hops), amt)
+	log.Tracef("BuildRoute called: sourceNode=%v, hopsCount=%v, amt=%v",
+		sourceNode, len(hops), amt)
 
 	var outgoingChans map[uint64]struct{}
 	if outgoingChan != nil {
@@ -1365,12 +1524,10 @@ func (r *ChannelRouter) BuildRoute(amt fn.Option[lnwire.MilliSatoshi],
 		return nil, err
 	}
 
-	sourceNode := r.cfg.SelfNode
-
 	// We check that each node in the route has a connection to others that
 	// can forward in principle.
 	unifiers, err := getEdgeUnifiers(
-		r.cfg.SelfNode, hops, outgoingChans, r.cfg.RoutingGraph,
+		sourceNode, hops, outgoingChans, r.cfg.RoutingGraph,
 	)
 	if err != nil {
 		return nil, err
@@ -1464,9 +1621,19 @@ func (r *ChannelRouter) resumePayments() error {
 		}
 	}
 
-	log.Debugf("Cleaning network result store.")
-	if err := r.cfg.Payer.CleanStore(toKeep); err != nil {
-		return err
+	// When the payment life-cycle is managed by an external entity, we
+	// must not clean the attempt store on startup. The external controller
+	// relies on HTLC attempt information persisted by the dispatcher to
+	// resume its payment lifecycle and will need to coordinate all cleanup
+	// operations itself.
+	if !r.cfg.ExternalPaymentLifecycle {
+		log.Debugf("Cleaning network result store.")
+		if err := r.cfg.Payer.CleanStore(toKeep); err != nil {
+			return err
+		}
+	} else {
+		log.Infof("Dispatcher attempt store cleanup disabled. " +
+			"Attempt information must be cleaned remotely.")
 	}
 
 	// launchPayment is a helper closure that handles resuming the payment.
@@ -1476,7 +1643,6 @@ func (r *ChannelRouter) resumePayments() error {
 		// Get the hashes used for the outstanding HTLCs.
 		htlcs := make(map[uint64]lntypes.Hash)
 		for _, a := range payment.HTLCs {
-			a := a
 
 			// We check whether the individual attempts have their
 			// HTLC hash set, if not we'll fall back to the overall
@@ -1663,7 +1829,8 @@ func getEdgeUnifiers(source route.Vertex, hops []route.Vertex,
 		// is not the last hop.
 		isExitHop := i == len(hops)-1
 		u := newNodeEdgeUnifier(
-			source, toNode, !isExitHop, outgoingChans,
+			source, toNode, &singleOrigin{source: source},
+			!isExitHop, outgoingChans,
 		)
 
 		err := u.addGraphPolicies(graph)

@@ -1,6 +1,6 @@
 # builder pinned to the host platform: go cross-compiles via GOARCH, so arm
 # builds stay native-speed under buildx/QEMU instead of emulating the compile
-FROM --platform=$BUILDPLATFORM golang:1.27.3-bookworm as builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-bookworm as builder
 
 # Force Go to use the cgo based DNS resolver. This is required to ensure DNS
 # queries required to connect to linked containers succeed.
@@ -22,7 +22,7 @@ RUN make \
 &&  make install tags="signrpc walletrpc chainrpc invoicesrpc routerrpc watchtowerrpc kvdb_sqlite"
 
 # Build loop binary
-RUN git clone --depth 1 --branch v0.33.3-beta https://github.com/lightninglabs/loop.git /go/src/github.com/lightninglabs/loop
+RUN git clone --depth 1 --branch v0.36.2-beta https://github.com/lightninglabs/loop.git /go/src/github.com/lightninglabs/loop
 WORKDIR /go/src/github.com/lightninglabs/loop/cmd
 
 RUN go install ./...

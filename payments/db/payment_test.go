@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/davecgh/go-spew/spew"
 	"github.com/lightningnetwork/lnd/lntypes"
 	"github.com/lightningnetwork/lnd/lnwire"
@@ -133,7 +133,7 @@ func createTestPayments(t *testing.T, p DB, payments []*payment) {
 
 	attemptID := uint64(0)
 
-	for i := 0; i < len(payments); i++ {
+	for i := range payments {
 		preimg := genPreimage(t)
 
 		rhash := sha256.Sum256(preimg[:])
@@ -783,8 +783,6 @@ func TestPaymentRegistrable(t *testing.T) {
 	}
 
 	for i, tc := range testCases {
-		i, tc := i, tc
-
 		p := &MPPayment{
 			Status: tc.status,
 			State: &MPPaymentState{
@@ -901,8 +899,6 @@ func TestPaymentSetState(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		tc := tc
-
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -1034,8 +1030,6 @@ func TestNeedWaitAttempts(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		tc := tc
-
 		p := &MPPayment{
 			Info: &PaymentCreationInfo{
 				PaymentIdentifier: [32]byte{1, 2, 3},
@@ -1212,8 +1206,6 @@ func TestAllowMoreAttempts(t *testing.T) {
 	}
 
 	for i, tc := range testCases {
-		tc := tc
-
 		p := &MPPayment{
 			Info: &PaymentCreationInfo{
 				PaymentIdentifier: [32]byte{1, 2, 3},
@@ -1580,7 +1572,7 @@ func TestEmptyRoutesGenerateSphinxPacket(t *testing.T) {
 
 	sessionKey, _ := btcec.NewPrivateKey()
 	emptyRoute := &route.Route{}
-	_, _, err := generateSphinxPacket(emptyRoute, testHash[:], sessionKey)
+	_, _, err := GenerateSphinxPacket(emptyRoute, testHash[:], sessionKey)
 	require.ErrorIs(t, err, route.ErrNoRouteHopsProvided)
 }
 
@@ -2126,7 +2118,7 @@ func TestMultiShard(t *testing.T) {
 		shardAmt := info.Value / 3
 
 		var attempts []*HTLCAttemptInfo
-		for i := uint64(0); i < 3; i++ {
+		for i := range uint64(3) {
 			a := genAttemptWithHash(
 				t, i, genSessionKey(t), rhash,
 			)

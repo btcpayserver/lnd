@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/v2"
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/lightningnetwork/lnd/lnrpc"
 	"github.com/lightningnetwork/lnd/lntest"
@@ -83,6 +83,16 @@ var (
 	nativeSQLFlag = flag.Bool("nativesql", false, "Database backend to "+
 		"use native SQL when applicable (only for sqlite and postgres")
 
+	nativeSQLWalletFlag = flag.Bool("nativesqlwallet", true, "Enable "+
+		"native SQL wallet storage on sqlite and postgres")
+
+	// postgresTxIsolationFlag sets the transaction isolation level that
+	// lnd nodes use on the postgres backend. An empty value keeps lnd's
+	// default.
+	postgresTxIsolationFlag = flag.String("postgrestxisolation", "",
+		"Transaction isolation level for lnd nodes on the postgres "+
+			"backend (serializable, repeatable-read)")
+
 	// lndExecutable is the full path to the lnd binary.
 	lndExecutable = flag.String(
 		"lndexec", itestLndBinary, "full path to lnd binary",
@@ -121,6 +131,8 @@ func TestLightningNetworkDaemon(t *testing.T) {
 	harnessTest := lntest.SetupHarnessWithMinerConfig(
 		t, binary, *dbBackendFlag, *nativeSQLFlag, feeService, minerCfg,
 	)
+	harnessTest.SetNativeSQLWallet(*nativeSQLWalletFlag)
+	harnessTest.SetPostgresTxIsolation(*postgresTxIsolationFlag)
 	defer harnessTest.Stop()
 
 	// Get the current block height.
@@ -128,7 +140,6 @@ func TestLightningNetworkDaemon(t *testing.T) {
 
 	// Run the subset of the test cases selected in this tranche.
 	for idx, testCase := range testCases {
-		testCase := testCase
 		name := fmt.Sprintf("tranche%02d/%02d-of-%d/%s/%s",
 			trancheIndex, trancheOffset+uint(idx)+1,
 			len(allTestCases), harnessTest.ChainBackendName(),
@@ -199,7 +210,7 @@ func createIndices(numCases, numTranches uint) [][2]uint {
 	indices := make([][2]uint, numTranches)
 	start := uint(0)
 
-	for i := uint(0); i < numTranches; i++ {
+	for i := range numTranches {
 		end := start + base
 		if i < remainder {
 			// Add one for the remainder.

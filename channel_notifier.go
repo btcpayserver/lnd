@@ -4,10 +4,11 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/chanbackup"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/channelnotifier"
+	"github.com/lightningnetwork/lnd/chanstate"
 )
 
 // channelNotifier is an implementation of the chanbackup.ChannelNotifier
@@ -46,7 +47,7 @@ func (c *channelNotifier) SubscribeChans(ctx context.Context,
 	// sendChanOpenUpdate is a closure that sends a ChannelEvent to the
 	// chanUpdates channel to inform subscribers about new pending or
 	// confirmed channels.
-	sendChanOpenUpdate := func(newOrPendingChan *channeldb.OpenChannel) {
+	sendChanOpenUpdate := func(newOrPendingChan *chanstate.OpenChannel) {
 		_, nodeAddrs, err := c.addrs.AddrsForNode(
 			ctx, newOrPendingChan.IdentityPub,
 		)
@@ -63,6 +64,19 @@ func (c *channelNotifier) SubscribeChans(ctx context.Context,
 					Addrs:       nodeAddrs,
 				},
 			},
+		}
+
+		select {
+		case chanUpdates <- chanEvent:
+		case <-quit:
+			return
+		}
+	}
+	// sendClosedUpdate is a closure that sends a ChannelEvent to the
+	// chanUpdates channel to inform subscribers a channel was removed.
+	sendClosedUpdate := func(chanPoint wire.OutPoint) {
+		chanEvent := chanbackup.ChannelEvent{
+			ClosedChans: []wire.OutPoint{chanPoint},
 		}
 
 		select {
@@ -134,36 +148,15 @@ func (c *channelNotifier) SubscribeChans(ctx context.Context,
 
 						continue
 					}
+					sendClosedUpdate(chanPoint)
 
-					chanEvent := chanbackup.ChannelEvent{
-						ClosedChans: []wire.OutPoint{
-							chanPoint,
-						},
-					}
+				// Remove the backup for the timed-out pending
+				// channel immediately.
+				case channelnotifier.FundingTimeoutEvent:
+					sendClosedUpdate(*event.ChannelPoint)
 
-					select {
-					case chanUpdates <- chanEvent:
-					case <-quit:
-						return
-					}
-
-				// A channel was fully resolved on chain. This
-				// should only really interest us if it was a
-				// locally force closed channel where we didn't
-				// remove the channel already when the close
-				// event was fired.
 				case channelnotifier.FullyResolvedChannelEvent:
-					chanEvent := chanbackup.ChannelEvent{
-						ClosedChans: []wire.OutPoint{
-							*event.ChannelPoint,
-						},
-					}
-
-					select {
-					case chanUpdates <- chanEvent:
-					case <-quit:
-						return
-					}
+					sendClosedUpdate(*event.ChannelPoint)
 				}
 
 			// The cancel method has been called, signalling us to

@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/wire/v2"
 )
 
 // TestChainWatcherCoopCloseReorg tests that the chain watcher properly handles
@@ -132,7 +132,6 @@ func TestChainWatcherCoopCloseScaledConfirmationsWithReorg(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -172,7 +171,7 @@ func TestChainWatcherCoopCloseRapidReorgs(t *testing.T) {
 	harness.sendSpend(tx)
 
 	// Trigger multiple rapid reorgs to stress the state machine.
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		harness.waitForConfRegistration()
 		harness.mineBlocks(1)
 		harness.triggerReorg(tx, int32(i+1))

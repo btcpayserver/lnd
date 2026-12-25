@@ -21,20 +21,22 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/blockchain"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/btcutil/psbt"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/waddrmgr"
 	"github.com/btcsuite/btcwallet/wallet"
 	"github.com/btcsuite/btcwallet/wallet/txauthor"
 	proxy "github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/lightningnetwork/lnd/autopilot"
+	"github.com/lightningnetwork/lnd/bolt12"
 	"github.com/lightningnetwork/lnd/build"
 	"github.com/lightningnetwork/lnd/chainreg"
 	"github.com/lightningnetwork/lnd/chanacceptor"
@@ -42,6 +44,7 @@ import (
 	"github.com/lightningnetwork/lnd/chanfitness"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/channelnotifier"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/clock"
 	"github.com/lightningnetwork/lnd/contractcourt"
 	"github.com/lightningnetwork/lnd/discovery"
@@ -184,6 +187,10 @@ var (
 			Entity: "macaroon",
 			Action: "write",
 		},
+		{
+			Entity: "remotesigner",
+			Action: "generate",
+		},
 	}
 
 	// invoicePermissions is a slice of all the entities that allows a user
@@ -218,7 +225,7 @@ var (
 	// implemented.
 	validActions  = []string{"read", "write", "generate"}
 	validEntities = []string{
-		"onchain", "offchain", "address", "message",
+		"onchain", "offchain", "address", "message", "remotesigner",
 		"peers", "info", "invoices", "signer", "macaroon",
 		macaroons.PermissionEntityCustomURI,
 	}
@@ -601,7 +608,15 @@ type rpcServer struct {
 
 	server *server
 
+	// recoveryReader publishes the wallet dependency before signer startup
+	// waits, without racing addDeps or caching mutable recovery progress.
+	recoveryReader atomic.Pointer[func() (bool, float64, error)]
+
 	cfg *Config
+
+	// startupRescanPending holds wallet recovery progress at zero while an
+	// initial startup sync completes ahead of a scheduled birthday rewind.
+	startupRescanPending atomic.Bool
 
 	// subServers are a set of sub-RPC servers that use the same gRPC and
 	// listening sockets as the main RPC server, but which maintain their
@@ -673,6 +688,54 @@ func newRPCServer(cfg *Config, interceptorChain *rpcperms.InterceptorChain,
 		quit:             make(chan struct{}, 1),
 		interceptor:      interceptor,
 	}
+}
+
+// addPermissions adds the macaroon permissions of the main RPC server, of
+// the sub-servers and of the external subservers to the interceptor chain.
+func (r *rpcServer) addPermissions(macService *macaroons.Service,
+	subServerPerms []lnrpc.MacaroonPerms) error {
+
+	// We merge the set of sub server macaroon permissions with the main
+	// RPC server permissions so we can unite them under a single set of
+	// interceptors.
+	for m, ops := range MainRPCServerPermissions() {
+		err := r.interceptorChain.AddPermission(m, ops)
+		if err != nil {
+			return err
+		}
+	}
+
+	for _, subServerPerm := range subServerPerms {
+		for method, ops := range subServerPerm {
+			err := r.interceptorChain.AddPermission(method, ops)
+			if err != nil {
+				return err
+			}
+		}
+	}
+
+	// External subserver possibly need to register their own permissions
+	// and macaroon validator.
+	for method, ops := range r.implCfg.ExternalValidator.Permissions() {
+		err := r.interceptorChain.AddPermission(method, ops)
+		if err != nil {
+			return err
+		}
+
+		// Give the external subservers the possibility to also use
+		// their own validator to check any macaroons attached to calls
+		// to this method. This allows them to have their own root key
+		// ID database and permission entities.
+		err = macService.RegisterExternalValidator(
+			method, r.implCfg.ExternalValidator,
+		)
+		if err != nil {
+			return fmt.Errorf("could not register external "+
+				"macaroon validator: %v", err)
+		}
+	}
+
+	return nil
 }
 
 // addDeps populates all dependencies needed by the RPC server, and any
@@ -788,6 +851,16 @@ func (r *rpcServer) addDeps(ctx context.Context, s *server,
 		subServerPerms []lnrpc.MacaroonPerms
 	)
 
+	// The invoices RPC serves the BOLT 12 offer store only when the node
+	// runs with BOLT 12 offers.
+	var offerCreator fn.Option[invoicesrpc.OfferCreator]
+	if s.offerStore != nil {
+		offerCreator = fn.Some[invoicesrpc.OfferCreator](s)
+	}
+
+	// DecodeOffer needs no offer store, so the backend is always set.
+	bolt12Backend := fn.Some[invoicesrpc.Bolt12Backend](r)
+
 	// Before we create any of the sub-servers, we need to ensure that all
 	// the dependencies they need are properly populated within each sub
 	// server configuration struct.
@@ -801,7 +874,7 @@ func (r *rpcServer) addDeps(ctx context.Context, s *server,
 		genInvoiceFeatures, genAmpInvoiceFeatures,
 		s.getNodeAnnouncement, s.updateAndBroadcastSelfNode, parseAddr,
 		rpcsLog, s.aliasMgr, r.implCfg.AuxDataParser,
-		invoiceHtlcModifier,
+		invoiceHtlcModifier, offerCreator, bolt12Backend,
 	)
 	if err != nil {
 		return err
@@ -824,44 +897,9 @@ func (r *rpcServer) addDeps(ctx context.Context, s *server,
 		subServerPerms = append(subServerPerms, macPerms)
 	}
 
-	// Next, we need to merge the set of sub server macaroon permissions
-	// with the main RPC server permissions so we can unite them under a
-	// single set of interceptors.
-	for m, ops := range MainRPCServerPermissions() {
-		err := r.interceptorChain.AddPermission(m, ops)
-		if err != nil {
-			return err
-		}
-	}
-
-	for _, subServerPerm := range subServerPerms {
-		for method, ops := range subServerPerm {
-			err := r.interceptorChain.AddPermission(method, ops)
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	// External subserver possibly need to register their own permissions
-	// and macaroon validator.
-	for method, ops := range r.implCfg.ExternalValidator.Permissions() {
-		err := r.interceptorChain.AddPermission(method, ops)
-		if err != nil {
-			return err
-		}
-
-		// Give the external subservers the possibility to also use
-		// their own validator to check any macaroons attached to calls
-		// to this method. This allows them to have their own root key
-		// ID database and permission entities.
-		err = macService.RegisterExternalValidator(
-			method, r.implCfg.ExternalValidator,
-		)
-		if err != nil {
-			return fmt.Errorf("could not register external "+
-				"macaroon validator: %v", err)
-		}
+	err = r.addPermissions(macService, subServerPerms)
+	if err != nil {
+		return err
 	}
 
 	// Finally, with all the set up complete, add the last dependencies to
@@ -1050,7 +1088,7 @@ func addrPairsToOutputs(addrPairs map[string]int64,
 
 	outputs := make([]*wire.TxOut, 0, len(addrPairs))
 	for addr, amt := range addrPairs {
-		addr, err := btcutil.DecodeAddress(addr, params)
+		addr, err := address.DecodeAddress(addr, params)
 		if err != nil {
 			return nil, err
 		}
@@ -1330,13 +1368,11 @@ func (r *rpcServer) EstimateFee(ctx context.Context,
 
 // maybeUseDefaultConf makes sure that when the user doesn't set either the fee
 // rate or conf target, the default conf target is used.
-func maybeUseDefaultConf(satPerByte int64, satPerVByte uint64,
-	targetConf uint32) uint32 {
-
+func maybeUseDefaultConf(satPerVByte uint64, targetConf uint32) uint32 {
 	// If the fee rate is set, there's no need to use the default conf
 	// target. In this case, we just return the targetConf from the
 	// request.
-	if satPerByte != 0 || satPerVByte != 0 {
+	if satPerVByte != 0 {
 		return targetConf
 	}
 
@@ -1358,16 +1394,19 @@ func maybeUseDefaultConf(satPerByte int64, satPerVByte uint64,
 func (r *rpcServer) SendCoins(ctx context.Context,
 	in *lnrpc.SendCoinsRequest) (*lnrpc.SendCoinsResponse, error) {
 
+	// The deprecated sat_per_byte field is no longer honored.
+	if in.SatPerByte != 0 {
+		return nil, status.Error(codes.InvalidArgument,
+			lnrpc.ErrSatPerByteRemoved.Error())
+	}
+
 	// Keep the old behavior prior to 0.18.0 - when the user doesn't set
 	// fee rate or conf target, the default conf target of 6 is used.
-	targetConf := maybeUseDefaultConf(
-		in.SatPerByte, in.SatPerVbyte, uint32(in.TargetConf),
-	)
+	targetConf := maybeUseDefaultConf(in.SatPerVbyte, uint32(in.TargetConf))
 
 	// Calculate an appropriate fee rate for this transaction.
 	feePerKw, err := lnrpc.CalculateFeeRate(
-		uint64(in.SatPerByte), in.SatPerVbyte, // nolint:staticcheck
-		targetConf, r.server.cc.FeeEstimator,
+		in.SatPerVbyte, targetConf, r.server.cc.FeeEstimator,
 	)
 	if err != nil {
 		return nil, err
@@ -1387,7 +1426,7 @@ func (r *rpcServer) SendCoins(ctx context.Context,
 
 	// Decode the address receiving the coins, we need to check whether the
 	// address is valid for this network.
-	targetAddr, err := btcutil.DecodeAddress(
+	targetAddr, err := address.DecodeAddress(
 		in.Addr, r.cfg.ActiveNetParams.Params,
 	)
 	if err != nil {
@@ -1602,16 +1641,19 @@ func (r *rpcServer) SendCoins(ctx context.Context,
 func (r *rpcServer) SendMany(ctx context.Context,
 	in *lnrpc.SendManyRequest) (*lnrpc.SendManyResponse, error) {
 
+	// The deprecated sat_per_byte field is no longer honored.
+	if in.SatPerByte != 0 {
+		return nil, status.Error(codes.InvalidArgument,
+			lnrpc.ErrSatPerByteRemoved.Error())
+	}
+
 	// Keep the old behavior prior to 0.18.0 - when the user doesn't set
 	// fee rate or conf target, the default conf target of 6 is used.
-	targetConf := maybeUseDefaultConf(
-		in.SatPerByte, in.SatPerVbyte, uint32(in.TargetConf),
-	)
+	targetConf := maybeUseDefaultConf(in.SatPerVbyte, uint32(in.TargetConf))
 
 	// Calculate an appropriate fee rate for this transaction.
 	feePerKw, err := lnrpc.CalculateFeeRate(
-		uint64(in.SatPerByte), in.SatPerVbyte, // nolint:staticcheck
-		targetConf, r.server.cc.FeeEstimator,
+		in.SatPerVbyte, targetConf, r.server.cc.FeeEstimator,
 	)
 	if err != nil {
 		return nil, err
@@ -1681,7 +1723,7 @@ func (r *rpcServer) NewAddress(ctx context.Context,
 	// Translate the gRPC proto address type to the wallet controller's
 	// available address types.
 	var (
-		addr btcutil.Address
+		addr address.Address
 		err  error
 	)
 	switch in.Type {
@@ -2052,7 +2094,7 @@ func newPsbtAssembler(req *lnrpc.OpenChannelRequest,
 	if len(psbtShim.PendingChanId) != 32 {
 		return nil, fmt.Errorf("pending chan ID not set")
 	}
-	if req.SatPerByte != 0 || req.SatPerVbyte != 0 || req.TargetConf != 0 { // nolint:staticcheck
+	if req.SatPerVbyte != 0 || req.TargetConf != 0 {
 		return nil, fmt.Errorf("specifying fee estimation parameters " +
 			"is not supported for PSBT funding")
 	}
@@ -2108,6 +2150,12 @@ func (r *rpcServer) parseOpenChannelReq(in *lnrpc.OpenChannelRequest,
 	rpcsLog.Debugf("[openchannel] request to NodeKey(%x) "+
 		"allocation(us=%v, them=%v)", in.NodePubkey,
 		in.LocalFundingAmount, in.PushSat)
+
+	// The deprecated sat_per_byte field is no longer honored.
+	if in.SatPerByte != 0 {
+		return nil, status.Error(codes.InvalidArgument,
+			lnrpc.ErrSatPerByteRemoved.Error())
+	}
 
 	localFundingAmt := btcutil.Amount(in.LocalFundingAmount)
 	remoteInitialBalance := btcutil.Amount(in.PushSat)
@@ -2281,14 +2329,11 @@ func (r *rpcServer) parseOpenChannelReq(in *lnrpc.OpenChannelRequest,
 
 	// NOTE: We also need to do the fee rate calculation for the psbt
 	// funding flow because the `batchfund` depends on it.
-	targetConf := maybeUseDefaultConf(
-		in.SatPerByte, in.SatPerVbyte, uint32(in.TargetConf),
-	)
+	targetConf := maybeUseDefaultConf(in.SatPerVbyte, uint32(in.TargetConf))
 
 	// Calculate an appropriate fee rate for this transaction.
 	feeRate, err := lnrpc.CalculateFeeRate(
-		uint64(in.SatPerByte), in.SatPerVbyte,
-		targetConf, r.server.cc.FeeEstimator,
+		in.SatPerVbyte, targetConf, r.server.cc.FeeEstimator,
 	)
 	if err != nil {
 		return nil, err
@@ -2312,13 +2357,19 @@ func (r *rpcServer) parseOpenChannelReq(in *lnrpc.OpenChannelRequest,
 			return nil, fmt.Errorf("use anchors for zero-conf")
 		}
 
-	// The legacy commitment type is no longer opened at all. Reject it here
-	// so the caller gets a clear error before we touch the wallet or the
-	// peer, rather than one from deep inside the funding flow.
+	// Legacy and static remote key commitments are retained for existing
+	// channels, but are no longer opened. Reject them here so the caller
+	// gets a clear error before we touch the wallet or the peer.
 	case lnrpc.CommitmentType_LEGACY:
 		return nil, funding.ErrDeprecatedChanType
 
+	// Only integration builds can allow new static remote key channels, so
+	// that tests keep covering the existing ones.
 	case lnrpc.CommitmentType_STATIC_REMOTE_KEY:
+		if !r.cfg.Dev.GetAllowStaticRemoteKey() {
+			return nil, funding.ErrDeprecatedChanType
+		}
+
 		channelType = new(lnwire.ChannelType)
 		*channelType = lnwire.ChannelType(*lnwire.NewRawFeatureVector(
 			lnwire.StaticRemoteKeyRequired,
@@ -2748,11 +2799,15 @@ func (r *rpcServer) CloseChannel(in *lnrpc.CloseChannelRequest,
 		return fmt.Errorf("must specify channel point in close channel")
 	}
 
+	// The deprecated sat_per_byte field is no longer honored.
+	if in.SatPerByte != 0 {
+		return status.Error(codes.InvalidArgument,
+			lnrpc.ErrSatPerByteRemoved.Error())
+	}
+
 	// If force closing a channel, the fee set in the commitment transaction
 	// is used.
-	if in.Force && (in.SatPerByte != 0 || in.SatPerVbyte != 0 || // nolint:staticcheck
-		in.TargetConf != 0) {
-
+	if in.Force && (in.SatPerVbyte != 0 || in.TargetConf != 0) {
 		return fmt.Errorf("force closing a channel uses a pre-defined fee")
 	}
 
@@ -2903,10 +2958,14 @@ func (r *rpcServer) CloseChannel(in *lnrpc.CloseChannelRequest,
 			}
 		}
 
+		// ChanHasRbfCoopCloser waits for the peer to finish starting,
+		// which is also when its links are added to the switch, so it
+		// must stay ahead of the GetLink call below.
 		var (
 			chanInSwitch     = true
 			chanHasRbfCloser = r.server.ChanHasRbfCoopCloser(
-				channel.IdentityPub, *chanPoint,
+				updateStream.Context(), channel.IdentityPub,
+				*chanPoint,
 			)
 		)
 
@@ -2936,15 +2995,14 @@ func (r *rpcServer) CloseChannel(in *lnrpc.CloseChannelRequest,
 		// doesn't set fee rate or conf target, the default conf target
 		// of 6 is used.
 		targetConf := maybeUseDefaultConf(
-			in.SatPerByte, in.SatPerVbyte, uint32(in.TargetConf),
+			in.SatPerVbyte, uint32(in.TargetConf),
 		)
 
 		// Based on the passed fee related parameters, we'll determine
 		// an appropriate fee rate for the cooperative closure
 		// transaction.
 		feeRate, err := lnrpc.CalculateFeeRate(
-			uint64(in.SatPerByte), in.SatPerVbyte, // nolint:staticcheck
-			targetConf, r.server.cc.FeeEstimator,
+			in.SatPerVbyte, targetConf, r.server.cc.FeeEstimator,
 		)
 		if err != nil {
 			return err
@@ -2974,7 +3032,7 @@ func (r *rpcServer) CloseChannel(in *lnrpc.CloseChannelRequest,
 		// If a delivery address to close out to was specified, decode it.
 		if len(in.DeliveryAddress) > 0 {
 			// Decode the address provided.
-			addr, err := btcutil.DecodeAddress(
+			addr, err := address.DecodeAddress(
 				in.DeliveryAddress, r.cfg.ActiveNetParams.Params,
 			)
 			if err != nil {
@@ -3550,13 +3608,28 @@ func (r *rpcServer) GetDebugInfo(_ context.Context,
 	return resp, nil
 }
 
+// walletRecoveryInfo returns the current wallet recovery mode and rescan
+// progress, holding progress at zero while a startup birthday rewind is queued.
+func (r *rpcServer) walletRecoveryInfo() (bool, float64, error) {
+	if r.startupRescanPending.Load() {
+		return true, 0, nil
+	}
+
+	reader := r.recoveryReader.Load()
+	if reader == nil {
+		return false, 0, nil
+	}
+
+	return (*reader)()
+}
+
 // GetRecoveryInfo returns a boolean indicating whether the wallet is started
 // in recovery mode, whether the recovery is finished, and the progress made
 // so far.
 func (r *rpcServer) GetRecoveryInfo(ctx context.Context,
 	in *lnrpc.GetRecoveryInfoRequest) (*lnrpc.GetRecoveryInfoResponse, error) {
 
-	isRecoveryMode, progress, err := r.server.cc.Wallet.GetRecoveryInfo()
+	isRecoveryMode, progress, err := r.walletRecoveryInfo()
 	if err != nil {
 		return nil, fmt.Errorf("unable to get wallet recovery info: %w",
 			err)
@@ -3632,6 +3705,13 @@ func (r *rpcServer) ListPeers(ctx context.Context,
 			serverPeer.RemoteFeatures(),
 		)
 
+		// Snapshot the per-peer onion message byte and drop counters
+		// so operators can observe which peers are actually relaying
+		// onion messages and why drops are happening. The counters
+		// are cumulative over the current connection and reset when
+		// the peer reconnects.
+		onionStats := serverPeer.OnionStats()
+
 		rpcPeer := &lnrpc.Peer{
 			PubKey:          hex.EncodeToString(nodePub[:]),
 			Address:         serverPeer.Conn().RemoteAddr().String(),
@@ -3644,6 +3724,14 @@ func (r *rpcServer) ListPeers(ctx context.Context,
 			SyncType:        lnrpcSyncType,
 			Features:        features,
 			LastPingPayload: serverPeer.LastRemotePingPayload(),
+			OnionMessageStats: &lnrpc.OnionMessageStats{
+				BytesRecv:        onionStats.BytesRecv,
+				BytesSent:        onionStats.BytesSent,
+				DroppedPeer:      onionStats.DroppedPeer,
+				DroppedFreebie:   onionStats.DroppedFreebie,
+				DroppedGlobal:    onionStats.DroppedGlobal,
+				DroppedNoChannel: onionStats.DroppedNoChannel,
+			},
 		}
 
 		var peerErrors []interface{}
@@ -3764,6 +3852,39 @@ func (r *rpcServer) SubscribePeerEvents(req *lnrpc.PeerEventSubscription,
 	}
 }
 
+// listWalletBalanceAccounts returns the wallet accounts needed to compute
+// WalletBalance. When no account name filter is specified, only the default
+// on-chain key scopes are queried because WalletBalance ignores internal
+// BIP0043 channel-key accounts.
+func (r *rpcServer) listWalletBalanceAccounts(
+	account string) ([]*wallet.AccountInfo, error) {
+
+	// Preserve direct name-filtered lookup without constraining the key
+	// scope when the caller requests a specific account.
+	if account != "" {
+		return r.server.cc.Wallet.ListAccounts(account, nil)
+	}
+
+	// Enumerate only the default on-chain scopes so internal BIP0043
+	// channel-key scopes are never loaded during balance queries.
+	var accounts []*wallet.AccountInfo
+	for _, scope := range waddrmgr.DefaultKeyScopes {
+		scopeAccounts, err := r.server.cc.Wallet.ListAccounts(
+			"", &scope,
+		)
+		if waddrmgr.IsError(err, waddrmgr.ErrScopeNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+
+		accounts = append(accounts, scopeAccounts...)
+	}
+
+	return accounts, nil
+}
+
 // WalletBalance returns total unspent outputs(confirmed and unconfirmed), all
 // confirmed unspent outputs and all unconfirmed unspent outputs under control
 // by the wallet. This method can be modified by having the request specify
@@ -3772,9 +3893,10 @@ func (r *rpcServer) SubscribePeerEvents(req *lnrpc.PeerEventSubscription,
 func (r *rpcServer) WalletBalance(ctx context.Context,
 	in *lnrpc.WalletBalanceRequest) (*lnrpc.WalletBalanceResponse, error) {
 
-	// Retrieve all existing wallet accounts. We'll compute the confirmed
-	// and unconfirmed balance for each and tally them up.
-	accounts, err := r.server.cc.Wallet.ListAccounts(in.Account, nil)
+	// Retrieve the wallet accounts needed for balance calculation. When no
+	// account filter is specified, only default on-chain scopes are queried
+	// since internal BIP0043 channel-key accounts carry no direct balance.
+	accounts, err := r.listWalletBalanceAccounts(in.Account)
 	if err != nil {
 		return nil, err
 	}
@@ -4022,7 +4144,7 @@ type (
 // 1. The current blockchain height
 // 2. The block height at which the funding transaction was first confirmed
 // 3. The total number of confirmations required for the channel.
-func calcRemainingConfs(pendingChan *channeldb.OpenChannel,
+func calcRemainingConfs(pendingChan *chanstate.OpenChannel,
 	currentHeight uint32) uint32 {
 
 	// If the funding transaction hasn't been confirmed yet,
@@ -4326,7 +4448,7 @@ func (r *rpcServer) fetchWaitingCloseChannels(
 	// getClosingTx is a helper closure that tries to find the closing tx of
 	// a given waiting close channel. Notice that if the remote closes the
 	// channel, we may not have the closing tx.
-	getClosingTx := func(c *channeldb.OpenChannel) (*wire.MsgTx, error) {
+	getClosingTx := func(c *chanstate.OpenChannel) (*wire.MsgTx, error) {
 		var (
 			tx  *wire.MsgTx
 			err error
@@ -4967,7 +5089,7 @@ func createChannelConstraint(
 
 // isPrivate evaluates the ChannelFlags of the db channel to determine if the
 // channel is private or not.
-func isPrivate(dbChannel *channeldb.OpenChannel) bool {
+func isPrivate(dbChannel *chanstate.OpenChannel) bool {
 	if dbChannel == nil {
 		return false
 	}
@@ -4976,7 +5098,7 @@ func isPrivate(dbChannel *channeldb.OpenChannel) bool {
 
 // encodeCustomChanData encodes the custom channel data for the open channel.
 // It encodes that data as a pair of var bytes blobs.
-func encodeCustomChanData(lnChan *channeldb.OpenChannel) ([]byte, error) {
+func encodeCustomChanData(lnChan *chanstate.OpenChannel) ([]byte, error) {
 	customOpenChanData := lnChan.CustomBlob.UnwrapOr(nil)
 	customLocalCommitData := lnChan.LocalCommitment.CustomBlob.UnwrapOr(nil)
 
@@ -5007,7 +5129,7 @@ func encodeCustomChanData(lnChan *channeldb.OpenChannel) ([]byte, error) {
 //
 //nolint:funlen
 func createRPCOpenChannel(ctx context.Context, r *rpcServer,
-	dbChannel *channeldb.OpenChannel,
+	dbChannel *chanstate.OpenChannel,
 	isActive, peerAliasLookup bool) (*lnrpc.Channel, error) {
 
 	nodePub := dbChannel.IdentityPub
@@ -5693,6 +5815,7 @@ func (r *rpcServer) SubscribeChannelEvents(req *lnrpc.ChannelEventSubscription,
 			if errors.Is(updateStream.Context().Err(), context.Canceled) {
 				return nil
 			}
+
 			return updateStream.Context().Err()
 
 		case <-r.quit:
@@ -5865,11 +5988,7 @@ func (r *rpcServer) AddInvoice(ctx context.Context,
 				PolicyDecreaseMultiplier,
 			DefaultDummyHopPolicy: &blindedpath.BlindedHopPolicy{
 				CLTVExpiryDelta: uint16(defaultDelta),
-				FeeRate: uint32(
-					r.server.cfg.Bitcoin.FeeRate,
-				),
-				BaseFee:     r.server.cfg.Bitcoin.BaseFee,
-				MinHTLCMsat: r.server.cfg.Bitcoin.MinHTLCIn,
+				MinHTLCMsat:     r.server.cfg.Bitcoin.MinHTLCIn,
 
 				// MaxHTLCMsat will be calculated on the fly by
 				// using the introduction node's channel's
@@ -5914,6 +6033,17 @@ func (r *rpcServer) AddInvoice(ctx context.Context,
 		RHash:          hash[:],
 		PaymentAddr:    dbInvoice.Terms.PaymentAddr[:],
 	}, nil
+}
+
+// parseAuxData runs the configured aux data parser, if any, on the given
+// message.
+func (r *rpcServer) parseAuxData(msg proto.Message) error {
+	return fn.MapOptionZ(
+		r.server.implCfg.AuxDataParser,
+		func(parser AuxDataParser) error {
+			return parser.InlineParseCustomData(msg)
+		},
+	)
 }
 
 // LookupInvoice attempts to look up an invoice according to its payment hash.
@@ -5961,25 +6091,26 @@ func (r *rpcServer) LookupInvoice(ctx context.Context,
 	rpcsLog.Tracef("[lookupinvoice] located invoice %v",
 		lnutils.SpewLogClosure(invoice))
 
-	rpcInvoice, err := invoicesrpc.CreateRPCInvoice(
+	rpcInvoice, err := invoicesrpc.CreateRPCInvoiceWithStatus(
 		&invoice, r.cfg.ActiveNetParams.Params,
+		r.cfg.Invoices.UseStatusPendingSettle,
 	)
 	if err != nil {
 		return nil, err
 	}
 
+	// A stored payment request that no longer decodes leaves the
+	// payment hash empty. The invoice was found by this hash, so fill
+	// it in.
+	if len(rpcInvoice.RHash) == 0 {
+		rpcInvoice.RHash = payHash[:]
+	}
+
 	// Give the aux data parser a chance to format the custom data in the
 	// invoice HTLCs.
-	err = fn.MapOptionZ(
-		r.server.implCfg.AuxDataParser,
-		func(parser AuxDataParser) error {
-			return parser.InlineParseCustomData(rpcInvoice)
-		},
+	rpcInvoice = invoicesrpc.ParseAuxDataOrKeepRaw(
+		r.parseAuxData, rpcInvoice,
 	)
-	if err != nil {
-		return nil, fmt.Errorf("error parsing custom data: %w",
-			err)
-	}
 
 	return rpcInvoice, nil
 }
@@ -6029,9 +6160,9 @@ func (r *rpcServer) ListInvoices(ctx context.Context,
 		LastIndexOffset:  invoiceSlice.LastIndexOffset,
 	}
 	for i, invoice := range invoiceSlice.Invoices {
-		invoice := invoice
-		resp.Invoices[i], err = invoicesrpc.CreateRPCInvoice(
+		resp.Invoices[i], err = invoicesrpc.CreateRPCInvoiceWithStatus(
 			&invoice, r.cfg.ActiveNetParams.Params,
+			r.cfg.Invoices.UseStatusPendingSettle,
 		)
 		if err != nil {
 			return nil, err
@@ -6039,18 +6170,9 @@ func (r *rpcServer) ListInvoices(ctx context.Context,
 
 		// Give the aux data parser a chance to format the custom data
 		// in the invoice HTLCs.
-		err = fn.MapOptionZ(
-			r.server.implCfg.AuxDataParser,
-			func(parser AuxDataParser) error {
-				return parser.InlineParseCustomData(
-					resp.Invoices[i],
-				)
-			},
+		resp.Invoices[i] = invoicesrpc.ParseAuxDataOrKeepRaw(
+			r.parseAuxData, resp.Invoices[i],
 		)
-		if err != nil {
-			return nil, fmt.Errorf("error parsing custom data: %w",
-				err)
-		}
 	}
 
 	return resp, nil
@@ -6072,54 +6194,42 @@ func (r *rpcServer) SubscribeInvoices(req *lnrpc.InvoiceSubscription,
 	for {
 		select {
 		case newInvoice := <-invoiceClient.NewInvoices:
-			rpcInvoice, err := invoicesrpc.CreateRPCInvoice(
-				newInvoice, r.cfg.ActiveNetParams.Params,
-			)
+			rpcInvoice, err :=
+				invoicesrpc.CreateRPCInvoiceWithStatus(
+					newInvoice,
+					r.cfg.ActiveNetParams.Params,
+					r.cfg.Invoices.UseStatusPendingSettle,
+				)
 			if err != nil {
 				return err
 			}
 
 			// Give the aux data parser a chance to format the
 			// custom data in the invoice HTLCs.
-			err = fn.MapOptionZ(
-				r.server.implCfg.AuxDataParser,
-				func(parser AuxDataParser) error {
-					return parser.InlineParseCustomData(
-						rpcInvoice,
-					)
-				},
+			rpcInvoice = invoicesrpc.ParseAuxDataOrKeepRaw(
+				r.parseAuxData, rpcInvoice,
 			)
-			if err != nil {
-				return fmt.Errorf("error parsing custom data: "+
-					"%w", err)
-			}
 
 			if err := updateStream.Send(rpcInvoice); err != nil {
 				return err
 			}
 
 		case settledInvoice := <-invoiceClient.SettledInvoices:
-			rpcInvoice, err := invoicesrpc.CreateRPCInvoice(
-				settledInvoice, r.cfg.ActiveNetParams.Params,
-			)
+			rpcInvoice, err :=
+				invoicesrpc.CreateRPCInvoiceWithStatus(
+					settledInvoice,
+					r.cfg.ActiveNetParams.Params,
+					r.cfg.Invoices.UseStatusPendingSettle,
+				)
 			if err != nil {
 				return err
 			}
 
 			// Give the aux data parser a chance to format the
 			// custom data in the invoice HTLCs.
-			err = fn.MapOptionZ(
-				r.server.implCfg.AuxDataParser,
-				func(parser AuxDataParser) error {
-					return parser.InlineParseCustomData(
-						rpcInvoice,
-					)
-				},
+			rpcInvoice = invoicesrpc.ParseAuxDataOrKeepRaw(
+				r.parseAuxData, rpcInvoice,
 			)
-			if err != nil {
-				return fmt.Errorf("error parsing custom data: "+
-					"%w", err)
-			}
 
 			if err := updateStream.Send(rpcInvoice); err != nil {
 				return err
@@ -6207,7 +6317,9 @@ func (r *rpcServer) GetTransactions(ctx context.Context,
 		return nil, err
 	}
 
-	return lnrpc.RPCTransactionDetails(txns, firstIdx, lastIdx), nil
+	return lnrpc.RPCTransactionDetails(
+		txns, firstIdx, lastIdx, req.Reverse,
+	), nil
 }
 
 // DescribeGraph returns a description of the latest graph state from the PoV
@@ -6236,11 +6348,10 @@ func (r *rpcServer) DescribeGraph(ctx context.Context,
 		}
 	}
 
-	// Obtain the pointer to the V1 channel graph. This will provide a
-	// consistent view of the graph due to bolt db's transactional model.
-	//
-	// TODO(elle): switch to a cross-version graph view when available.
-	graph := r.server.v1Graph
+	// Obtain the pointer to the cross-version channel graph. This will
+	// provide a consistent view of the graph due to bolt db's
+	// transactional model.
+	graph := r.server.graphDB
 
 	// First iterate through all the known nodes (connected or unconnected
 	// within the graph), collating their current state into the RPC
@@ -6324,19 +6435,18 @@ func marshalDBEdge(edgeInfo *models.ChannelEdgeInfo,
 	includeAuthProof bool) *lnrpc.ChannelEdge {
 
 	// Make sure the policies match the node they belong to. c1 should point
-	// to the policy for NodeKey1, and c2 for NodeKey2.
-	if c1 != nil && c1.ChannelFlags&lnwire.ChanUpdateDirection == 1 ||
-		c2 != nil && c2.ChannelFlags&lnwire.ChanUpdateDirection == 0 {
-
+	// to the policy for NodeKey1, and c2 for NodeKey2. IsNode1 reads the
+	// direction from the field that each gossip version carries it in.
+	if c1 != nil && !c1.IsNode1() || c2 != nil && c2.IsNode1() {
 		c2, c1 = c1, c2
 	}
 
 	var lastUpdate int64
 	if c1 != nil {
-		lastUpdate = c1.LastUpdate.Unix()
+		lastUpdate = policyLastUpdate(c1)
 	}
-	if c2 != nil && c2.LastUpdate.Unix() > lastUpdate {
-		lastUpdate = c2.LastUpdate.Unix()
+	if c2 != nil && policyLastUpdate(c2) > lastUpdate {
+		lastUpdate = policyLastUpdate(c2)
 	}
 
 	customRecords := marshalExtraOpaqueData(edgeInfo.ExtraOpaqueData)
@@ -6389,7 +6499,7 @@ func marshalPolicyExtraOpaqueData(data []byte) map[uint64][]byte {
 func marshalDBRoutingPolicy(
 	policy *models.ChannelEdgePolicy) *lnrpc.RoutingPolicy {
 
-	disabled := policy.ChannelFlags&lnwire.ChanUpdateDisabled != 0
+	disabled := policy.IsDisabled()
 
 	customRecords := marshalPolicyExtraOpaqueData(policy.ExtraOpaqueData)
 	inboundFee := policy.InboundFee.UnwrapOr(lnwire.Fee{})
@@ -6401,12 +6511,24 @@ func marshalDBRoutingPolicy(
 		FeeBaseMsat:      int64(policy.FeeBaseMSat),
 		FeeRateMilliMsat: int64(policy.FeeProportionalMillionths),
 		Disabled:         disabled,
-		LastUpdate:       uint32(policy.LastUpdate.Unix()),
+		LastUpdate:       uint32(policyLastUpdate(policy)),
 		CustomRecords:    customRecords,
 
 		InboundFeeBaseMsat:      inboundFee.BaseFee,
 		InboundFeeRateMilliMsat: inboundFee.FeeRate,
 	}
+}
+
+// policyLastUpdate returns the unix time of a policy's last update. A v2 policy
+// is ordered by the block height it was announced at rather than by a
+// timestamp, so it has no unix time, and zero is returned for it. The RPC has
+// no field for the block height yet.
+func policyLastUpdate(policy *models.ChannelEdgePolicy) int64 {
+	if policy.Version != lnwire.GossipVersion1 {
+		return 0
+	}
+
+	return policy.LastUpdate.Unix()
 }
 
 // GetNodeMetrics returns all available node metrics calculated from the
@@ -6675,8 +6797,8 @@ func (r *rpcServer) GetNetworkInfo(ctx context.Context,
 	// network, tallying up the total number of nodes, and also gathering
 	// each node so we can measure the graph diameter and degree stats
 	// below.
-	err := graph.ForEachNodeCached(ctx, false, func(ctx context.Context,
-		node route.Vertex, _ []net.Addr,
+	err := graph.ForEachNodeCached(ctx, func(ctx context.Context,
+		node route.Vertex,
 		edges map[uint64]*graphdb.DirectedChannel) error {
 
 		// Increment the total number of nodes with each iteration.
@@ -6693,11 +6815,10 @@ func (r *rpcServer) GetNetworkInfo(ctx context.Context,
 			// channel encountered.
 			outDegree++
 
-			// If we've already seen this channel, then we'll
-			// return early to ensure that we don't double-count
-			// stats.
+			// If we've already seen this channel, skip it to
+			// ensure that we don't double-count stats.
 			if _, ok := seenChans[edge.ChannelID]; ok {
-				return nil
+				continue
 			}
 
 			// Compare the capacity of this channel against the
@@ -6794,24 +6915,36 @@ func (r *rpcServer) GetNetworkInfo(ctx context.Context,
 	return netInfo, nil
 }
 
-// StopDaemon will send a shutdown request to the interrupt handler, triggering
-// a graceful shutdown of the daemon.
+// setRecoveryReader publishes the active wallet's recovery query before the
+// remote signer wait. StopDaemon uses the same reader throughout startup.
+func (r *rpcServer) setRecoveryReader(reader func() (bool, float64, error)) {
+	r.recoveryReader.Store(&reader)
+}
+
+// StopDaemon requests graceful shutdown unless live wallet recovery is still
+// in progress. Early startup remains interruptible before the wallet reader
+// exists; recovery refusals return FailedPrecondition and query errors retain
+// their cause.
 func (r *rpcServer) StopDaemon(_ context.Context,
 	_ *lnrpc.StopRequest) (*lnrpc.StopResponse, error) {
 
-	// Before we even consider a shutdown, are we currently in recovery
-	// mode? We don't want to allow shutting down during recovery because
-	// that would mean the user would have to manually continue the rescan
-	// process next time by using `lncli unlock --recovery_window X`
-	// otherwise some funds wouldn't be picked up.
-	isRecoveryMode, progress, err := r.server.cc.Wallet.GetRecoveryInfo()
+	// Query only the safely published recovery reader (holding progress at
+	// zero while a startup birthday rewind is queued), not r.server while
+	// addDeps can still be populating it.
+	recovering, progress, err := r.walletRecoveryInfo()
 	if err != nil {
 		return nil, fmt.Errorf("unable to get wallet recovery info: %w",
 			err)
 	}
-	if isRecoveryMode && progress < 1 {
-		return nil, fmt.Errorf("wallet recovery in progress, cannot " +
-			"shut down, please wait until rescan finishes")
+
+	// Let callers identify recovery refusals without parsing an
+	// operator-facing message.
+	if recovering && progress < 1 {
+		return nil, status.Error(
+			codes.FailedPrecondition,
+			"wallet recovery in progress, cannot shut down, "+
+				"please wait until rescan finishes",
+		)
 	}
 
 	r.interceptor.RequestShutdown()
@@ -7040,7 +7173,6 @@ func (r *rpcServer) ListPayments(ctx context.Context,
 	}
 
 	for _, payment := range paymentsQuerySlice.Payments {
-		payment := payment
 
 		rpcPayment, err := r.routerBackend.MarshallPayment(payment)
 		if err != nil {
@@ -7055,7 +7187,8 @@ func (r *rpcServer) ListPayments(ctx context.Context,
 	return paymentsResp, nil
 }
 
-// DeleteCanceledInvoice remove a canceled invoice from the database.
+// DeleteCanceledInvoice removes a canceled invoice unless it carries ordinary
+// preimage-release history, which must survive even if collection failed.
 func (r *rpcServer) DeleteCanceledInvoice(ctx context.Context,
 	req *lnrpc.DelCanceledInvoiceReq) (*lnrpc.DelCanceledInvoiceResp,
 	error) {
@@ -7076,6 +7209,27 @@ func (r *rpcServer) DeleteCanceledInvoice(ctx context.Context,
 
 	if invoice.State != invoices.ContractCanceled {
 		return nil, invoices.ErrInvoiceNotCanceled
+	}
+
+	err = invoices.CheckCanceledDelete(&invoice)
+	if err != nil {
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	}
+
+	// Cancellation after release is a collection failure, not evidence the
+	// secret stayed private. Keep the record even when nothing was paid.
+	if !invoice.IsAMP() {
+		for _, htlc := range invoice.Htlcs {
+			if htlc.State == invoices.HtlcStateSettled ||
+				htlc.State == invoices.HtlcStateFailed {
+
+				return nil, status.Error(
+					codes.FailedPrecondition,
+					"cannot delete invoice after "+
+						"preimage release",
+				)
+			}
+		}
 	}
 
 	err = r.server.invoicesDB.DeleteInvoice(ctx,
@@ -7109,7 +7263,9 @@ func (r *rpcServer) DeletePayment(ctx context.Context,
 	rpcsLog.Infof("[DeletePayment] payment_identifier=%v, "+
 		"failed_htlcs_only=%v", hash, req.FailedHtlcsOnly)
 
-	err = r.server.paymentsDB.DeletePayment(ctx, hash, req.FailedHtlcsOnly)
+	err = r.server.controlTower.DeletePayment(
+		ctx, hash, req.FailedHtlcsOnly,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -7149,7 +7305,7 @@ func (r *rpcServer) DeleteAllPayments(ctx context.Context,
 		"failed_htlcs_only=%v", req.FailedPaymentsOnly,
 		req.FailedHtlcsOnly)
 
-	numDeletedPayments, err := r.server.paymentsDB.DeletePayments(
+	numDeletedPayments, err := r.server.controlTower.DeletePayments(
 		ctx, req.FailedPaymentsOnly, req.FailedHtlcsOnly,
 	)
 	if err != nil {
@@ -7448,6 +7604,148 @@ func (r *rpcServer) FeeReport(ctx context.Context,
 // 0.000001, or 0.0001%.
 const minFeeRate = 1e-6
 
+// channelPolicyFromRequest validates a PolicyUpdateRequest and converts it
+// into the channel policy that is applied to the target channels.
+func channelPolicyFromRequest(req *lnrpc.PolicyUpdateRequest,
+	maxOutgoingCltvExpiry uint32,
+	acceptPositiveInboundFees bool) (routing.ChannelPolicy, error) {
+
+	// In a partial update, a field the caller didn't mark is left
+	// unchanged. Reject non-zero values for such fields, as they would
+	// otherwise be silently ignored.
+	partial := req.PartialUpdate
+	keepBaseFee := partial != nil && !partial.BaseFeeMsat
+	keepFeeRate := partial != nil && !partial.FeeRate
+	keepTimeLockDelta := partial != nil && !partial.TimeLockDelta
+
+	if keepBaseFee && req.BaseFeeMsat != 0 {
+		return routing.ChannelPolicy{}, status.Errorf(
+			codes.InvalidArgument, "base_fee_msat set but not "+
+				"marked in partial_update",
+		)
+	}
+	if keepFeeRate && (req.FeeRate != 0 || req.FeeRatePpm != 0) {
+		return routing.ChannelPolicy{}, status.Errorf(
+			codes.InvalidArgument, "fee_rate or fee_rate_ppm set "+
+				"but not marked in partial_update",
+		)
+	}
+	if keepTimeLockDelta && req.TimeLockDelta != 0 {
+		return routing.ChannelPolicy{}, status.Errorf(
+			codes.InvalidArgument, "time_lock_delta set but not "+
+				"marked in partial_update",
+		)
+	}
+
+	var feeRateFixed uint32
+
+	switch {
+	// The request should use either the fee rate in percent, or the new
+	// ppm rate, but not both.
+	case req.FeeRate != 0 && req.FeeRatePpm != 0:
+		errMsg := "cannot set both FeeRate and FeeRatePpm at the " +
+			"same time"
+
+		return routing.ChannelPolicy{}, status.Errorf(
+			codes.InvalidArgument, "%v", errMsg,
+		)
+
+	// If the request is using fee_rate.
+	case req.FeeRate != 0:
+		// As a sanity check, if the fee isn't zero, we'll ensure that
+		// the passed fee rate is below 1e-6, or the lowest allowed
+		// non-zero fee rate expressible within the protocol.
+		if req.FeeRate != 0 && req.FeeRate < minFeeRate {
+			return routing.ChannelPolicy{}, fmt.Errorf("fee rate "+
+				"of %v is too small, min fee rate is %v",
+				req.FeeRate, minFeeRate)
+		}
+
+		// We'll also need to convert the floating point fee rate we
+		// accept over RPC to the fixed point rate that we use within
+		// the protocol. We do this by multiplying the passed fee rate
+		// by the fee base. This gives us the fixed point, scaled by 1
+		// million that's used within the protocol.
+		//
+		// Because of the inaccurate precision of the IEEE 754
+		// standard, we need to round the product of feerate and
+		// feebase.
+		feeRateFixed = uint32(math.Round(req.FeeRate * feeBase))
+
+	// Otherwise, we use the fee_rate_ppm parameter.
+	case req.FeeRatePpm != 0:
+		feeRateFixed = req.FeeRatePpm
+	}
+
+	// We'll also ensure that the user isn't setting a CLTV delta that
+	// won't give outgoing HTLCs enough time to fully resolve if needed.
+	if !keepTimeLockDelta {
+		err := validateChannelPolicyTimeLockDelta(
+			req.TimeLockDelta, maxOutgoingCltvExpiry,
+		)
+		if err != nil {
+			return routing.ChannelPolicy{}, err
+		}
+	}
+
+	// By default, positive inbound fees are rejected.
+	if !acceptPositiveInboundFees && req.InboundFee != nil {
+		if req.InboundFee.BaseFeeMsat > 0 {
+			return routing.ChannelPolicy{}, fmt.Errorf("positive "+
+				"values for inbound base fee msat are not "+
+				"supported: %v", req.InboundFee.BaseFeeMsat)
+		}
+		if req.InboundFee.FeeRatePpm > 0 {
+			return routing.ChannelPolicy{}, fmt.Errorf("positive "+
+				"values for inbound fee rate ppm are not "+
+				"supported: %v", req.InboundFee.FeeRatePpm)
+		}
+	}
+
+	// If no inbound fees have been specified, we indicate with an empty
+	// option that the previous inbound fee should be retained during the
+	// edge update.
+	inboundFee := fn.None[models.InboundFee]()
+	if req.InboundFee != nil {
+		inboundFee = fn.Some(models.InboundFee{
+			Base: req.InboundFee.BaseFeeMsat,
+			Rate: req.InboundFee.FeeRatePpm,
+		})
+	}
+
+	// An empty option keeps the current value of the field.
+	feeSchema := routing.FeeSchema{
+		InboundFee: inboundFee,
+	}
+	if !keepBaseFee {
+		feeSchema.BaseFee = fn.Some(
+			lnwire.MilliSatoshi(req.BaseFeeMsat),
+		)
+	}
+	if !keepFeeRate {
+		feeSchema.FeeRate = fn.Some(feeRateFixed)
+	}
+
+	timeLockDelta := fn.None[uint32]()
+	if !keepTimeLockDelta {
+		timeLockDelta = fn.Some(req.TimeLockDelta)
+	}
+
+	maxHtlc := lnwire.MilliSatoshi(req.MaxHtlcMsat)
+	var minHtlc *lnwire.MilliSatoshi
+	if req.MinHtlcMsatSpecified {
+		min := lnwire.MilliSatoshi(req.MinHtlcMsat)
+		minHtlc = &min
+	}
+
+	return routing.ChannelPolicy{
+		FeeSchema:     feeSchema,
+		TimeLockDelta: timeLockDelta,
+		MaxHTLC:       maxHtlc,
+		MinHTLC:       minHtlc,
+	}, nil
+}
+
 // UpdateChannelPolicy allows the caller to update the channel forwarding policy
 // for all channels globally, or a particular channel.
 func (r *rpcServer) UpdateChannelPolicy(ctx context.Context,
@@ -7474,96 +7772,12 @@ func (r *rpcServer) UpdateChannelPolicy(ctx context.Context,
 		return nil, fmt.Errorf("unknown scope: %v", scope)
 	}
 
-	var feeRateFixed uint32
-
-	switch {
-	// The request should use either the fee rate in percent, or the new
-	// ppm rate, but not both.
-	case req.FeeRate != 0 && req.FeeRatePpm != 0:
-		errMsg := "cannot set both FeeRate and FeeRatePpm at the " +
-			"same time"
-
-		return nil, status.Errorf(codes.InvalidArgument, "%v", errMsg)
-
-	// If the request is using fee_rate.
-	case req.FeeRate != 0:
-		// As a sanity check, if the fee isn't zero, we'll ensure that
-		// the passed fee rate is below 1e-6, or the lowest allowed
-		// non-zero fee rate expressible within the protocol.
-		if req.FeeRate != 0 && req.FeeRate < minFeeRate {
-			return nil, fmt.Errorf("fee rate of %v is too "+
-				"small, min fee rate is %v", req.FeeRate,
-				minFeeRate)
-		}
-
-		// We'll also need to convert the floating point fee rate we
-		// accept over RPC to the fixed point rate that we use within
-		// the protocol. We do this by multiplying the passed fee rate
-		// by the fee base. This gives us the fixed point, scaled by 1
-		// million that's used within the protocol.
-		//
-		// Because of the inaccurate precision of the IEEE 754
-		// standard, we need to round the product of feerate and
-		// feebase.
-		feeRateFixed = uint32(math.Round(req.FeeRate * feeBase))
-
-	// Otherwise, we use the fee_rate_ppm parameter.
-	case req.FeeRatePpm != 0:
-		feeRateFixed = req.FeeRatePpm
-	}
-
-	// We'll also ensure that the user isn't setting a CLTV delta that
-	// won't give outgoing HTLCs enough time to fully resolve if needed.
-	if err := validateChannelPolicyTimeLockDelta(
-		req.TimeLockDelta, r.cfg.MaxOutgoingCltvExpiry,
-	); err != nil {
+	chanPolicy, err := channelPolicyFromRequest(
+		req, r.cfg.MaxOutgoingCltvExpiry,
+		r.cfg.AcceptPositiveInboundFees,
+	)
+	if err != nil {
 		return nil, err
-	}
-
-	// By default, positive inbound fees are rejected.
-	if !r.cfg.AcceptPositiveInboundFees && req.InboundFee != nil {
-		if req.InboundFee.BaseFeeMsat > 0 {
-			return nil, fmt.Errorf("positive values for inbound "+
-				"base fee msat are not supported: %v",
-				req.InboundFee.BaseFeeMsat)
-		}
-		if req.InboundFee.FeeRatePpm > 0 {
-			return nil, fmt.Errorf("positive values for inbound "+
-				"fee rate ppm are not supported: %v",
-				req.InboundFee.FeeRatePpm)
-		}
-	}
-
-	// If no inbound fees have been specified, we indicate with an empty
-	// option that the previous inbound fee should be retained during the
-	// edge update.
-	inboundFee := fn.None[models.InboundFee]()
-	if req.InboundFee != nil {
-		inboundFee = fn.Some(models.InboundFee{
-			Base: req.InboundFee.BaseFeeMsat,
-			Rate: req.InboundFee.FeeRatePpm,
-		})
-	}
-
-	baseFeeMsat := lnwire.MilliSatoshi(req.BaseFeeMsat)
-	feeSchema := routing.FeeSchema{
-		BaseFee:    baseFeeMsat,
-		FeeRate:    feeRateFixed,
-		InboundFee: inboundFee,
-	}
-
-	maxHtlc := lnwire.MilliSatoshi(req.MaxHtlcMsat)
-	var minHtlc *lnwire.MilliSatoshi
-	if req.MinHtlcMsatSpecified {
-		min := lnwire.MilliSatoshi(req.MinHtlcMsat)
-		minHtlc = &min
-	}
-
-	chanPolicy := routing.ChannelPolicy{
-		FeeSchema:     feeSchema,
-		TimeLockDelta: req.TimeLockDelta,
-		MaxHTLC:       maxHtlc,
-		MinHTLC:       minHtlc,
 	}
 
 	rpcsLog.Debugf("[updatechanpolicy] updating channel policy, "+
@@ -8808,21 +9022,8 @@ func (r *rpcServer) SubscribeOnionMessages(
 					"failed type assertion: %T", update)
 			}
 
-			bp := &lnrpc.BlindedPath{}
-
-			//nolint:ll
-			if oMsg.ReplyPath != nil {
-				bp.IntroductionNode = oMsg.ReplyPath.IntroductionPoint.SerializeCompressed()
-				bp.BlindingPoint = oMsg.ReplyPath.BlindingPoint.SerializeCompressed()
-
-				for _, hop := range oMsg.ReplyPath.BlindedHops {
-					rpcHop := &lnrpc.BlindedHop{
-						BlindedNode:   hop.BlindedNodePub.SerializeCompressed(),
-						EncryptedData: hop.CipherText,
-					}
-					bp.BlindedHops = append(bp.BlindedHops, rpcHop)
-				}
-			}
+			// Perform a verbatim pass-through of any reply path.
+			bp := marshallBlindedPath(oMsg.ReplyPath)
 
 			//nolint:ll
 			err := server.Send(&lnrpc.OnionMessageUpdate{
@@ -8838,6 +9039,148 @@ func (r *rpcServer) SubscribeOnionMessages(
 			}
 		}
 	}
+}
+
+// marshallBlindedPath converts a wire-form blinded path into its RPC
+// counterpart. If the input is nil, nil is returned.
+func marshallBlindedPath(p *lnwire.BlindedPath) *lnrpc.BlindedPath {
+	if p == nil {
+		return nil
+	}
+
+	bp := &lnrpc.BlindedPath{
+		// The introduction node may be a short-channel-id direction
+		// rather than a node public key. We pass it through verbatim
+		// instead of resolving it, which would need a graph db query.
+		IntroductionNode: p.IntroductionNode.Bytes(),
+		BlindingPoint:    p.BlindingPoint.SerializeCompressed(),
+	}
+
+	for _, hop := range p.Hops {
+		blindedNode := hop.BlindedNodeID.SerializeCompressed()
+		bp.BlindedHops = append(
+			bp.BlindedHops, &lnrpc.BlindedHop{
+				BlindedNode:   blindedNode,
+				EncryptedData: hop.EncryptedData,
+			},
+		)
+	}
+
+	return bp
+}
+
+// maxDecodeOfferLen bounds the RPC input. A one mebibyte TLV payload
+// expands to at most two mebibytes in bech32.
+const maxDecodeOfferLen = 2 << 20
+
+// DecodeOffer decodes a bech32-encoded BOLT 12 offer string and returns the
+// decoded fields. This is a stateless utility analogous to DecodePayReq for
+// BOLT 11. It returns an error when the string does not decode, when the
+// offer has expired, or when the offer does not list the node's chain.
+//
+// NOTE: This is part of the invoicesrpc.Bolt12Backend interface.
+func (r *rpcServer) DecodeOffer(_ context.Context,
+	req *invoicesrpc.DecodeOfferRequest) (*invoicesrpc.DecodeOfferResponse,
+	error) {
+
+	if len(req.Offer) > maxDecodeOfferLen {
+		return nil, status.Error(codes.InvalidArgument, "offer string "+
+			"is too large")
+	}
+
+	offer, err := bolt12.DecodeOfferString(
+		req.Offer, time.Now(),
+		*r.server.cfg.ActiveNetParams.GenesisHash,
+	)
+	if err != nil {
+		return nil, status.Error(
+			codes.InvalidArgument, "decode offer: "+err.Error(),
+		)
+	}
+
+	return invoicesrpc.MarshalOfferResponse(offer, marshalOfferPaths(offer))
+}
+
+// marshalOfferPaths converts the offer paths of a decoded BOLT 12 offer into
+// their RPC form. The introduction node passes through as bytes, so a public
+// key and a short-channel-id direction both survive.
+func marshalOfferPaths(offer *bolt12.Offer) []*lnrpc.BlindedPath {
+	var paths []*lnrpc.BlindedPath
+
+	offer.OfferPaths.WhenSome(
+		func(r tlv.RecordT[tlv.TlvType16, lnwire.BlindedPaths]) {
+			for i := range r.Val.Paths {
+				paths = append(
+					paths,
+					marshallBlindedPath(&r.Val.Paths[i]),
+				)
+			}
+		},
+	)
+
+	return paths
+}
+
+// ListOffers returns at most limit offers of this node whose index is greater
+// than afterIndex, in creation order.
+//
+// NOTE: This is part of the invoicesrpc.Bolt12Backend interface.
+func (r *rpcServer) ListOffers(ctx context.Context, afterIndex uint64,
+	limit uint32) ([]*invoicesrpc.Offer, error) {
+
+	if r.server.offerStore == nil {
+		return nil, invoicesrpc.ErrBolt12Disabled
+	}
+
+	// The store indexes offers with a signed ID, so an index past its
+	// range lists no offers.
+	afterID := int64(min(afterIndex, math.MaxInt64))
+
+	stored, err := r.server.offerStore.ListOffers(ctx, afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+
+	list := make([]*invoicesrpc.Offer, 0, len(stored))
+	for _, o := range stored {
+		list = append(list, &invoicesrpc.Offer{
+			Index:        uint64(o.ID),
+			Offer:        o.Encoded,
+			OfferHash:    o.Hash[:],
+			Disabled:     o.IsDisabled,
+			CreationDate: o.CreatedAt.Unix(),
+		})
+	}
+
+	return list, nil
+}
+
+// DisableOffer disables the offer with the given offer hash. It returns
+// invoicesrpc.ErrBolt12Disabled when the node has no offer store.
+//
+// NOTE: This is part of the invoicesrpc.Bolt12Backend interface.
+func (r *rpcServer) DisableOffer(ctx context.Context,
+	offerHash [32]byte) error {
+
+	if r.server.offerStore == nil {
+		return invoicesrpc.ErrBolt12Disabled
+	}
+
+	return r.server.offerStore.DisableOffer(ctx, offerHash)
+}
+
+// EnableOffer enables the offer with the given offer hash. It returns
+// invoicesrpc.ErrBolt12Disabled when the node has no offer store.
+//
+// NOTE: This is part of the invoicesrpc.Bolt12Backend interface.
+func (r *rpcServer) EnableOffer(ctx context.Context,
+	offerHash [32]byte) error {
+
+	if r.server.offerStore == nil {
+		return invoicesrpc.ErrBolt12Disabled
+	}
+
+	return r.server.offerStore.EnableOffer(ctx, offerHash)
 }
 
 // ListAliases returns the set of all aliases we have ever allocated along with

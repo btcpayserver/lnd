@@ -2,9 +2,11 @@ package lntest
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"testing"
 
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/lightningnetwork/lnd/lntest/miner"
 	"github.com/lightningnetwork/lnd/lntest/node"
@@ -65,10 +67,38 @@ func SetupHarnessWithMinerConfig(t *testing.T, binaryPath,
 	}, DefaultTimeout)
 	require.NoError(t, err, "connect miner")
 
+	// A backend can connect while still downloading the prepared chain.
+	// Finish that download before starting lnd nodes so initial history
+	// cannot overflow live block-event buffers.
+	tip, _ := miner.GetBestBlock()
+	require.NotNil(t, tip, "miner best block")
+	require.NoError(
+		t, chainBackend.WaitForMinerTip(*tip),
+		"sync chain backend to miner",
+	)
+
 	// Start the HarnessTest with the chainBackend and miner.
 	ht.Start(chainBackend, miner)
 
 	return ht
+}
+
+// waitForMinerTip polls getBestHash until backendName reaches tip or times out.
+func waitForMinerTip(backendName string, tip chainhash.Hash,
+	getBestHash func() (*chainhash.Hash, error)) error {
+
+	return wait.NoError(func() error {
+		hash, err := getBestHash()
+		if err != nil {
+			return err
+		}
+		if *hash != tip {
+			return fmt.Errorf("%s tip %v differs from miner tip %v",
+				backendName, hash, tip)
+		}
+
+		return nil
+	}, DefaultTimeout)
 }
 
 // prepareMiner creates an instance of the miner that will act as the miner
@@ -105,10 +135,28 @@ func prepareMiner(ctxt context.Context, t *testing.T,
 	require.NoError(t, m.Start(true, 50))
 	require.NoError(t, m.NotifyNewTransactions(false))
 
-	// Next mine enough blocks in order for segwit and the CSV package
-	// soft-fork to activate on SimNet.
+	// Mine two confirmation windows to activate SegWit and CSV.
 	numBlocks := miner.HarnessNetParams.MinerConfirmationWindow * 2
-	m.GenerateBlocks(numBlocks)
+	if m.BackendName() != "bitcoind" {
+		m.GenerateBlocks(numBlocks)
+
+		return m
+	}
+
+	// Parallel Bitcoin Core miners can exceed the HTTP timeout on a
+	// single generation request. Split the setup work into batches of
+	// at most a third of a regtest window. Check the tip as well as
+	// the returned hashes, since a timed-out request may have mined
+	// blocks before the RPC client retried it.
+	const batchSize = 48
+	_, startHeight := m.GetBestBlock()
+	for remaining := numBlocks; remaining > 0; {
+		n := min(remaining, batchSize)
+		m.GenerateBlocks(n)
+		remaining -= n
+	}
+	_, endHeight := m.GetBestBlock()
+	require.Equal(t, int64(numBlocks), int64(endHeight)-int64(startHeight))
 
 	return m
 }

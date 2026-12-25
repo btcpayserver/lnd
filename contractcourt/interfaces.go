@@ -4,7 +4,7 @@ import (
 	"context"
 	"io"
 
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/channeldb"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/htlcswitch/hop"
@@ -41,6 +41,14 @@ type Registry interface {
 	// returned if no such settled HTLC is known.
 	LookupAMPHtlcPreimage(ctx context.Context, setID [32]byte,
 		hash lntypes.Hash) (lntypes.Preimage, bool, error)
+
+	// ResolveExitHopHtlcAtExpiry atomically returns a preimage already
+	// released for an exit-hop HTLC, or makes an accepted HTLC terminal so
+	// that a later invoice settlement cannot include it. False is returned
+	// if no preimage was released.
+	ResolveExitHopHtlcAtExpiry(ctx context.Context, hash lntypes.Hash,
+		setID *[32]byte, key models.CircuitKey) (lntypes.Preimage,
+		bool, error)
 }
 
 // CustomHtlcChecker identifies HTLCs whose final-hop amount validation is
@@ -64,6 +72,15 @@ type OnionProcessor interface {
 type UtxoSweeper interface {
 	// SweepInput sweeps inputs back into the wallet.
 	SweepInput(input input.Input, params sweep.Params) (chan sweep.Result,
+		error)
+
+	// PublishPreSignedTx hands a fully signed, immutable transaction to
+	// the sweeper, which owns its publication (gated on its locktime and
+	// retried per block) and the CPFP of its anchor output. The returned
+	// channel receives the single final outcome, which only arrives once
+	// an input of the transaction is spent on chain, by the transaction
+	// itself or by a conflicting one, or when the sweeper shuts down.
+	PublishPreSignedTx(req sweep.PreSignedTxRequest) (<-chan sweep.Result,
 		error)
 
 	// RelayFeePerKW returns the minimum fee rate required for transactions

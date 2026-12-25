@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"testing"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr/musig2"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightningnetwork/lnd/graph/db/models"
 	"github.com/lightningnetwork/lnd/input"
 	"github.com/lightningnetwork/lnd/lnwire"
@@ -18,6 +19,40 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// TestValidateChannelAnn1NodeIDOrder ensures that announcements with equal or
+// descending node IDs are rejected before signature verification.
+func TestValidateChannelAnn1NodeIDOrder(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name    string
+		nodeID1 [33]byte
+		nodeID2 [33]byte
+	}{
+		{
+			name:    "equal node IDs",
+			nodeID1: [33]byte{0x02},
+			nodeID2: [33]byte{0x02},
+		},
+		{
+			name:    "descending node IDs",
+			nodeID1: [33]byte{0x03},
+			nodeID2: [33]byte{0x02},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ann := &lnwire.ChannelAnnouncement1{
+				NodeID1: test.nodeID1,
+				NodeID2: test.nodeID2,
+			}
+
+			err := ValidateChannelAnn(ann, nil)
+			require.ErrorContains(t, err, "node IDs are not "+
+				"ordered")
+		})
+	}
+}
 
 func TestCreateChanAnnouncement(t *testing.T) {
 	t.Parallel()
@@ -175,7 +210,7 @@ func test4of4MuSig2P2WSHChanAnnouncement(t *testing.T) {
 
 	scriptHash, err := input.WitnessScriptHash(multiSigScript)
 	require.NoError(t, err)
-	pkAddr, err := btcutil.NewAddressScriptHash(
+	pkAddr, err := address.NewAddressScriptHash(
 		scriptHash, &chaincfg.MainNetParams,
 	)
 	require.NoError(t, err)
@@ -183,7 +218,7 @@ func test4of4MuSig2P2WSHChanAnnouncement(t *testing.T) {
 	// Create a mock tx fetcher that returns the expected script class and
 	// pk address.
 	fetchTx := func(lnwire.ShortChannelID) (txscript.ScriptClass,
-		btcutil.Address, error) {
+		address.Address, error) {
 
 		return txscript.WitnessV0ScriptHashTy, pkAddr, nil
 	}
@@ -278,7 +313,7 @@ func test4of4MuSig2P2TRChanAnnouncement(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	pkAddr, err := btcutil.NewAddressTaproot(
+	pkAddr, err := address.NewAddressTaproot(
 		combinedKey.FinalKey.SerializeCompressed()[1:],
 		&chaincfg.MainNetParams,
 	)
@@ -287,7 +322,7 @@ func test4of4MuSig2P2TRChanAnnouncement(t *testing.T) {
 	// Create a mock tx fetcher that returns the expected script class and
 	// pk address.
 	fetchTx := func(lnwire.ShortChannelID) (txscript.ScriptClass,
-		btcutil.Address, error) {
+		address.Address, error) {
 
 		return txscript.WitnessV1TaprootTy, pkAddr, nil
 	}
@@ -348,7 +383,7 @@ func test3of3MuSig2ChanAnnouncement(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	pkAddr, err := btcutil.NewAddressTaproot(
+	pkAddr, err := address.NewAddressTaproot(
 		outputKey.SerializeCompressed()[1:], &chaincfg.MainNetParams,
 	)
 	require.NoError(t, err)
@@ -356,7 +391,7 @@ func test3of3MuSig2ChanAnnouncement(t *testing.T) {
 	// Create a mock tx fetcher that returns the expected script class
 	// and pk address.
 	fetchTx := func(lnwire.ShortChannelID) (txscript.ScriptClass,
-		btcutil.Address, error) {
+		address.Address, error) {
 
 		return txscript.WitnessV1TaprootTy, pkAddr, nil
 	}
@@ -460,9 +495,10 @@ func buildUnsignedChanAnnouncement(node1, node2 *keyRing,
 	withBtcKeys bool) *lnwire.ChannelAnnouncement2 {
 
 	var ann lnwire.ChannelAnnouncement2
-	ann.ChainHash.Val = *chaincfg.MainNetParams.GenesisHash
 	features := lnwire.NewRawFeatureVector()
-	ann.Features.Val = *features
+	ann.Features = tlv.SomeRecordT(
+		tlv.NewRecordT[tlv.TlvType2](*features),
+	)
 	ann.ShortChannelID.Val = lnwire.ShortChannelID{
 		BlockHeight: 1000,
 		TxIndex:     100,

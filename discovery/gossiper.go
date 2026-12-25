@@ -12,19 +12,21 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/ecdsa"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/lightninglabs/neutrino/cache"
 	"github.com/lightninglabs/neutrino/cache/lru"
 	"github.com/lightningnetwork/lnd/actor"
 	"github.com/lightningnetwork/lnd/batch"
 	"github.com/lightningnetwork/lnd/chainntnfs"
 	"github.com/lightningnetwork/lnd/channeldb"
+	"github.com/lightningnetwork/lnd/chanstate"
 	"github.com/lightningnetwork/lnd/fn/v2"
 	"github.com/lightningnetwork/lnd/graph"
 	graphdb "github.com/lightningnetwork/lnd/graph/db"
@@ -59,9 +61,24 @@ const (
 	// updates that we'll hold onto.
 	maxPrematureUpdates = 100
 
-	// maxFutureMessages tracks the max amount of future messages that
-	// we'll hold onto.
+	// maxFutureMessages tracks the max amount of ordinary future messages
+	// that we'll hold onto.
 	maxFutureMessages = 1000
+
+	// futureMsgMinSize is the minimum cache charge for a future message.
+	// Using the maximum wire body size preserves the count limit for
+	// ordinary messages while allowing larger decoded objects to receive a
+	// larger charge.
+	futureMsgMinSize = lnwire.MaxMsgBody
+
+	// maxFutureMsgCacheSize is the retained-memory budget for future
+	// messages.
+	maxFutureMsgCacheSize = maxFutureMessages * futureMsgMinSize
+
+	// futureFeatureEntrySize conservatively accounts for the map bucket,
+	// key, top-hash, and overflow storage retained by each decoded feature
+	// bit.
+	futureFeatureEntrySize = 16
 
 	// DefaultSubBatchDelay is the default delay we'll use when
 	// broadcasting the next announcement batch.
@@ -386,7 +403,7 @@ type Config struct {
 	// FindChannel allows the gossiper to find a channel that we're party
 	// to without iterating over the entire set of open channels.
 	FindChannel func(node *btcec.PublicKey, chanID lnwire.ChannelID) (
-		*channeldb.OpenChannel, error)
+		*chanstate.OpenChannel, error)
 
 	// IsStillZombieChannel returns true if the channel described by info
 	// should still be considered a zombie.
@@ -592,7 +609,7 @@ func New(cfg Config, selfKeyDesc *keychain.KeyDescriptor) *AuthenticatedGossiper
 		selfKeyLoc:        selfKeyDesc.KeyLocator,
 		cfg:               &cfg,
 		networkMsgs:       make(chan *networkMsg),
-		futureMsgs:        newFutureMsgCache(maxFutureMessages),
+		futureMsgs:        newFutureMsgCache(maxFutureMsgCacheSize),
 		quit:              make(chan struct{}),
 		chanPolicyUpdates: make(chan *chanPolicyUpdateRequest),
 		prematureChannelUpdates: lru.NewCache[uint64, *cachedNetworkMsg]( //nolint: ll
@@ -789,12 +806,30 @@ type cachedFutureMsg struct {
 
 	// height is the block height.
 	height uint32
+
+	// size is the conservative amount of retained memory charged to the
+	// cache.
+	size uint64
 }
 
-// Size returns the size of the message.
+// Size returns the precomputed retained-memory charge of the message.
 func (c *cachedFutureMsg) Size() (uint64, error) {
-	// Return a constant 1.
-	return 1, nil
+	return c.size, nil
+}
+
+// futureMsgSize returns a conservative retained-memory charge for a future
+// message. The minimum charge preserves the previous 1,000-message bound.
+// Channel announcement feature maps receive an additional charge because
+// their decoded representation is much larger than their wire encoding.
+func futureMsgSize(msg lnwire.Message) uint64 {
+	size := uint64(futureMsgMinSize)
+
+	ann, ok := msg.(*lnwire.ChannelAnnouncement1)
+	if !ok || ann.Features == nil {
+		return size
+	}
+
+	return size + uint64(ann.Features.NumFeatures())*futureFeatureEntrySize
 }
 
 // resendFutureMessages takes a block height, resends all the future messages
@@ -1460,7 +1495,6 @@ func (d *AuthenticatedGossiper) sendRemoteBatch(ctx context.Context,
 	}
 
 	for _, msgChunk := range annBatch {
-		msgChunk := msgChunk
 
 		// With the syncers taken care of, we'll merge the sender map
 		// with the set of syncers, so we don't send out duplicate
@@ -2177,7 +2211,7 @@ func (d *AuthenticatedGossiper) processRejectedEdge(_ context.Context,
 
 // fetchPKScript fetches the output script for the given SCID.
 func (d *AuthenticatedGossiper) fetchPKScript(chanID lnwire.ShortChannelID) (
-	txscript.ScriptClass, btcutil.Address, error) {
+	txscript.ScriptClass, address.Address, error) {
 
 	pkScript, err := lnwallet.FetchPKScriptWithQuit(
 		d.cfg.ChainIO, chanID, d.quit,
@@ -2259,6 +2293,7 @@ func (d *AuthenticatedGossiper) isPremature(chanID lnwire.ShortChannelID,
 	cachedMsg := &cachedFutureMsg{
 		msg:    copied,
 		height: msgHeight,
+		size:   futureMsgSize(copied.msg),
 	}
 
 	// Increment the msg ID and add it to the cache.
@@ -3293,6 +3328,24 @@ func (d *AuthenticatedGossiper) handleChanUpdate(ctx context.Context,
 	case errors.Is(err, graphdb.ErrGraphNoEdgesFound):
 		fallthrough
 	case errors.Is(err, graphdb.ErrEdgeNotFound):
+		// A local update is only built for an edge we already added to
+		// the graph, and our own announcement is always processed
+		// before our update. So if the edge is missing, it was removed
+		// in the meantime (the alias edge of a zero-conf channel that
+		// was just replaced by its confirmed edge, for example), and
+		// nothing would ever reprocess the update. We fail the caller
+		// instead of parking it, as the caller is waiting on the
+		// result.
+		if !nMsg.isRemote {
+			err := fmt.Errorf("unable to apply local channel "+
+				"update for short_chan_id=%v: %w", shortChanID,
+				graphdb.ErrEdgeNotFound)
+			log.Debug(err)
+			completeGossipResult(nMsg.errPromise, err)
+
+			return nil, false
+		}
+
 		// If the edge corresponding to this ChannelUpdate was not
 		// found in the graph, this might be a channel in the process
 		// of being opened, and we haven't processed our own
@@ -3455,7 +3508,7 @@ func (d *AuthenticatedGossiper) handleChanUpdate(ctx context.Context,
 	// signs a different SCID than the database SCID, but since there will
 	// only be a difference if AuthProof == nil, this is fine.
 	update, err := models.ChanEdgePolicyFromWire(
-		chanInfo.ChannelID, upd,
+		chanInfo.ChannelID, chanInfo.Capacity, upd,
 	)
 	if err != nil {
 		completeGossipResult(nMsg.errPromise, err)
@@ -3590,6 +3643,94 @@ func (d *AuthenticatedGossiper) handleChanUpdate(ctx context.Context,
 	return announcements, true
 }
 
+// zeroConfBroadcastHeightCushion is the number of blocks prior to a zero-conf
+// channel's recorded FundingBroadcastHeight that we still allow when verifying
+// an unconfirmed peer's advertised SCID on chain, tolerating minor height skew
+// or shallow reorgs while preventing arbitrary historical block fetches.
+const zeroConfBroadcastHeightCushion uint32 = 6
+
+// verifyOrphanAnnSigScid verifies that an orphan announcement signature's SCID
+// matches the channel's confirmed SCID. For an unconfirmed zero-conf channel,
+// it falls back to verifying the advertised SCID on chain against the
+// channel's funding outpoint.
+func (d *AuthenticatedGossiper) verifyOrphanAnnSigScid(
+	channel *chanstate.OpenChannel, scid lnwire.ShortChannelID) error {
+
+	if channel.IsZeroConf() && !channel.ZeroConfConfirmed() {
+		return d.verifyUnconfirmedZeroConfScid(channel, scid)
+	}
+
+	expectedScid := channel.ShortChanID()
+	if channel.IsZeroConf() {
+		expectedScid = channel.ZeroConfRealScid()
+	}
+
+	if scid != expectedScid {
+		return fmt.Errorf("short channel ID does not match "+
+			"channel: expected=%v", expectedScid)
+	}
+
+	return nil
+}
+
+// verifyUnconfirmedZeroConfScid verifies an orphan announcement's SCID for a
+// zero-conf channel whose local 6-confirmation state has not yet been
+// persisted. Because the peer may finish its 6-confirmation flow slightly
+// earlier, we verify on chain that the advertised SCID points to the channel's
+// exact funding outpoint before admitting the orphan proof.
+func (d *AuthenticatedGossiper) verifyUnconfirmedZeroConfScid(
+	channel *chanstate.OpenChannel, scid lnwire.ShortChannelID) error {
+
+	zeroHash := chainhash.Hash{}
+	if scid.BlockHeight == 0 ||
+		channel.FundingOutpoint.Hash == zeroHash ||
+		d.cfg.ChainIO == nil {
+
+		return fmt.Errorf("zero-conf channel is not confirmed")
+	}
+
+	// Only public zero-conf channels can ever exchange channel
+	// announcement signatures; reject private channels before querying
+	// chain state.
+	if channel.ChannelFlags&lnwire.FFAnnounceChannel == 0 {
+		return fmt.Errorf("zero-conf channel is not public")
+	}
+
+	// Reject historical heights well before the channel's broadcast height
+	// so an unconfirmed peer cannot trigger arbitrary historical block
+	// fetches from genesis.
+	if channel.FundingBroadcastHeight > zeroConfBroadcastHeightCushion &&
+		scid.BlockHeight <
+			channel.FundingBroadcastHeight-
+				zeroConfBroadcastHeightCushion {
+
+		return fmt.Errorf("short channel ID height %d precedes "+
+			"channel broadcast height %d", scid.BlockHeight,
+			channel.FundingBroadcastHeight)
+	}
+
+	if uint32(scid.TxPosition) != channel.FundingOutpoint.Index {
+		return fmt.Errorf("short channel ID does not match "+
+			"channel funding output index: got=%d, expected=%d",
+			scid.TxPosition, channel.FundingOutpoint.Index)
+	}
+
+	fundingTx, err := lnwallet.FetchFundingTxWrapper(
+		d.cfg.ChainIO, scid, d.quit,
+	)
+	if err != nil {
+		return fmt.Errorf("zero-conf channel is not confirmed: %w", err)
+	}
+
+	if fundingTx.TxHash() != channel.FundingOutpoint.Hash {
+		return fmt.Errorf("short channel ID does not match "+
+			"channel funding txid: got=%v, expected=%v",
+			fundingTx.TxHash(), channel.FundingOutpoint.Hash)
+	}
+
+	return nil
+}
+
 // handleAnnSig processes a new announcement signatures message.
 //
 //nolint:funlen
@@ -3610,10 +3751,16 @@ func (d *AuthenticatedGossiper) handleAnnSig(ctx context.Context,
 		ann.ShortChannelID)
 
 	// By the specification, channel announcement proofs should be sent
-	// after some number of confirmations after channel was registered in
-	// bitcoin blockchain. Therefore, we check if the proof is mature.
+	// after some number of confirmations after the channel was registered
+	// in the bitcoin blockchain. Therefore, we check if the proof is
+	// mature. We only defer remote proofs: the funding manager creates our
+	// own half after its required confirmation depth and never sends it
+	// again, so caching it in the evictable, in-memory future message
+	// cache could lose it for good. Processing it immediately persists it
+	// in the waiting proof store and reliably delivers it to our
+	// counterparty.
 	d.Lock()
-	premature := d.isPremature(
+	premature := nMsg.isRemote && d.isPremature(
 		ann.ShortChannelID, d.cfg.ProofMatureDelta, nMsg,
 	)
 	if premature {
@@ -3639,7 +3786,16 @@ func (d *AuthenticatedGossiper) handleAnnSig(ctx context.Context,
 		ann.ShortChannelID,
 	)
 	if err != nil {
-		_, err = d.cfg.FindChannel(nMsg.source, ann.ChannelID)
+		channel, findErr := d.cfg.FindChannel(
+			nMsg.source, ann.ChannelID,
+		)
+		err = findErr
+		if findErr == nil {
+			err = d.verifyOrphanAnnSigScid(
+				channel, ann.ShortChannelID,
+			)
+		}
+
 		if err != nil {
 			err := fmt.Errorf("unable to store the proof for "+
 				"short_chan_id=%v: %v", shortChanID, err)

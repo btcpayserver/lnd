@@ -8,15 +8,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcjson"
-	"github.com/btcsuite/btcd/btcutil"
-	"github.com/btcsuite/btcd/chaincfg"
-	"github.com/btcsuite/btcd/chaincfg/chainhash"
+	"github.com/btcsuite/btcd/btcutil/v2"
+	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/integration/rpctest"
 	"github.com/btcsuite/btcd/rpcclient"
-	"github.com/btcsuite/btcd/txscript"
-	"github.com/btcsuite/btcd/wire"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/btcsuite/btcwallet/walletdb"
 	_ "github.com/btcsuite/btcwallet/walletdb/bdb" // Required to register the boltdb walletdb implementation.
 	"github.com/lightninglabs/neutrino"
@@ -39,7 +40,7 @@ var (
 	}
 
 	privKey, pubKey = btcec.PrivKeyFromBytes(testPrivKey)
-	addrPk, _       = btcutil.NewAddressPubKey(pubKey.SerializeCompressed(),
+	addrPk, _       = address.NewAddressPubKey(pubKey.SerializeCompressed(),
 		netParams)
 	testAddr = addrPk.AddressPubKeyHash()
 
@@ -700,15 +701,18 @@ var interfaceImpls = []struct {
 			FilteredChainView, error) {
 
 			// Start a bitcoind instance.
-			chainConn := unittest.NewBitcoindBackend(
+			chainConn, _ := unittest.NewBitcoindBackend(
 				t, unittest.NetParams, miner, true,
 				false,
 			)
 			blockCache := blockcache.NewBlockCache(10000)
 
-			chainView := NewBitcoindFilteredChainView(
+			chainView, err := NewBitcoindFilteredChainView(
 				chainConn, blockCache,
 			)
+			if err != nil {
+				return nil, err
+			}
 
 			return chainView, nil
 		},
@@ -720,15 +724,18 @@ var interfaceImpls = []struct {
 			FilteredChainView, error) {
 
 			// Wait for the bitcoind instance to start up.
-			chainConn := unittest.NewBitcoindBackend(
+			chainConn, _ := unittest.NewBitcoindBackend(
 				t, unittest.NetParams, miner, true,
 				true,
 			)
 			blockCache := blockcache.NewBlockCache(10000)
 
-			chainView := NewBitcoindFilteredChainView(
+			chainView, err := NewBitcoindFilteredChainView(
 				chainConn, blockCache,
 			)
+			if err != nil {
+				return nil, err
+			}
 
 			// When running in rpc polling mode, the `reorg` method
 			// in `BitcoindClient`'s `ntfnHandler` may be invoked to
@@ -846,16 +853,15 @@ func TestFilteredChainView(t *testing.T) {
 			testName := fmt.Sprintf("%v: %v", chainViewImpl.name,
 				chainViewTest.name)
 
-			success := t.Run(testName, func(t *testing.T) {
+			// Run each independent backend/case subtest in parallel
+			// now that NewBitcoindBackend isolates chain params.
+			t.Run(testName, func(t *testing.T) {
+				t.Parallel()
+
 				chainViewTest.test(
 					t, chainViewImpl.chainViewInit,
 				)
 			})
-
-			if !success {
-				break
-			}
 		}
-
 	}
 }
