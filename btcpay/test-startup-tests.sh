@@ -62,7 +62,7 @@ if [[ $# != 1 || " ${SCENARIOS[*]} " != *" $1 "* ]]; then
     exit 2
 fi
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-IMAGE=btcpayserver/lnd:v0.21.3-beta-1
+IMAGE=btcpayserver/lnd:v0.22.0-beta
 NAME=btcpay-startup-$$
 BTC=$NAME-bitcoin
 LND=$NAME-lnd
